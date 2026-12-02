@@ -1,7 +1,30 @@
 import { useState } from "react";
+import { randomUuid } from "@terminvox/core";
 import { Button, Input, Modal, Select } from "glisse";
 import { useIsMobile } from "../hooks/useIsMobile";
 import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
+
+function copyTextSafe(text: string): void {
+  if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    void navigator.clipboard.writeText(text).catch(() => {});
+    return;
+  }
+  if (typeof document === "undefined") return;
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand("copy");
+  } catch {
+    // Best-effort clipboard fallback for non-secure HTTP contexts
+  } finally {
+    document.body.removeChild(ta);
+  }
+}
 
 export function KeychainSecurityView() {
   const isMobile = useIsMobile();
@@ -40,7 +63,7 @@ export function KeychainSecurityView() {
     const res = await backend.generateSshKey(algo, label);
     const now = Date.now();
     await addKeyRecord({
-      id: `key_${crypto.randomUUID().slice(0, 8)}`,
+      id: `key_${randomUuid().slice(0, 8)}`,
       vaultId: snapshot.vaults[0].id,
       label,
       algorithm: res.algorithm,
@@ -58,7 +81,7 @@ export function KeychainSecurityView() {
     if (!importLabel.trim() || !importPrivate.trim()) return;
     const now = Date.now();
     await addKeyRecord({
-      id: `key_${crypto.randomUUID().slice(0, 8)}`,
+      id: `key_${randomUuid().slice(0, 8)}`,
       vaultId: snapshot.vaults[0].id,
       label: importLabel.trim(),
       algorithm: importPublic.includes("ssh-rsa") ? "rsa" : "ed25519",
@@ -103,7 +126,7 @@ export function KeychainSecurityView() {
     if (!idLabel.trim() || !idUser.trim()) return;
     const now = Date.now();
     await addIdentityRecord({
-      id: `ident_${crypto.randomUUID().slice(0, 8)}`,
+      id: `ident_${randomUuid().slice(0, 8)}`,
       vaultId: snapshot.vaults[0].id,
       label: idLabel.trim(),
       username: idUser.trim(),
@@ -235,7 +258,7 @@ export function KeychainSecurityView() {
                   <Button
                     size="sm"
                     onClick={() => {
-                      void navigator.clipboard.writeText(k.publicKey);
+                      copyTextSafe(k.publicKey);
                       setFeedback("Публичный ключ скопирован");
                     }}
                   >
@@ -276,7 +299,7 @@ export function KeychainSecurityView() {
                       <Button
                         size="sm"
                         onClick={() => {
-                          void navigator.clipboard.writeText(k.publicKey);
+                          copyTextSafe(k.publicKey);
                           setFeedback("Публичный ключ скопирован");
                         }}
                       >

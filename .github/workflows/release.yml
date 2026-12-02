@@ -150,6 +150,10 @@ jobs:
         run: |
           set -euo pipefail
           npm run tauri -- android init --ci
+          npm run tauri -- icon src-tauri/icons/icon-manifest.json
+          cp -rf src-tauri/icons/android/* src-tauri/gen/android/app/src/main/res/
+          cmp -s src-tauri/icons/android/mipmap-xxxhdpi/ic_launcher_foreground.png src-tauri/gen/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png
+          echo "Verified Android adaptive icons match src-tauri/icons/android"
           node -e '
             const fs = require("node:fs");
             const p = "src-tauri/gen/android/app/src/main/AndroidManifest.xml";
@@ -250,6 +254,9 @@ jobs:
         run: |
           set -euo pipefail
           npm run tauri -- ios init --ci
+          cp -f src-tauri/icons/ios/AppIcon-*.png src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/
+          cmp -s src-tauri/icons/ios/AppIcon-512@2x.png src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png
+          echo "Verified iOS AppIcon.appiconset matches src-tauri/icons/ios"
           while IFS= read -r -d '' plist; do
             /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "${plist}" 2>/dev/null || true
             /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "${plist}"

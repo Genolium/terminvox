@@ -16,6 +16,7 @@ import {
   parsePuttyReg,
   parseQuickConnect,
   parseSafeJson,
+  randomUuid,
   renderSnippet,
   resolveEffectiveHostConfig,
   signEnvelopeDigest,
@@ -364,6 +365,20 @@ Host v6-node
       expect(TerminalThemeSchema.parse(th).id).toBe(id);
       expect(th.name.toLowerCase()).not.toContain("gta");
       expect(th.name.toLowerCase()).not.toContain("persona");
+    }
+  });
+
+  it("generates RFC 4122 v4 UUIDs via randomUuid even when crypto.randomUUID is unavailable", () => {
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    expect(randomUuid()).toMatch(uuidRe);
+
+    const desc = Object.getOwnPropertyDescriptor(globalThis.crypto, "randomUUID");
+    try {
+      Object.defineProperty(globalThis.crypto, "randomUUID", { value: undefined, configurable: true });
+      const fallback = randomUuid();
+      expect(fallback).toMatch(uuidRe);
+    } finally {
+      if (desc) Object.defineProperty(globalThis.crypto, "randomUUID", desc);
     }
   });
 });

@@ -47,6 +47,21 @@ export function generateVaultKey(): Uint8Array {
 }
 
 /**
+ * Generates an RFC 4122 v4 UUID safely in non-secure HTTP contexts (e.g. self-hosted LAN/VPS IP URLs)
+ * where `crypto.randomUUID` is unavailable, using CSPRNG `randomBytes` (`crypto.getRandomValues`).
+ */
+export function randomUuid(): string {
+  if (typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  const bytes = randomBytes(16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/**
  * Memory-hard KDF (Scrypt N=2^15, r=8, p=1 -> 32 MB) portable across Browser, Node, and Mobile.
  */
 export function deriveMasterKey(

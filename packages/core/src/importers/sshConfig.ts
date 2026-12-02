@@ -1,3 +1,4 @@
+import { randomUuid } from "../crypto/e2ee.js";
 import type { HostConfig, PortForwardRule } from "../models/vault.js";
 
 export interface ImportedHostDraft {
@@ -292,7 +293,7 @@ export function buildImportedEntities(
   const tunnels: PortForwardRule[] = [];
 
   for (const draft of drafts) {
-    const hostId = `host_${crypto.randomUUID().slice(0, 8)}`;
+    const hostId = `host_${randomUuid().slice(0, 8)}`;
     hosts.push({
       id: hostId,
       vaultId,
@@ -314,7 +315,7 @@ export function buildImportedEntities(
 
     for (const fwd of draft.localForwards) {
       tunnels.push({
-        id: `tun_${crypto.randomUUID().slice(0, 8)}`,
+        id: `tun_${randomUuid().slice(0, 8)}`,
         vaultId,
         label: `${draft.label} :${fwd.localPort}`,
         hostId,

@@ -4,6 +4,7 @@ import {
   mergeVaultSnapshots,
   parseItermColorsXml,
   parseSafeJson,
+  randomUuid,
   TERMIUS_THEMES,
   VaultSnapshotSchema,
   type HostConfig,
@@ -155,7 +156,7 @@ export function SettingsAccountModal() {
           const hostName = typeof peer.HostName === "string" ? peer.HostName : dns;
           if (ips[0] || dns) {
             imported.push({
-              id: `host_${crypto.randomUUID().slice(0, 8)}`,
+              id: `host_${randomUuid().slice(0, 8)}`,
               vaultId: snapshot.vaults[0].id,
               groupId: null,
               label: hostName || ips[0],
@@ -200,7 +201,7 @@ export function SettingsAccountModal() {
           ip;
         if (ip) {
           imported.push({
-            id: `host_${crypto.randomUUID().slice(0, 8)}`,
+            id: `host_${randomUuid().slice(0, 8)}`,
             vaultId: snapshot.vaults[0].id,
             groupId: null,
             label: String(label),

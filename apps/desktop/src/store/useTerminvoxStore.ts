@@ -8,6 +8,7 @@ import {
   mergeVaultSnapshots,
   parseQuickConnect,
   parseSafeJson,
+  randomUuid,
   resolveEffectiveHostConfig,
   tickHlc,
   toBase64,
@@ -226,7 +227,7 @@ function appendTreeNode(
     if (root.paneId === targetPaneId) {
       return {
         kind: "split",
-        id: `split_${crypto.randomUUID().slice(0, 8)}`,
+        id: `split_${randomUuid().slice(0, 8)}`,
         direction: dir,
         ratio: 0.5,
         first: root,
@@ -631,7 +632,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     tabTitle: string,
     opts?: { inSplit?: "vertical" | "horizontal"; targetPaneId?: string; switchToShell?: boolean }
   ): { tabId: string; paneId: string } => {
-    const paneId = opts?.targetPaneId || `pane_${crypto.randomUUID().slice(0, 8)}`;
+    const paneId = opts?.targetPaneId || `pane_${randomUuid().slice(0, 8)}`;
     const switchToShell = opts?.switchToShell !== false;
 
     let resultingTabId = "";
@@ -669,7 +670,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       }
 
       // Default: always open a clean single-pane tab
-      const newTabId = `tab_${crypto.randomUUID().slice(0, 8)}`;
+      const newTabId = `tab_${randomUuid().slice(0, 8)}`;
       resultingTabId = newTabId;
       const newTab: WorkspaceTab = {
         id: newTabId,
@@ -1148,7 +1149,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const snap = get().snapshot;
       const existing = partial.id ? snap.hosts.find((h) => h.id === partial.id) : undefined;
       const host: HostConfig = {
-        id: existing?.id ?? `host_${crypto.randomUUID().slice(0, 8)}`,
+        id: existing?.id ?? `host_${randomUuid().slice(0, 8)}`,
         vaultId: partial.vaultId ?? existing?.vaultId ?? snap.vaults[0].id,
         groupId: partial.groupId !== undefined ? partial.groupId : existing?.groupId ?? null,
         label: partial.label,
@@ -1192,7 +1193,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const snap = get().snapshot;
       const existing = partial.id ? snap.groups.find((g) => g.id === partial.id) : undefined;
       const grp: HostGroup = {
-        id: existing?.id ?? `grp_${crypto.randomUUID().slice(0, 8)}`,
+        id: existing?.id ?? `grp_${randomUuid().slice(0, 8)}`,
         vaultId: partial.vaultId ?? snap.vaults[0].id,
         parentId: partial.parentId !== undefined ? partial.parentId : existing?.parentId ?? null,
         name: partial.name,
@@ -1251,7 +1252,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const snap = get().snapshot;
       const rule: PortForwardRule = {
         ...partial,
-        id: `tun_${crypto.randomUUID().slice(0, 8)}`,
+        id: `tun_${randomUuid().slice(0, 8)}`,
         updatedAt: now,
         hlc: `${now}:0:desktop`,
       };
@@ -1278,7 +1279,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const snap = get().snapshot;
       const snip: SnippetRecord = {
         ...partial,
-        id: `snip_${crypto.randomUUID().slice(0, 8)}`,
+        id: `snip_${randomUuid().slice(0, 8)}`,
         updatedAt: now,
         hlc: `${now}:0:desktop`,
       };
@@ -1306,7 +1307,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
 
       const now = Date.now();
       const preset: WorkspacePreset = {
-        id: `ws_${crypto.randomUUID().slice(0, 8)}`,
+        id: `ws_${randomUuid().slice(0, 8)}`,
         name: name.trim() || tab.title,
         hostIds,
         layout: leaves.length > 1 ? "split-v" : "single",
@@ -1373,7 +1374,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     openLocalShell: async (shell = "auto", opts) => {
-      const sessionId = `sess_${crypto.randomUUID().slice(0, 8)}`;
+      const sessionId = `sess_${randomUuid().slice(0, 8)}`;
       const defaultThemeId = get().snapshot.defaultThemeId;
       const title = shell === "auto" ? "Local Shell" : `Local (${shell})`;
 
@@ -1433,7 +1434,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const keysMap = new Map(snap.keys.map((k) => [k.id, k]));
       const eff = resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snap.defaultThemeId);
 
-      const sessionId = `sess_${crypto.randomUUID().slice(0, 8)}`;
+      const sessionId = `sess_${randomUuid().slice(0, 8)}`;
       const jumpLabel = eff.jumpHostId ? snap.hosts.find((h) => h.id === eff.jumpHostId)?.label : undefined;
 
       const effectivePassword = opts?.oneTimePassword ?? eff.password;
@@ -1482,7 +1483,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         if (info.fingerprintSha256 && (!known || opts?.trustCurrentKey)) {
           const now = Date.now();
           const nextKnown: KnownHostRecord = {
-            id: known?.id ?? `kh_${crypto.randomUUID().slice(0, 8)}`,
+            id: known?.id ?? `kh_${randomUuid().slice(0, 8)}`,
             host: host.address,
             port: host.port,
             keyType: info.keyType || "ssh-ed25519",
