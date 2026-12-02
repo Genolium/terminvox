@@ -1,64 +1,141 @@
-# Terminvox (Терминвокс) v2.2.1
+<div align="center">
 
-Кроссплатформенный SSH/SFTP-клиент и командный центр управления инфраструктурой с нулевым разглашением (Zero-Knowledge E2EE), построенный методом «чёрного ящика» как полный функциональный аналог Termius с открытой self-hosted синхронизацией для **macOS, Linux, Windows, Android, iOS и Web PWA**.
+<img src="apps/desktop/public/pwa-192.png" alt="Terminvox" width="88" />
 
-## Живой деплой и загрузка сборок
+# Terminvox
 
-- **Релизы (macOS `.dmg`, Linux `.AppImage`/`.deb`/`.rpm`, Windows `.exe`/`.msi`, Android `.apk`/`.aab`, iOS `.ipa`):** [https://github.com/Genolium/terminvox/releases](https://github.com/Genolium/terminvox/releases)
-- **Web-приложение / PWA (GitHub Pages):** `https://genolium.github.io/terminvox/`
-- **Документация:**
-  - [Архитектура, состояние и API-протокол](docs/ARCHITECTURE_AND_API.md)
-  - [Отчёт аудита надёжности, безопасности (OWASP) и оптимизации](docs/SECURITY_AND_AUDIT.md)
-  - [Руководство по деплою (GitHub Pages, Docker Bastion, Desktop и Mobile)](docs/DEPLOYMENT.md)
-  - [Спецификация функциональности (Black-Box Spec)](docs/BLACKBOX_SPEC.md) · [Брендбук](docs/BRAND_GUIDELINES.md)
+**Кроссплатформенный SSH/SFTP-клиент и командный центр инфраструктуры с нулевым разглашением (Zero-Knowledge E2EE), 60 темами оформления и открытой self-hosted синхронизацией.**
 
-## Платформы и установка v2.2.1
+[![Releases](https://img.shields.io/github/v/release/Genolium/terminvox?style=flat-square&color=38bdf8&label=Download)](https://github.com/Genolium/terminvox/releases/latest)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows%20%C2%B7%20iOS%20%C2%B7%20Android%20%C2%B7%20Web-10b981?style=flat-square)](#платформы-и-установка)
+[![Encryption](https://img.shields.io/badge/E2EE-Scrypt%20%2B%20XChaCha20--Poly1305-2dd4bf?style=flat-square)](#безопасность-и-zero-knowledge-e2ee)
+[![Docker](https://img.shields.io/badge/VoxSync-Self--Hosted%20Docker-0ea5e9?style=flat-square)](#self-hosted-voxsync-за-минуту)
 
-- **macOS (Universal Apple Silicon + Intel):** `Terminvox_<ver>_universal.dmg` / `Terminvox_universal.app.tar.gz`.
-- **Linux (amd64):** `Terminvox_<ver>_amd64.AppImage`, `.deb` (`dpkg -i`), `.rpm` (`rpm -i`).
-- **Windows (x64):** `Terminvox_<ver>_x64-setup.exe`, `Terminvox_<ver>_x64_en-US.msi`, портативный `terminvox.exe` (`ConPTY`).
-- **Android:** подписанный `Terminvox_<ver>_android_universal.apk` (прямая установка на устройство) и `Terminvox_<ver>_android.aab` (Google Play). Разрешена работа с локальными LAN-шлюзами (`http://192.168.x.x:47821`).
-- **iOS:** неподписанный `Terminvox_<ver>_ios_arm64_unsigned.ipa` (установка через AltStore / SideStore / Apple Configurator или переподпись своим профилем) и `Terminvox_<ver>_ios_simulator.app.tar.gz` для симулятора Xcode. Для установки без переподписи можно также открыть `https://genolium.github.io/terminvox/` в Safari и выбрать **«На экран Домой»** (PWA с адаптацией safe-area).
+[**Открыть Web PWA**](https://genolium.github.io/terminvox/) · [**Скачать для своей ОС**](https://github.com/Genolium/terminvox/releases/latest) · [**Self-Hosted Docker**](#self-hosted-voxsync-за-минуту) · [**Документация**](#документация)
 
-## Ключевые возможности v2.2.1
+<br />
 
-- **Начальная локация (`cwd`), keep-alive вкладки и 60 тем для всего приложения:**
-  - Мгновенный показ текущего пути и баннера сессии после подключения (SSH и локальный PTY/ConPTY), клик по бейджу локации сразу открывает нужный каталог в SFTP, а переключение вкладок и разделов сохраняет состояние буфера вывода.
-  - Глобальный движок тем (`themeEngine.ts`) перекрашивает весь интерфейс (`60` встроенных тем, включая палитры в духе классических городских экшенов и стилизованных RPG, плюс импорт `.itermcolors`).
-- **Умные подсказки команд из истории (`Command History`):**
-  - Автодополнение из истории команд с привязкой к позиции курсора (автоматически открывается ниже или выше строки ввода, не перекрывая текст, либо под кнопкой `История`), управление `Tab` / `→` / `↑` / `↓` / `Esc`, быстрые чипсы в `MultiExec` и выдача в `⌘K`.
+<img src="docs/media/terminvox-hero.gif" alt="Terminvox Showcase Animation" width="100%" />
 
-- **Чистый старт и гибридная авторизация (`VoxSync`):**
-  - 3-шаговый онбординг без демо-данных: вход/регистрация в `VoxSync` (Cloud или Self-Hosted) с rate-limiting, или автономный локальный режим + мастер-пароль E2EE (`Scrypt + XChaCha20-Poly1305` с обнулением ключей в памяти `zeroizeBytes`) и автопоиск `~/.ssh/config`.
-  - Главный экран **«Хосты»** с фильтрацией контуров (`PROD`, `Staging`, `Dev`), каскадным наследованием групп и `Workspaces`.
-- **Мульти-вкладки терминала, сплиты и запись `.cast`:**
-  - Обычный клик всегда открывает чистую вкладку; сплиты (`⫿` / `⊟`) с перетаскиваемым разделителем вызываются только явно.
-  - Интерактивный дозапрос пароля/ключа, переподключение в 1 клик, `TOFU / MitM` защита отпечатков `SHA256`, защита от опасной многострочной вставки, потоковое UTF-8 (`StringDecoder`), запись `.cast` (Asciinema v2), `VoxPulse`, `VoxAI` (`Ctrl+I`) и живой **Multiplayer**.
-- **SFTP Pro + Проброс портов + Keychain:**
-  - Двухпанельный SFTP (подключение к любому сохранённому хосту из списка, бинарный Drag & Drop через Base64, прямой `Remote ↔ Remote`, редактор `CodeMirror 6` с `Diff` и безопасным `sudo mv`).
-  - Port Forwarding (`-L`, `-R`, `-D SOCKS5` с защищённым RFC 1928 парсером), генератор/импорт ключей, `Identities` и безопасный `ssh-copy-id`.
-- **Защита продакшена и оптимизация:**
-  - `0` уязвимостей по `npm audit`, строгие CORS/Origin (против CSWSH), CSP, `X-Frame-Options: DENY`, лимиты тел запросов (`413`), атомарная запись JSON (`0o600`), ленивая загрузка маршрутов `React.lazy` (каждый JS-чанк `< 500 КБ`) и единый статический хостинг SPA внутри `@terminvox/gateway`.
-- **Нативный Rust (`Tauri v2`) + Mobile Touch UX:**
-  - Нативный `portable-pty` (`ConPTY` / `POSIX PTY`) в `apps/desktop/src-tauri/` с корректной буферизацией многобайтового UTF-8 и завершением дочернего процесса при закрытии панели; сенсорная панель терминала на экранах `<= 860px`.
+<sub>HD-версии роликов: <a href="docs/media/terminvox-hero.mp4">Overview (1280×720 MP4)</a> · <a href="docs/media/terminvox-mobile-themes.mp4">Mobile &amp; Themes (1280×720 MP4)</a></sub>
 
-## Быстрый старт и проверки качества
+</div>
+
+---
+
+## Зачем Terminvox
+
+Terminvox объединяет быстрый нативный терминал, двухпанельный SFTP-менеджер, студию SSH-туннелей, хранилище ключей и зашифрованную синхронизацию между всеми вашими устройствами — без привязки к закрытому облаку и с единым интерфейсом на десктопе, в браузере и на смартфоне.
+
+## Ключевые возможности
+
+- **Инвентарь хостов с наследованием:** группировка серверов, контуры окружений (`PROD`, `Staging`, `Dev`) с визуальной индикацией, каскадное наследование логина, ключа, Bastion/Jump-хоста и темы, импорт из `~/.ssh/config` и PuTTY `.reg`.
+- **Терминал нового поколения:** вкладки с сохранением буфера и текущей директории (`cwd`), горизонтальные и вертикальные сплиты, умные подсказки из истории команд (привязаны к курсору и не перекрывают строку ввода), поиск Regex, запись сессий `.cast` (Asciinema v2), **VoxPulse** (живой мониторинг CPU/RAM/Load), **VoxAI** (Ollama, Google Gemini, OpenAI) и **Multiplayer** (совместная сессия по E2EE-ссылке).
+- **Двухпанельный SFTP (`VoxTransfer`):** передача `Local ↔ Remote` и прямой стриминг `Remote ↔ Remote`, Drag-and-Drop загрузка, встроенный редактор кода `CodeMirror 6` с просмотром `Diff`, `chmod` и безопасным сохранением через `sudo`.
+- **VoxTunnel и Keychain:** фоновые SSH-туннели `-L`, `-R` и динамический `-D` (`SOCKS5`), генератор и импорт ключей (`Ed25519`, `ECDSA`, `RSA`), многоразовые профили `Identities`, `ssh-copy-id` в один клик и защита `TOFU / MitM` по отпечаткам `SHA256`.
+- **Сниппеты и MultiExec:** параметризованные шаблоны команд с переменными `{{var=default}}` и одновременное выполнение команд на группе серверов.
+
+## Интерфейс (Десктоп)
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/media/desktop-hosts.png" alt="Хосты и инфраструктура" width="100%" /><br />
+      <strong>Хосты, группы и контуры (PROD / Staging / Dev)</strong>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/media/desktop-terminal.png" alt="Терминал и подсказки из истории" width="100%" /><br />
+      <strong>Терминал с курсорными подсказками и быстрым SFTP по cwd</strong>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/media/desktop-sftp.png" alt="Двухпанельный SFTP VoxTransfer" width="100%" /><br />
+      <strong>Двухпанельный SFTP и встроенный редактор</strong>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/media/desktop-themes.png" alt="60 встроенных тем оформления" width="100%" /><br />
+      <strong>60 глобальных тем оформления + импорт .itermcolors</strong>
+    </td>
+  </tr>
+</table>
+
+## Мобильный интерфейс и 60 встроенных тем
+
+На смартфонах (`iOS` / `Android` / мобильный браузер и PWA) интерфейс автоматически перестраивается: появляется нижняя панель разделов, адаптивные карточки хостов и туннелей, переключатель SFTP и дополнительная панель клавиш (`Esc`, `Tab`, `Ctrl`, `Alt`, стрелки) для терминала. Любая из 60 тем перекрашивает весь клиент целиком.
+
+<div align="center">
+  <img src="docs/media/terminvox-mobile-themes.gif" alt="Адаптивный мобильный интерфейс и темы оформления Terminvox" width="92%" />
+</div>
+
+<br />
+
+<table>
+  <tr>
+    <td width="33%" align="center">
+      <img src="docs/media/mobile-hosts.png" alt="Мобильный список хостов" width="240" /><br />
+      <strong>Хосты на смартфоне</strong>
+    </td>
+    <td width="33%" align="center">
+      <img src="docs/media/mobile-terminal.png" alt="Мобильный терминал и панель клавиш" width="240" /><br />
+      <strong>Терминал + подсказки + Touch Bar</strong>
+    </td>
+    <td width="33%" align="center">
+      <img src="docs/media/mobile-sftp.png" alt="Мобильный SFTP VoxTransfer" width="240" /><br />
+      <strong>Адаптивный SFTP</strong>
+    </td>
+  </tr>
+</table>
+
+## Безопасность и Zero-Knowledge E2EE
+
+- Вся криптография выполняется локально на устройстве: вывод ключа через `Scrypt`, шифрование `XChaCha20-Poly1305` и принудительное затирание ключей в памяти (`zeroizeBytes`).
+- **Автоматическая синхронизация (`VoxSync`):** при входе в аккаунт и наличии мастер-пароля зашифрованный сейф автоматически синхронизируется при изменениях, при возврате фокуса и каждые 30 секунд.
+- Нативная оболочка на **Tauri v2 (Rust)** использует системный `portable-pty` (`ConPTY` на Windows, `POSIX PTY` на macOS и Linux), а серверный шлюз защищён проверкой `Origin` против CSWSH, CSP и rate-limiting.
+
+## Платформы и установка
+
+Готовые сборки для всех платформ доступны на странице [**Releases**](https://github.com/Genolium/terminvox/releases/latest):
+
+| Платформа | Форматы | Примечание |
+| :--- | :--- | :--- |
+| **macOS** | `.dmg`, `.app.tar.gz` | Universal binary (Apple Silicon + Intel) |
+| **Linux** | `.AppImage`, `.deb`, `.rpm` | Архитектура `x86_64` / `amd64` |
+| **Windows** | `x64-setup.exe`, `.msi`, `terminvox.exe` | Нативный `ConPTY` |
+| **Android** | `.apk`, `.aab` | Подписанный универсальный APK, поддержка LAN-шлюзов |
+| **iOS** | `.ipa` (unsigned), Web PWA | Через AltStore / SideStore или Safari **«На экран Домой»** |
+| **Web / PWA** | [genolium.github.io/terminvox](https://genolium.github.io/terminvox/) | Работает прямо в браузере, подключается к вашему VoxSync-шлюзу |
+
+## Self-Hosted VoxSync за минуту
+
+Поднимите собственный зашифрованный узел синхронизации и SSH/SFTP-шлюз на любом сервере с Docker:
+
+```bash
+git clone https://github.com/Genolium/terminvox.git
+cd terminvox
+docker compose up -d --build
+```
+
+Шлюз запустится на порту `47821` с постоянным Docker volume для хранения зашифрованных конвертов E2EE. Укажите адрес вашего шлюза в **Настройках → URL сервера VoxSync** (при подключении из HTTPS Web-версии проксируйте порт за Nginx/Caddy с TLS-сертификатом и добавьте домен клиента в `TERMINVOX_ALLOWED_ORIGINS`).
+
+## Документация
+
+- [Архитектура, протоколы и API](docs/ARCHITECTURE_AND_API.md)
+- [Руководство по развёртыванию (Docker Bastion, TLS, Desktop, Mobile)](docs/DEPLOYMENT.md)
+- [Аудит безопасности (OWASP) и оптимизация](docs/SECURITY_AND_AUDIT.md)
+- [Спецификация функциональности](docs/BLACKBOX_SPEC.md) · [Брендбук](docs/BRAND_GUIDELINES.md)
+
+## Локальная разработка
 
 ```bash
 npm install
 npm run dev
 ```
 
+Проверки качества:
+
 ```bash
-npm audit
 npm run typecheck
-npm run build
 npm run test
-npm run unslop
-```
-
-Self-Hosted Web + Bastion Gateway в Docker:
-
-```bash
-docker compose up -d --build
+npm run build
 ```
