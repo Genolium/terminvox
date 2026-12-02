@@ -86,11 +86,8 @@ export function SnippetsMultiExecView() {
 
   return (
     <div
+      className="tvx-page tvx-grid-2"
       style={{
-        height: "100%",
-        padding: "70px 24px 24px",
-        display: "grid",
-        gridTemplateColumns: "1fr 1fr",
         gap: 18,
         overflowY: "auto",
       }}
@@ -109,21 +106,25 @@ export function SnippetsMultiExecView() {
       >
         <h2 style={{ fontSize: 16, fontWeight: 600 }}>Сниппеты с переменными {"{{var=default}}"}</h2>
 
-        <div style={{ display: "flex", gap: 8 }}>
-          <Input
-            aria-label="Название сниппета"
-            size="sm"
-            value={newName}
-            onValueChange={setNewName}
-            placeholder="Название сниппета"
-          />
-          <Input
-            aria-label="Команда сниппета"
-            size="sm"
-            value={newScript}
-            onValueChange={setNewScript}
-            placeholder="docker logs --tail {{lines=100}} {{app}}"
-          />
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ flex: "1 1 140px", minWidth: 0 }}>
+            <Input
+              aria-label="Название сниппета"
+              size="sm"
+              value={newName}
+              onValueChange={setNewName}
+              placeholder="Название сниппета"
+            />
+          </div>
+          <div style={{ flex: "2 1 200px", minWidth: 0 }}>
+            <Input
+              aria-label="Команда сниппета"
+              size="sm"
+              value={newScript}
+              onValueChange={setNewScript}
+              placeholder="docker logs --tail {{lines=100}} {{app}}"
+            />
+          </div>
           <Button
             size="sm"
             variant="filled"
@@ -162,13 +163,14 @@ export function SnippetsMultiExecView() {
                   justifyContent: "space-between",
                   alignItems: "center",
                   gap: 10,
+                  flexWrap: "wrap",
                 }}
               >
-                <div style={{ minWidth: 0 }}>
+                <div style={{ minWidth: 0, flex: "1 1 180px" }}>
                   <div style={{ fontSize: 13.5, fontWeight: 600 }}>{snip.name}</div>
-                  <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "var(--tvx-accent)" }}>{snip.script}</div>
+                  <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "var(--tvx-accent)", overflowWrap: "anywhere" }}>{snip.script}</div>
                 </div>
-                <div style={{ display: "flex", gap: 6 }}>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   <Button size="sm" onClick={() => setMultiCmd(renderSnippet(snip.script, {}))}>
                     В MultiExec
                   </Button>
@@ -222,8 +224,8 @@ export function SnippetsMultiExecView() {
           </div>
         )}
 
-        <div style={{ display: "flex", gap: 8 }}>
-          <div style={{ flex: 1 }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ flex: "1 1 180px", minWidth: 0 }}>
             <Input
               aria-label="Команда MultiExec"
               size="sm"

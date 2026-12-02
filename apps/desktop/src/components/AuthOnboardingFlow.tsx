@@ -1,9 +1,12 @@
 import { useEffect, useState } from "react";
 import { Button, Checkbox, Glass, Input, SegmentedControl } from "glisse";
 import { buildImportedEntities, parseOpenSshConfig, type HostConfig, type PortForwardRule } from "@terminvox/core";
+import { useIsMobile } from "../hooks/useIsMobile";
 import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
+import { TerminvoxLogo } from "./TerminvoxLogo";
 
 export function AuthOnboardingFlow() {
+  const isMobile = useIsMobile();
   const gatewayOnline = useTerminvoxStore((s) => s.gatewayOnline);
   const syncServerUrl = useTerminvoxStore((s) => s.syncServerUrl);
   const setSyncServerUrl = useTerminvoxStore((s) => s.setSyncServerUrl);
@@ -133,34 +136,29 @@ export function AuthOnboardingFlow() {
         inset: 0,
         zIndex: 80,
         background: "var(--tvx-bg)",
+        overflowY: "auto",
+        WebkitOverflowScrolling: "touch",
         display: "flex",
-        alignItems: "center",
+        alignItems: "flex-start",
         justifyContent: "center",
-        padding: 16,
+        padding: "calc(16px + var(--tvx-safe-top)) 14px calc(24px + var(--tvx-safe-bottom))",
       }}
     >
-      <div style={{ width: 460, maxWidth: "100%" }}>
+      <div style={{ width: 460, maxWidth: "100%", margin: "auto 0" }}>
         <Glass
           variant="regular"
           style={{
             borderRadius: 22,
-            padding: 24,
+            padding: isMobile ? 18 : 24,
             display: "flex",
             flexDirection: "column",
-            gap: 18,
+            gap: isMobile ? 14 : 18,
           }}
         >
           {/* Header with Theremin Wave & Step */}
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <svg width="24" height="14" viewBox="0 0 22 14" fill="none" aria-hidden="true">
-                <path
-                  d="M1 7C3.8 1.5 6.8 1.5 9.6 7C12.4 12.5 15.4 12.5 18.2 7C19.4 4.5 20.4 4.5 21 7"
-                  stroke="var(--tvx-accent)"
-                  strokeWidth="1.75"
-                  strokeLinecap="round"
-                />
-              </svg>
+              <TerminvoxLogo width={26} height={15} />
               <span style={{ fontSize: 15, fontWeight: 600 }}>Terminvox</span>
             </div>
             <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "var(--tvx-muted)" }}>Шаг {step} из 3</span>
@@ -175,19 +173,21 @@ export function AuthOnboardingFlow() {
                 </p>
               </div>
 
-              <SegmentedControl
-                aria-label="Режим аккаунта"
-                size="sm"
-                value={authTab}
-                onValueChange={(v) => {
-                  setAuthTab(v as "login" | "register");
-                  setError(null);
-                }}
-                items={[
-                  { value: "login", label: "Вход" },
-                  { value: "register", label: "Регистрация" },
-                ]}
-              />
+              <div className="tvx-segmented-full" style={{ "--tvx-seg-count": 2 } as React.CSSProperties}>
+                <SegmentedControl
+                  aria-label="Режим аккаунта"
+                  size="sm"
+                  value={authTab}
+                  onValueChange={(v) => {
+                    setAuthTab(v as "login" | "register");
+                    setError(null);
+                  }}
+                  items={[
+                    { value: "login", label: "Вход" },
+                    { value: "register", label: "Регистрация" },
+                  ]}
+                />
+              </div>
 
               <form onSubmit={handleAuthSubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {authTab === "register" && (
@@ -246,6 +246,9 @@ export function AuthOnboardingFlow() {
                       fontSize: 12,
                       cursor: "pointer",
                       padding: 0,
+                      textAlign: "left",
+                      lineHeight: 1.4,
+                      wordBreak: "break-word",
                     }}
                   >
                     Указать свой Self-Hosted сервер ({syncServerUrl})
@@ -345,11 +348,11 @@ export function AuthOnboardingFlow() {
 
                 {error && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{error}</div>}
 
-                <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginTop: 4 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginTop: 4, flexWrap: "wrap" }}>
                   <Button type="button" onClick={() => setStep(1)}>
                     Назад
                   </Button>
-                  <div style={{ display: "flex", gap: 8 }}>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                     {!hasEncryptedVaultOnDisk && (
                       <Button
                         type="button"
@@ -421,7 +424,7 @@ export function AuthOnboardingFlow() {
 
               {error && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{error}</div>}
 
-              <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                 <Button type="button" onClick={() => setStep(2)}>
                   Назад
                 </Button>

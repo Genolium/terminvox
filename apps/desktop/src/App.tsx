@@ -5,6 +5,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { DynamicVoxCapsule } from "./components/DynamicVoxCapsule";
 import { HostEditorModal } from "./components/HostEditorModal";
 import { HostsVaultView } from "./components/HostsVaultView";
+import { TerminvoxLogo } from "./components/TerminvoxLogo";
 import { VaultGate } from "./components/VaultGate";
 import { collectLeafPanes, useTerminvoxStore, type AppSection } from "./store/useTerminvoxStore";
 import { applyAppTheme } from "./styles/themeEngine";
@@ -54,6 +55,9 @@ export function App() {
   const activeMultiplayerRoomId = useTerminvoxStore((s) => s.activeMultiplayerRoomId);
   const autoLockMinutes = useTerminvoxStore((s) => s.autoLockMinutes);
   const masterKey = useTerminvoxStore((s) => s.masterKey);
+  const authUser = useTerminvoxStore((s) => s.authUser);
+  const gatewayOnline = useTerminvoxStore((s) => s.gatewayOnline);
+  const syncNow = useTerminvoxStore((s) => s.syncNow);
   const lockVault = useTerminvoxStore((s) => s.lockVault);
   const customThemes = useTerminvoxStore((s) => s.snapshot.customThemes);
   const hasOpenTabs = useTerminvoxStore((s) => s.tabs.length > 0);
@@ -110,6 +114,28 @@ export function App() {
     };
   }, [lifecycle, masterKey, autoLockMinutes, lockVault]);
 
+  // Automatic background E2EE VoxSync polling + focus/online sync
+  useEffect(() => {
+    if (lifecycle !== "ready" || !authUser || !masterKey || !gatewayOnline) return;
+    void syncNow({ silent: true });
+    const interval = window.setInterval(() => {
+      void syncNow({ silent: true });
+    }, 30_000);
+    const onWakeSync = () => {
+      if (document.visibilityState === "hidden") return;
+      void syncNow({ silent: true });
+    };
+    window.addEventListener("focus", onWakeSync);
+    window.addEventListener("online", onWakeSync);
+    document.addEventListener("visibilitychange", onWakeSync);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener("focus", onWakeSync);
+      window.removeEventListener("online", onWakeSync);
+      document.removeEventListener("visibilitychange", onWakeSync);
+    };
+  }, [lifecycle, authUser, masterKey, gatewayOnline, syncNow]);
+
   if (activeMultiplayerRoomId) {
     return (
       <Suspense fallback={<ViewFallback />}>
@@ -133,14 +159,7 @@ export function App() {
           fontSize: 13.5,
         }}
       >
-        <svg width="24" height="14" viewBox="0 0 22 14" fill="none" aria-hidden="true">
-          <path
-            d="M1 7C3.8 1.5 6.8 1.5 9.6 7C12.4 12.5 15.4 12.5 18.2 7C19.4 4.5 20.4 4.5 21 7"
-            stroke="var(--tvx-accent)"
-            strokeWidth="1.75"
-            strokeLinecap="round"
-          />
-        </svg>
+        <TerminvoxLogo width={26} height={15} />
         <span>Инициализация сейфа Terminvox...</span>
       </div>
     );
@@ -153,8 +172,6 @@ export function App() {
         width: "100%",
         height: "100%",
         background: "var(--tvx-bg)",
-        paddingTop: "var(--tvx-safe-top)",
-        paddingBottom: "var(--tvx-safe-bottom)",
       }}
     >
       {lifecycle === "ready" && (

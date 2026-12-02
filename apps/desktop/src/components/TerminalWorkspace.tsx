@@ -8,6 +8,7 @@ import { Button, Checkbox, Dialog, Glass, Input, Modal, Select } from "glisse";
 import { FolderOpen, History, X } from "lucide-react";
 import { renderSnippet, TERMIUS_THEMES, getThemeById } from "@terminvox/core";
 import type { VoxPulseMetrics } from "@terminvox/transport";
+import { useIsMobile } from "../hooks/useIsMobile";
 import {
   backend,
   collectLeafPanes,
@@ -94,6 +95,7 @@ const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   onToggleTouchBar: () => void;
   onClosePane: () => void;
 }) {
+  const isMobile = useIsMobile();
   return (
     <div
       className="tvx-no-scrollbar"
@@ -109,6 +111,7 @@ const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
         color: "var(--tvx-muted)",
         gap: 8,
         overflowX: "auto",
+        minWidth: 0,
       }}
     >
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
@@ -116,7 +119,7 @@ const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
           <span style={{ color: "var(--tvx-danger)", fontWeight: 700, fontSize: 11 }}>PROD</span>
         )}
         <span style={{ color: "var(--tvx-text)", fontWeight: 600 }}>{title}</span>
-        <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11 }}>{routeLabel}</span>
+        {!isMobile && <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11 }}>{routeLabel}</span>}
         {cwd && (
           <button
             type="button"
@@ -134,7 +137,7 @@ const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
               fontFamily: "var(--tvx-mono)",
               fontSize: 11,
               cursor: "pointer",
-              maxWidth: 260,
+              maxWidth: isMobile ? 150 : 260,
               overflow: "hidden",
               textOverflow: "ellipsis",
               whiteSpace: "nowrap",
@@ -1004,13 +1007,14 @@ function TerminalPane({
         <div
           style={{
             position: "absolute",
-            inset: 40,
+            inset: isMobileViewport ? 12 : 40,
             zIndex: 20,
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
             background: "var(--tvx-overlay)",
-            padding: 16,
+            padding: isMobileViewport ? 10 : 16,
+            overflowY: "auto",
           }}
         >
           <Glass variant="regular" style={{ width: 400, maxWidth: "100%", borderRadius: 18, padding: 20, display: "flex", flexDirection: "column", gap: 12 }}>
@@ -1508,6 +1512,7 @@ function SplitTreeRenderer({
 }
 
 export function TerminalWorkspace() {
+  const isMobile = useIsMobile();
   const tabs = useTerminvoxStore((s) => s.tabs);
   const activeTabId = useTerminvoxStore((s) => s.activeTabId);
   const section = useTerminvoxStore((s) => s.section);
@@ -1524,14 +1529,14 @@ export function TerminalWorkspace() {
   if (tabs.length === 0 || !activeTab) {
     return (
       <div
+        className="tvx-page"
         style={{
-          height: "100%",
           display: "flex",
           flexDirection: "column",
           alignItems: "center",
           justifyContent: "center",
           gap: 16,
-          padding: "70px 24px 24px",
+          overflowY: "auto",
         }}
       >
         <div style={{ textAlign: "center", maxWidth: 460 }}>
@@ -1568,12 +1573,21 @@ export function TerminalWorkspace() {
   const leafCount = collectLeafPanes(activeTab.root).length;
 
   return (
-    <div style={{ width: "100%", height: "100%", paddingTop: 56, display: "flex", flexDirection: "column" }}>
+    <div
+      style={{
+        width: "100%",
+        height: "100%",
+        paddingTop: isMobile ? "calc(50px + var(--tvx-safe-top))" : "calc(56px + var(--tvx-safe-top))",
+        paddingBottom: isMobile ? "calc(62px + var(--tvx-safe-bottom))" : "var(--tvx-safe-bottom)",
+        display: "flex",
+        flexDirection: "column",
+      }}
+    >
       {/* Workspace Tab Strip */}
       <div
         style={{
-          height: 36,
-          padding: "0 12px",
+          minHeight: 36,
+          padding: "4px 12px",
           background: "var(--tvx-toolbar-bg)",
           borderBottom: "1px solid var(--tvx-border)",
           display: "flex",
@@ -1582,7 +1596,7 @@ export function TerminalWorkspace() {
           gap: 8,
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 6, overflowX: "auto", minWidth: 0 }}>
+        <div className="tvx-no-scrollbar" style={{ display: "flex", alignItems: "center", gap: 6, overflowX: "auto", minWidth: 0 }}>
           {tabs.map((tab) => {
             const isActive = tab.id === activeTab.id;
             return (
@@ -1632,11 +1646,11 @@ export function TerminalWorkspace() {
               </div>
             );
           })}
-          <Button size="sm" onClick={() => void openLocalShell("auto")}>
+          <Button size="sm" style={{ whiteSpace: "nowrap", flexShrink: 0 }} onClick={() => void openLocalShell("auto")}>
             + Вкладка
           </Button>
-          <Button size="sm" onClick={() => setPaletteOpen(true)}>
-            + Хост (⌘K)
+          <Button size="sm" style={{ whiteSpace: "nowrap", flexShrink: 0 }} onClick={() => setPaletteOpen(true)}>
+            {isMobile ? "+ Хост" : "+ Хост (⌘K)"}
           </Button>
         </div>
 

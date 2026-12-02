@@ -1,9 +1,11 @@
 import { useState } from "react";
 import { Button, Input, Select, Switch } from "glisse";
 import type { TunnelDirection } from "@terminvox/core";
+import { useIsMobile } from "../hooks/useIsMobile";
 import { useTerminvoxStore } from "../store/useTerminvoxStore";
 
 export function TunnelStudioView() {
+  const isMobile = useIsMobile();
   const snapshot = useTerminvoxStore((s) => s.snapshot);
   const activeTunnels = useTerminvoxStore((s) => s.activeTunnels);
   const addTunnelRule = useTerminvoxStore((s) => s.addTunnelRule);
@@ -48,9 +50,8 @@ export function TunnelStudioView() {
 
   return (
     <div
+      className="tvx-page"
       style={{
-        height: "100%",
-        padding: "70px 24px 24px",
         display: "flex",
         flexDirection: "column",
         gap: 18,
@@ -66,22 +67,19 @@ export function TunnelStudioView() {
 
       {/* Builder Bar */}
       <div
+        className="tvx-tunnel-builder"
         style={{
           padding: 14,
           borderRadius: 14,
           border: "1px solid var(--tvx-border)",
           background: "var(--tvx-surface)",
-          display: "grid",
-          gridTemplateColumns: "1.3fr 1fr 0.8fr 0.7fr 1fr 0.7fr auto",
-          gap: 10,
-          alignItems: "end",
         }}
       >
-        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+        <div className="tvx-span-full" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
           <label htmlFor="tun-lbl" style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Название</label>
           <Input id="tun-lbl" size="sm" value={label} onValueChange={setLabel} placeholder="Postgres Primary" />
         </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+        <div className="tvx-span-full" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
           <label htmlFor="tun-host" style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>SSH-хост</label>
           <Select
             id="tun-host"
@@ -123,7 +121,7 @@ export function TunnelStudioView() {
           <label htmlFor="tun-tp" style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Цел. порт</label>
           <Input id="tun-tp" size="sm" value={targetPort} onValueChange={setTargetPort} disabled={direction === "dynamic"} placeholder="5432" />
         </div>
-        <Button size="sm" variant="filled" onClick={() => void handleCreate()}>
+        <Button className="tvx-span-full" size="sm" variant="filled" onClick={() => void handleCreate()}>
           Создать
         </Button>
       </div>
@@ -157,6 +155,60 @@ export function TunnelStudioView() {
               + Добавить SSH-сервер
             </Button>
           )}
+        </div>
+      ) : isMobile ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {rules.map((rule) => {
+            const live = activeTunnels.find((a) => a.ruleId === rule.id);
+            const hostLabel = hosts.find((h) => h.id === rule.hostId)?.label || rule.hostId;
+            return (
+              <div
+                key={rule.id}
+                style={{
+                  padding: 14,
+                  borderRadius: 14,
+                  border: "1px solid var(--tvx-border)",
+                  background: "var(--tvx-surface)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontWeight: 600, fontSize: 14 }}>{rule.label}</span>
+                  <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "var(--tvx-accent)" }}>
+                    {rule.direction === "local" ? "-L Local" : rule.direction === "remote" ? "-R Remote" : "-D SOCKS5"}
+                  </span>
+                </div>
+                <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "var(--tvx-text-secondary)", overflowWrap: "anywhere" }}>
+                  {rule.bindAddress}:{rule.localPort} ──▶ {hostLabel}
+                  {rule.direction !== "dynamic" ? ` ──▶ ${rule.targetHost}:${rule.targetPort}` : " (SOCKS5)"}
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-muted)" }}>
+                    {live ? `${live.activeConnections} conn · ${live.bytesRx + live.bytesTx} Б` : "Остановлен"}
+                  </span>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+                    <Switch
+                      aria-label={`Переключить ${rule.label}`}
+                      checked={Boolean(live)}
+                      onCheckedChange={async () => {
+                        setErrorMsg(null);
+                        try {
+                          await toggleTunnel(rule);
+                        } catch (err) {
+                          setErrorMsg(err instanceof Error ? err.message : String(err));
+                        }
+                      }}
+                    />
+                    <Button size="sm" destructive onClick={() => void deleteTunnelRule(rule.id)}>
+                      ×
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
         </div>
       ) : (
         <div

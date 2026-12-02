@@ -1,9 +1,11 @@
 import { useMemo, useState } from "react";
 import { Button, Input, Modal, SearchField, Select } from "glisse";
 import { resolveEffectiveHostConfig, TERMIUS_THEMES, type EnvironmentKind, type HostGroup } from "@terminvox/core";
+import { useIsMobile } from "../hooks/useIsMobile";
 import { useTerminvoxStore } from "../store/useTerminvoxStore";
 
 export function HostsVaultView() {
+  const isMobile = useIsMobile();
   const snapshot = useTerminvoxStore((s) => s.snapshot);
   const tabs = useTerminvoxStore((s) => s.tabs);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
@@ -79,12 +81,11 @@ export function HostsVaultView() {
 
   return (
     <div
+      className="tvx-page"
       style={{
-        height: "100%",
-        padding: "70px 24px 24px",
         display: "flex",
         flexDirection: "column",
-        gap: 16,
+        gap: isMobile ? 12 : 16,
         overflow: "hidden",
       }}
     >
@@ -99,8 +100,8 @@ export function HostsVaultView() {
           </p>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <div style={{ width: 250 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", width: isMobile ? "100%" : "auto" }}>
+          <div style={{ width: isMobile ? "100%" : 250 }}>
             <SearchField
               aria-label="Поиск хостов"
               size="sm"
@@ -172,6 +173,126 @@ export function HostsVaultView() {
             </Button>
             <Button onClick={() => openHostModal(null)}>Импорт ~/.ssh/config / PuTTY</Button>
             <Button onClick={() => void openLocalShell("auto")}>Открыть локальный терминал</Button>
+          </div>
+        </div>
+      ) : isMobile ? (
+        <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 10, minHeight: 0, overflowY: "auto" }}>
+          {showSidebar && (
+            <div className="tvx-no-scrollbar" style={{ display: "flex", gap: 6, overflowX: "auto", flexShrink: 0, paddingBottom: 2 }}>
+              <Button size="sm" variant={selectedGroupId === "all" ? "filled" : "glass"} onClick={() => setSelectedGroupId("all")}>
+                Все ({activeHosts.length})
+              </Button>
+              {activeGroups.map((g) => (
+                <Button
+                  key={g.id}
+                  size="sm"
+                  variant={selectedGroupId === g.id ? "filled" : "glass"}
+                  onClick={() => setSelectedGroupId(g.id)}
+                >
+                  {g.name}
+                </Button>
+              ))}
+              {activeWorkspaces.map((ws) => (
+                <Button key={ws.id} size="sm" onClick={() => void launchWorkspacePreset(ws)}>
+                  ⊞ {ws.name}
+                </Button>
+              ))}
+            </div>
+          )}
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {filteredHosts.map((host) => {
+              const eff = resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
+              const envColor =
+                host.environment === "prod"
+                  ? "var(--tvx-danger)"
+                  : host.environment === "staging"
+                    ? "var(--tvx-warning)"
+                    : "var(--tvx-muted)";
+
+              return (
+                <div
+                  key={host.id}
+                  style={{
+                    borderRadius: 14,
+                    border: "1px solid var(--tvx-border)",
+                    background: "var(--tvx-surface)",
+                    padding: 14,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 15, fontWeight: 600, overflowWrap: "anywhere" }}>{host.label}</div>
+                      <div style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>
+                        {host.protocol.toUpperCase()}
+                        {host.groupId && groupsMap.get(host.groupId) ? ` · ${groupsMap.get(host.groupId)?.name}` : ""}
+                      </div>
+                    </div>
+                    <span style={{ fontSize: 11, fontWeight: 700, color: envColor, flexShrink: 0 }}>
+                      {host.environment.toUpperCase()}
+                    </span>
+                  </div>
+
+                  <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12.5, color: "var(--tvx-text-secondary)", overflowWrap: "anywhere" }}>
+                    {eff.username}@{host.address}:{host.port}
+                  </div>
+
+                  {host.tags.length > 0 && (
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {host.tags.map((t) => (
+                        <span
+                          key={t}
+                          style={{
+                            fontSize: 11,
+                            color: "var(--tvx-text-secondary)",
+                            background: "var(--tvx-subtle)",
+                            padding: "2px 6px",
+                            borderRadius: 6,
+                          }}
+                        >
+                          {t}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <Button size="sm" variant="filled" onClick={() => void openHostSession(host)}>
+                      Подключиться
+                    </Button>
+                    {tabs.length > 0 && (
+                      <Button size="sm" onClick={() => void openHostSession(host, { inSplit: "vertical" })}>
+                        Сплит
+                      </Button>
+                    )}
+                    <Button size="sm" onClick={() => void openHostInSftp(host.id)}>
+                      SFTP
+                    </Button>
+                    <Button size="sm" onClick={() => openHostModal(host.id)}>
+                      Изм.
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
+            {filteredHosts.length === 0 && (
+              <div
+                style={{
+                  padding: 24,
+                  borderRadius: 14,
+                  border: "1px solid var(--tvx-border)",
+                  background: "var(--tvx-surface)",
+                  textAlign: "center",
+                  color: "var(--tvx-muted)",
+                  fontSize: 13,
+                }}
+              >
+                По фильтру ничего не найдено.
+              </div>
+            )}
           </div>
         </div>
       ) : (

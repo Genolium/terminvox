@@ -1,8 +1,10 @@
 import { useState } from "react";
 import { Button, Input, Modal, Select } from "glisse";
+import { useIsMobile } from "../hooks/useIsMobile";
 import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
 
 export function KeychainSecurityView() {
+  const isMobile = useIsMobile();
   const snapshot = useTerminvoxStore((s) => s.snapshot);
   const addKeyRecord = useTerminvoxStore((s) => s.addKeyRecord);
   const deleteKeyRecord = useTerminvoxStore((s) => s.deleteKeyRecord);
@@ -118,23 +120,22 @@ export function KeychainSecurityView() {
 
   return (
     <div
+      className="tvx-page"
       style={{
-        height: "100%",
-        padding: "70px 24px 24px",
         display: "flex",
         flexDirection: "column",
         gap: 20,
         overflowY: "auto",
       }}
     >
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
         <div>
           <h2 style={{ fontSize: 17, fontWeight: 600 }}>Keychain · SSH-ключи, Identities и Known Hosts</h2>
           <p style={{ fontSize: 13, color: "var(--tvx-muted)" }}>
             Генерация и импорт OpenSSH-ключей, многоразовые профили входа (Identities) и защита от MitM.
           </p>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           {feedback && <span style={{ fontSize: 12.5, color: "var(--tvx-emerald)" }}>{feedback}</span>}
           <Button size="sm" onClick={() => setImportOpen(true)}>
             Импорт .pem / ключа
@@ -167,7 +168,7 @@ export function KeychainSecurityView() {
               placeholder="work-ed25519"
             />
           </div>
-          <div style={{ width: 160, display: "flex", flexDirection: "column", gap: 4 }}>
+          <div style={{ width: isMobile ? "100%" : 160, display: "flex", flexDirection: "column", gap: 4 }}>
             <label htmlFor="keygen-algo" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
               Алгоритм
             </label>
@@ -188,7 +189,7 @@ export function KeychainSecurityView() {
             Сгенерировать SSH-ключ
           </Button>
           {activeHosts.length > 0 && (
-            <div style={{ width: 200, display: "flex", flexDirection: "column", gap: 4 }}>
+            <div style={{ width: isMobile ? "100%" : 200, display: "flex", flexDirection: "column", gap: 4 }}>
               <label htmlFor="copyid-host" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
                 Цель для ssh-copy-id
               </label>
@@ -207,6 +208,50 @@ export function KeychainSecurityView() {
         {activeKeys.length === 0 ? (
           <div style={{ padding: 18, textAlign: "center", fontSize: 13, color: "var(--tvx-muted)" }}>
             В сейфе пока нет SSH-ключей. Сгенерируйте новую пару Ed25519 или импортируйте существующий приватный ключ.
+          </div>
+        ) : isMobile ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {activeKeys.map((k) => (
+              <div
+                key={k.id}
+                style={{
+                  padding: 12,
+                  borderRadius: 10,
+                  border: "1px solid var(--tvx-border-soft)",
+                  background: "var(--tvx-elevated)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontWeight: 600, fontSize: 13.5 }}>{k.label}</span>
+                  <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-accent)" }}>{k.algorithm}</span>
+                </div>
+                <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-muted)", overflowWrap: "anywhere" }}>
+                  {k.fingerprintSha256}
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(k.publicKey);
+                      setFeedback("Публичный ключ скопирован");
+                    }}
+                  >
+                    Копировать .pub
+                  </Button>
+                  {activeHosts.length > 0 && (
+                    <Button size="sm" onClick={() => void handleCopyId(k.publicKey)}>
+                      ssh-copy-id
+                    </Button>
+                  )}
+                  <Button size="sm" destructive onClick={() => void deleteKeyRecord(k.id)}>
+                    ×
+                  </Button>
+                </div>
+              </div>
+            ))}
           </div>
         ) : (
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
@@ -255,7 +300,7 @@ export function KeychainSecurityView() {
       </div>
 
       {/* Bottom 2 Columns: Identities + Known Hosts */}
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+      <div className="tvx-grid-2">
         <div
           style={{
             padding: 16,
@@ -268,11 +313,11 @@ export function KeychainSecurityView() {
           }}
         >
           <h3 style={{ fontSize: 15, fontWeight: 600 }}>Identities (связки логин + ключ/пароль)</h3>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr auto", gap: 8, alignItems: "end" }}>
+          <div className="tvx-identity-grid">
             <Input aria-label="Название профиля" size="sm" value={idLabel} onValueChange={setIdLabel} placeholder="DevOps" />
             <Input aria-label="Логин" size="sm" value={idUser} onValueChange={setIdUser} placeholder="ubuntu" />
             <Input aria-label="Пароль" size="sm" type="password" value={idPass} onValueChange={setIdPass} placeholder="Пароль (опц.)" />
-            <Button size="sm" variant="filled" onClick={() => void handleAddIdentity()}>
+            <Button className="tvx-span-full" size="sm" variant="filled" onClick={() => void handleAddIdentity()}>
               + Добавить
             </Button>
           </div>

@@ -9,7 +9,7 @@ import {
   type HostConfig,
   type TerminalTheme,
 } from "@terminvox/core";
-import { useTerminvoxStore, type SettingsTab } from "../store/useTerminvoxStore";
+import { DEFAULT_VOXAI_MODELS, useTerminvoxStore, type SettingsTab } from "../store/useTerminvoxStore";
 
 const auditDateFormatter = new Intl.DateTimeFormat("ru-RU", {
   year: "numeric",
@@ -283,7 +283,7 @@ export function SettingsAccountModal() {
                   gap: 10,
                 }}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <div>
                     <div style={{ fontWeight: 600, fontSize: 14 }}>{authUser.displayName}</div>
                     <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "var(--tvx-muted)" }}>{authUser.email}</div>
@@ -293,10 +293,17 @@ export function SettingsAccountModal() {
                   </Button>
                 </div>
 
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12.5 }}>
-                  <span style={{ color: "var(--tvx-muted)" }}>{syncStatus}</span>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12.5, gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                    <span style={{ color: "var(--tvx-muted)" }}>{syncStatus}</span>
+                    <span style={{ fontSize: 11, color: masterKey ? "var(--tvx-emerald)" : "var(--tvx-warning)" }}>
+                      {masterKey
+                        ? "Автосинхронизация E2EE включена (при изменениях и каждые 30 сек)"
+                        : "Для автосинхронизации задайте мастер-пароль во вкладке «Безопасность»."}
+                    </span>
+                  </div>
                   <Button size="sm" variant="filled" onClick={() => void syncNow()}>
-                    Синхронизировать E2EE
+                    Синхронизировать сейчас
                   </Button>
                 </div>
 
@@ -325,11 +332,12 @@ export function SettingsAccountModal() {
                   gap: 10,
                 }}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <span style={{ fontSize: 13.5, fontWeight: 600 }}>Подключить аккаунт VoxSync</span>
                   <SegmentedControl
                     aria-label="Вход или регистрация"
                     size="sm"
+                    style={{ "--lg-tab-width": "104px" } as React.CSSProperties}
                     value={authMode}
                     onValueChange={(v) => setAuthMode(v as "login" | "register")}
                     items={[
@@ -338,7 +346,7 @@ export function SettingsAccountModal() {
                     ]}
                   />
                 </div>
-                <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr) auto", gap: 8, alignItems: "end" }}>
+                <div className="tvx-auth-inline-grid">
                   <Input
                     aria-label="Email"
                     size="sm"
@@ -375,6 +383,8 @@ export function SettingsAccountModal() {
                   style={{
                     display: "flex",
                     justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
                     fontSize: 12,
                     padding: "3px 0",
                     color: "var(--tvx-text-secondary)",
@@ -395,8 +405,8 @@ export function SettingsAccountModal() {
 
         {settingsTab === "security" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            <div style={{ display: "flex", gap: 8, alignItems: "end" }}>
-              <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 4 }}>
+            <div style={{ display: "flex", gap: 8, alignItems: "end", flexWrap: "wrap" }}>
+              <div style={{ flex: "1 1 200px", minWidth: 0, display: "flex", flexDirection: "column", gap: 4 }}>
                 <label htmlFor="sec-master-pw" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
                   {masterKey ? "Задать новый мастер-пароль E2EE" : "Установить мастер-пароль E2EE (Scrypt + XChaCha20)"}
                 </label>
@@ -426,7 +436,7 @@ export function SettingsAccountModal() {
               </Button>
             </div>
 
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <span style={{ fontSize: 13 }}>Автоблокировка сейфа при простое</span>
               <Select
                 aria-label="Автоблокировка"
@@ -500,7 +510,7 @@ export function SettingsAccountModal() {
                 <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Мигающий курсор</span>
                 <Switch aria-label="Мигающий курсор" checked={cursorBlink} onCheckedChange={setCursorBlink} />
               </div>
-              <div style={{ width: 220 }}>
+              <div style={{ flex: "1 1 180px", maxWidth: "100%" }}>
                 <SearchField aria-label="Поиск темы" size="sm" value={themeQuery} onValueChange={setThemeQuery} placeholder="Dracula, Nord..." />
               </div>
             </div>
@@ -548,9 +558,11 @@ export function SettingsAccountModal() {
               })}
             </div>
 
-            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-              <Input aria-label="Имя .itermcolors темы" size="sm" value={itermName} onValueChange={setItermName} placeholder="Имя темы" />
-              <div style={{ flex: 1 }}>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <div style={{ flex: "1 1 140px", minWidth: 0 }}>
+                <Input aria-label="Имя .itermcolors темы" size="sm" value={itermName} onValueChange={setItermName} placeholder="Имя темы" />
+              </div>
+              <div style={{ flex: "2 1 180px", minWidth: 0 }}>
                 <Input aria-label="XML .itermcolors" size="sm" value={itermXml} onValueChange={setItermXml} placeholder="XML из .itermcolors..." />
               </div>
               <Button
@@ -572,7 +584,7 @@ export function SettingsAccountModal() {
 
         {settingsTab === "ai" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+            <div className="tvx-modal-grid">
               <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                 <label htmlFor="ai-prov" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Провайдер VoxAI (Ctrl+I)</label>
                 <Select
@@ -590,7 +602,13 @@ export function SettingsAccountModal() {
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                 <label htmlFor="ai-mod" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Модель</label>
-                <Input id="ai-mod" size="sm" value={voxAiConfig.model} onValueChange={(model) => setVoxAiConfig({ model })} placeholder="qwen2.5-coder:7b" />
+                <Input
+                  id="ai-mod"
+                  size="sm"
+                  value={voxAiConfig.model}
+                  onValueChange={(model) => setVoxAiConfig({ model })}
+                  placeholder={DEFAULT_VOXAI_MODELS[voxAiConfig.provider]}
+                />
               </div>
             </div>
             <Input
@@ -623,7 +641,7 @@ export function SettingsAccountModal() {
                   fontSize: 12,
                 }}
               />
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <span style={{ fontSize: 12, color: "var(--tvx-emerald)" }}>{cloudMsg || ""}</span>
                 <Button size="sm" variant="filled" onClick={() => void handleImportCloudInventory()}>
                   Импортировать серверы

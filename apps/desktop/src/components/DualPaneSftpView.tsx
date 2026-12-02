@@ -5,12 +5,14 @@ import { javascript } from "@codemirror/lang-javascript";
 import { json } from "@codemirror/lang-json";
 import { yaml } from "@codemirror/lang-yaml";
 import { oneDark } from "@codemirror/theme-one-dark";
-import { Button, Input, Modal, Progress, Select, Switch } from "glisse";
+import { Button, Input, Modal, Progress, SegmentedControl, Select, Switch } from "glisse";
 import { getThemeById, toBase64 } from "@terminvox/core";
 import type { SftpEntry } from "@terminvox/transport";
+import { useIsMobile } from "../hooks/useIsMobile";
 import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
 
 export function DualPaneSftpView() {
+  const isMobile = useIsMobile();
   const snapshot = useTerminvoxStore((s) => s.snapshot);
   const sessions = useTerminvoxStore((s) => s.sessions);
   const transfers = useTerminvoxStore((s) => s.transfers);
@@ -31,6 +33,7 @@ export function DualPaneSftpView() {
   const [leftEntries, setLeftEntries] = useState<SftpEntry[]>([]);
   const [rightEntries, setRightEntries] = useState<SftpEntry[]>([]);
   const [showHidden, setShowHidden] = useState(true);
+  const [mobilePane, setMobilePane] = useState<"left" | "right">(() => (sshSessions.length > 0 ? "right" : "left"));
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [dragHoverSide, setDragHoverSide] = useState<"left" | "right" | null>(null);
 
@@ -266,21 +269,24 @@ export function DualPaneSftpView() {
       >
         <div
           style={{
-            padding: "10px 14px",
+            padding: isMobile ? "8px 10px" : "10px 14px",
             borderBottom: "1px solid var(--tvx-border)",
             display: "flex",
             gap: 8,
             alignItems: "center",
+            flexWrap: "wrap",
           }}
         >
-          <Select
-            aria-label={`Источник ${side}`}
-            size="sm"
-            value={source}
-            onValueChange={(v) => void handleSelectSource(side, v)}
-            items={sourceOptions}
-          />
-          <div style={{ flex: 1 }}>
+          <div style={{ minWidth: isMobile ? "100%" : 190 }}>
+            <Select
+              aria-label={`Источник ${side}`}
+              size="sm"
+              value={source}
+              onValueChange={(v) => void handleSelectSource(side, v)}
+              items={sourceOptions}
+            />
+          </div>
+          <div style={{ flex: 1, minWidth: 140 }}>
             <Input
               aria-label={`Путь ${side}`}
               size="sm"
@@ -340,14 +346,14 @@ export function DualPaneSftpView() {
                 <tr style={{ color: "var(--tvx-muted)", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
                   <th style={{ padding: "8px 6px", fontWeight: 500 }}>Имя</th>
                   <th style={{ padding: "8px 6px", fontWeight: 500, textAlign: "right" }}>Размер</th>
-                  <th style={{ padding: "8px 6px", fontWeight: 500, textAlign: "right" }}>Права</th>
+                  {!isMobile && <th style={{ padding: "8px 6px", fontWeight: 500, textAlign: "right" }}>Права</th>}
                   <th style={{ padding: "8px 6px", fontWeight: 500, textAlign: "right" }}>Действия</th>
                 </tr>
               </thead>
               <tbody>
                 {visible.map((entry) => (
                   <tr key={entry.path} style={{ borderBottom: "1px solid var(--tvx-border-soft)" }}>
-                    <td style={{ padding: "7px 6px" }}>
+                    <td style={{ padding: "7px 6px", maxWidth: isMobile ? 160 : undefined }}>
                       <button
                         type="button"
                         onClick={() => {
@@ -364,36 +370,39 @@ export function DualPaneSftpView() {
                           fontWeight: entry.isDirectory ? 600 : 400,
                           cursor: "pointer",
                           textAlign: "left",
+                          wordBreak: "break-word",
                         }}
                       >
                         {entry.isDirectory ? `${entry.name}/` : entry.name}
                       </button>
                     </td>
-                    <td style={{ padding: "7px 6px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)" }}>
+                    <td style={{ padding: "7px 6px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)", whiteSpace: "nowrap" }}>
                       {entry.isDirectory ? "DIR" : `${entry.size} Б`}
                     </td>
-                    <td style={{ padding: "7px 6px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "var(--tvx-emerald)" }}>
-                      {source !== "local" ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setChmodTarget({ sessionId: source, entry });
-                            setOctalMode(entry.modeOctal);
-                          }}
-                          style={{
-                            border: "none",
-                            background: "transparent",
-                            color: "var(--tvx-emerald)",
-                            fontFamily: "var(--tvx-mono)",
-                            cursor: "pointer",
-                          }}
-                        >
-                          {entry.modeOctal}
-                        </button>
-                      ) : (
-                        entry.modeOctal
-                      )}
-                    </td>
+                    {!isMobile && (
+                      <td style={{ padding: "7px 6px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "var(--tvx-emerald)" }}>
+                        {source !== "local" ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setChmodTarget({ sessionId: source, entry });
+                              setOctalMode(entry.modeOctal);
+                            }}
+                            style={{
+                              border: "none",
+                              background: "transparent",
+                              color: "var(--tvx-emerald)",
+                              fontFamily: "var(--tvx-mono)",
+                              cursor: "pointer",
+                            }}
+                          >
+                            {entry.modeOctal}
+                          </button>
+                        ) : (
+                          entry.modeOctal
+                        )}
+                      </td>
+                    )}
                     <td style={{ padding: "7px 6px", textAlign: "right" }}>
                       <div style={{ display: "inline-flex", gap: 6 }}>
                         {!entry.isDirectory && rightSource && (
@@ -427,31 +436,46 @@ export function DualPaneSftpView() {
 
   return (
     <div
+      className="tvx-page"
       style={{
-        height: "100%",
-        padding: "70px 18px 18px",
         display: "flex",
         flexDirection: "column",
         gap: 12,
+        overflow: "hidden",
       }}
     >
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <div>
           <h2 style={{ fontSize: 16, fontWeight: 600 }}>VoxTransfer · Двухпанельный SFTP</h2>
           <p style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>
             Local ↔ Remote, прямой стриминг Remote ↔ Remote и Drag-and-Drop загрузка с компьютера.
           </p>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           {statusMessage && <span style={{ fontSize: 12.5, color: "var(--tvx-emerald)" }}>{statusMessage}</span>}
           <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Скрытые файлы</span>
           <Switch aria-label="Показывать скрытые файлы" checked={showHidden} onCheckedChange={setShowHidden} />
         </div>
       </div>
 
+      {isMobile && (
+        <div className="tvx-segmented-full" style={{ "--tvx-seg-count": 2, flexShrink: 0 } as React.CSSProperties}>
+          <SegmentedControl
+            aria-label="Панель SFTP"
+            size="sm"
+            value={mobilePane}
+            onValueChange={(v) => setMobilePane(v as "left" | "right")}
+            items={[
+              { value: "left", label: "Локальный" },
+              { value: "right", label: "Удалённый" },
+            ]}
+          />
+        </div>
+      )}
+
       <div style={{ flex: 1, display: "flex", gap: 12, minHeight: 0 }}>
-        {renderPane("left", leftSource, leftPath, setLeftPath, leftEntries)}
-        {renderPane("right", rightSource, rightPath, setRightPath, rightEntries)}
+        {(!isMobile || mobilePane === "left") && renderPane("left", leftSource, leftPath, setLeftPath, leftEntries)}
+        {(!isMobile || mobilePane === "right") && renderPane("right", rightSource, rightPath, setRightPath, rightEntries)}
       </div>
 
       {transfers.length > 0 && (
@@ -489,8 +513,8 @@ export function DualPaneSftpView() {
         title={editorTarget ? `Редактор: ${editorTarget.path}` : "Редактор"}
         size="lg"
         footer={
-          <div style={{ display: "flex", justifyContent: "space-between", width: "100%", alignItems: "center" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", width: "100%", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 <span style={{ fontSize: 12.5 }}>Сохранить через sudo</span>
                 <Switch aria-label="Сохранить через sudo" checked={useSudoSave} onCheckedChange={setUseSudoSave} />
@@ -506,7 +530,7 @@ export function DualPaneSftpView() {
                 {showDiffPreview ? "Скрыть Diff" : "Показать Diff"}
               </Button>
             </div>
-            <div style={{ display: "flex", gap: 8 }}>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <Button onClick={() => setEditorTarget(null)}>Отмена</Button>
               <Button variant="filled" onClick={() => void handleSaveEditor()}>
                 Сохранить на сервер

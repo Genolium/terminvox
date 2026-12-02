@@ -275,16 +275,33 @@ export function getActiveTabSessionId(tabs: WorkspaceTab[], activeTabId: string 
   return leaves.find((l) => l.paneId === tab.activePaneId)?.sessionId ?? leaves[0]?.sessionId ?? null;
 }
 
+export const DEFAULT_VOXAI_MODELS: Record<VoxAiConfig["provider"], string> = {
+  ollama: "qwen2.5-coder:7b",
+  gemini: "gemini-2.5-flash",
+  openai: "gpt-4o-mini",
+};
+
+const DEFAULT_MODEL_VALUES = new Set(Object.values(DEFAULT_VOXAI_MODELS));
+
 function loadSavedAiConfig(): VoxAiConfig {
   try {
     const raw = localStorage.getItem(VOXAI_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<VoxAiConfig>;
+      const provider: VoxAiConfig["provider"] =
+        parsed.provider === "gemini" || parsed.provider === "openai" || parsed.provider === "ollama"
+          ? parsed.provider
+          : "ollama";
+      const rawModel = (parsed.model || "").trim();
+      const model =
+        !rawModel || (DEFAULT_MODEL_VALUES.has(rawModel) && rawModel !== DEFAULT_VOXAI_MODELS[provider])
+          ? DEFAULT_VOXAI_MODELS[provider]
+          : rawModel;
       return {
-        provider: parsed.provider || "ollama",
+        provider,
         apiKey: parsed.apiKey || "",
         endpoint: parsed.endpoint || "http://127.0.0.1:11434",
-        model: parsed.model || "qwen2.5-coder:7b",
+        model,
       };
     }
   } catch {
@@ -294,8 +311,28 @@ function loadSavedAiConfig(): VoxAiConfig {
     provider: "ollama",
     apiKey: "",
     endpoint: "http://127.0.0.1:11434",
-    model: "qwen2.5-coder:7b",
+    model: DEFAULT_VOXAI_MODELS.ollama,
   };
+}
+
+function loadSavedSyncRevision(userId: string | undefined): number {
+  if (!userId) return 0;
+  try {
+    const raw = localStorage.getItem(`terminvox_sync_rev_${userId}`);
+    const parsed = raw ? Number.parseInt(raw, 10) : 0;
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveSyncRevision(userId: string | undefined, rev: number): void {
+  if (!userId) return;
+  try {
+    localStorage.setItem(`terminvox_sync_rev_${userId}`, String(rev));
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
 let bootstrapInFlight: Promise<void> | null = null;
@@ -369,7 +406,7 @@ export interface TerminvoxState {
   initializeVaultWithPassword: (password: string) => Promise<void>;
   lockVault: () => void;
   resetLocalVault: () => Promise<void>;
-  persistSnapshot: (next: VaultSnapshot) => Promise<void>;
+  persistSnapshot: (next: VaultSnapshot, opts?: { skipAutoSync?: boolean }) => Promise<void>;
 
   upsertHost: (host: Partial<HostConfig> & { label: string; address: string }) => Promise<HostConfig>;
   deleteHost: (hostId: string) => Promise<void>;
@@ -428,7 +465,7 @@ export interface TerminvoxState {
   refreshTunnels: () => Promise<void>;
 
   setSyncServerUrl: (url: string) => void;
-  syncNow: () => Promise<void>;
+  syncNow: (opts?: { silent?: boolean }) => Promise<void>;
   setVoxAiConfig: (cfg: Partial<VoxAiConfig>) => void;
   setTerminalFontSize: (size: number) => void;
   setCursorBlink: (blink: boolean) => void;
@@ -439,6 +476,27 @@ export interface TerminvoxState {
 
 export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
   let eventUnsubscribed = false;
+  let syncInFlight: Promise<void> | null = null;
+  let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  let localChangesPending = false;
+
+  const clearAutoSyncTimer = () => {
+    if (autoSyncTimer) {
+      clearTimeout(autoSyncTimer);
+      autoSyncTimer = null;
+    }
+  };
+
+  const scheduleAutoSync = (delayMs = 1500) => {
+    clearAutoSyncTimer();
+    autoSyncTimer = setTimeout(() => {
+      autoSyncTimer = null;
+      const st = get();
+      if (st.authUser && st.masterKey && st.gatewayOnline) {
+        void st.syncNow({ silent: true });
+      }
+    }, delayMs);
+  };
 
   const ensureEventSubscription = () => {
     if (eventUnsubscribed) return;
@@ -684,6 +742,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
                 authUser: loggedUser,
                 authDevices: devices,
                 accountMode: "cloud",
+                syncRevision: loadSavedSyncRevision(loggedUser.id),
                 syncStatus: `Подключён ${loggedUser.email}`,
               });
             } catch {
@@ -795,6 +854,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       set({
         authUser: res.user,
         accountMode: "cloud",
+        syncRevision: loadSavedSyncRevision(res.user.id),
         syncStatus: `Аккаунт ${res.user.email} подключён`,
       });
       const stored = await backend.loadEncryptedVault();
@@ -802,12 +862,15 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         try {
           const remoteSnap = decryptPayload<VaultSnapshot>(get().masterKey!, stored.blob, "terminvox-vault:v1");
           const merged = mergeVaultSnapshots(get().snapshot, remoteSnap);
-          await get().persistSnapshot(merged);
+          await get().persistSnapshot(merged, { skipAutoSync: true });
         } catch {
           // Different vault epoch on server; keep current or unlock separately
         }
       } else if (get().masterKey) {
-        await get().persistSnapshot(get().snapshot);
+        await get().persistSnapshot(get().snapshot, { skipAutoSync: true });
+      }
+      if (get().masterKey) {
+        void get().syncNow({ silent: true });
       }
       await get().refreshAuditLogs();
     },
@@ -822,6 +885,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       set({
         authUser: res.user,
         accountMode: "cloud",
+        syncRevision: loadSavedSyncRevision(res.user.id),
         syncStatus: `Вход выполнен: ${res.user.email}`,
       });
       const me = await backend.authMe().catch(() => null);
@@ -833,8 +897,9 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           try {
             const remoteSnap = decryptPayload<VaultSnapshot>(get().masterKey!, stored.blob, "terminvox-vault:v1");
             const merged = mergeVaultSnapshots(get().snapshot, remoteSnap);
-            await get().persistSnapshot(merged);
+            await get().persistSnapshot(merged, { skipAutoSync: true });
             set({ hasEncryptedVaultOnDisk: true, vaultSaltB64: stored.saltB64 });
+            void get().syncNow({ silent: true });
             return;
           } catch {
             // Account vault uses another master password -> lock cleanly for unlock
@@ -846,6 +911,8 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           masterKey: null,
           lifecycle: "locked",
         });
+      } else if (get().masterKey) {
+        void get().syncNow({ silent: true });
       }
       await get().refreshAuditLogs();
     },
@@ -890,6 +957,9 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           lifecycle: "ready",
           section: "hosts",
         });
+        if (get().authUser) {
+          void get().syncNow({ silent: true });
+        }
       } else {
         localStorage.setItem(PLAIN_VAULT_KEY, JSON.stringify(nextSnap));
         localStorage.setItem(ONBOARDING_DONE_KEY, "1");
@@ -902,6 +972,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     logoutAccount: async () => {
+      clearAutoSyncTimer();
       try {
         await backend.authLogout();
       } catch {
@@ -945,6 +1016,9 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         hasEncryptedVaultOnDisk: true,
         lifecycle: "ready",
       });
+      if (get().authUser) {
+        void get().syncNow({ silent: true });
+      }
     },
 
     initializeVaultWithPassword: async (password) => {
@@ -965,9 +1039,13 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         hasEncryptedVaultOnDisk: true,
         lifecycle: "ready",
       });
+      if (get().authUser) {
+        void get().syncNow({ silent: true });
+      }
     },
 
     lockVault: () => {
+      clearAutoSyncTimer();
       const key = get().masterKey;
       if (!key) return;
       zeroizeBytes(key);
@@ -985,6 +1063,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     resetLocalVault: async () => {
+      clearAutoSyncTimer();
       zeroizeBytes(get().masterKey);
       for (const sid of Object.keys(get().sessions)) {
         clearSessionBuffer(sid);
@@ -1021,14 +1100,20 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       });
     },
 
-    persistSnapshot: async (next) => {
+    persistSnapshot: async (next, opts) => {
       set({ snapshot: next });
-      const { masterKey, vaultSaltB64 } = get();
+      const { masterKey, vaultSaltB64, authUser, gatewayOnline } = get();
       if (masterKey && vaultSaltB64) {
         const blob = encryptPayload(masterKey, next, "terminvox-vault:v1");
         await backend.saveEncryptedVault({ saltB64: vaultSaltB64, blob, updatedAt: Date.now() });
       } else {
         localStorage.setItem(PLAIN_VAULT_KEY, JSON.stringify(next));
+      }
+      if (!opts?.skipAutoSync) {
+        localChangesPending = true;
+        if (authUser && masterKey && gatewayOnline) {
+          scheduleAutoSync(1500);
+        }
       }
     },
 
@@ -1663,46 +1748,115 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       set({ syncServerUrl: url });
     },
 
-    syncNow: async () => {
-      const { masterKey, snapshot, syncRevision } = get();
-      const vaultId = snapshot.vaults[0]?.id || "vault_personal";
-      if (!masterKey) {
-        set({ syncStatus: "Задайте мастер-пароль для E2EE синхронизации" });
+    syncNow: async (opts) => {
+      if (syncInFlight) return syncInFlight;
+      const st = get();
+      const { authUser, gatewayOnline, masterKey } = st;
+      if (!authUser || !gatewayOnline) {
+        if (!opts?.silent && !gatewayOnline) {
+          set({ syncStatus: "Ожидание сервера синхронизации..." });
+        }
         return;
       }
-      const rev = syncRevision + 1;
-      const blob = encryptPayload(masterKey, snapshot, `${vaultId}:snapshot:${rev}`);
-      const push = await backend.syncPush(vaultId, {
-        vaultId,
-        recordId: "snapshot",
-        revision: rev,
-        hlc: `${Date.now()}:0:desktop`,
-        blob,
-      });
-      const pulled = await backend.syncPull(vaultId, syncRevision);
-      let merged = snapshot;
-      for (const env of pulled.envelopes) {
-        try {
-          const remoteSnap = decryptPayload<VaultSnapshot>(
-            masterKey,
-            env.blob,
-            `${vaultId}:${env.recordId}:${env.revision}`
-          );
-          merged = mergeVaultSnapshots(merged, remoteSnap);
-        } catch {
-          // Skip envelopes from other key epochs
+      if (!masterKey) {
+        if (!opts?.silent) {
+          set({ syncStatus: "Задайте мастер-пароль (Безопасность) для автосинхронизации E2EE" });
         }
+        return;
       }
-      await get().persistSnapshot(merged);
-      set({
-        syncRevision: Math.max(push.revision, pulled.latestRevision),
-        syncStatus: `Синхронизировано (rev ${Math.max(push.revision, pulled.latestRevision)})`,
-      });
+
+      const run = (async () => {
+        try {
+          const current = get();
+          const currentKey = current.masterKey;
+          if (!currentKey || !current.authUser) return;
+          const vaultId = current.snapshot.vaults[0]?.id || "vault_personal";
+          const sinceRev = current.syncRevision;
+
+          const pulled = await backend.syncPull(vaultId, sinceRev);
+          let merged = current.snapshot;
+          let pulledAny = false;
+          let latestRemoteSnap: VaultSnapshot | null = null;
+          for (const env of pulled.envelopes) {
+            try {
+              const remoteSnap = decryptPayload<VaultSnapshot>(
+                currentKey,
+                env.blob,
+                `${vaultId}:${env.recordId}:${env.revision}`
+              );
+              merged = mergeVaultSnapshots(merged, remoteSnap);
+              latestRemoteSnap = remoteSnap;
+              pulledAny = true;
+            } catch {
+              // Skip envelopes from other key epochs
+            }
+          }
+
+          let nextRev = Math.max(sinceRev, pulled.latestRevision);
+          const mergedChangedFromRemote =
+            latestRemoteSnap !== null && JSON.stringify(merged) !== JSON.stringify(latestRemoteSnap);
+          const shouldPush =
+            localChangesPending ||
+            (sinceRev === 0 && pulled.latestRevision === 0) ||
+            mergedChangedFromRemote;
+
+          if (shouldPush) {
+            const pushRev = nextRev + 1;
+            const blob = encryptPayload(currentKey, merged, `${vaultId}:snapshot:${pushRev}`);
+            const push = await backend.syncPush(vaultId, {
+              vaultId,
+              recordId: "snapshot",
+              revision: pushRev,
+              hlc: `${Date.now()}:0:desktop`,
+              blob,
+            });
+            nextRev = Math.max(nextRev, push.revision);
+          }
+
+          localChangesPending = false;
+          if (pulledAny) {
+            await get().persistSnapshot(merged, { skipAutoSync: true });
+          }
+
+          saveSyncRevision(current.authUser.id, nextRev);
+          const timeStr = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" }).format(new Date());
+          set({
+            syncRevision: nextRev,
+            syncStatus: `Автосинхронизация · rev ${nextRev} (${timeStr})`,
+          });
+        } catch (err) {
+          if (opts?.silent) {
+            set({ syncStatus: "Ожидание сервера синхронизации..." });
+          } else {
+            throw err;
+          }
+        }
+      })();
+
+      syncInFlight = run;
+      try {
+        await run;
+      } finally {
+        syncInFlight = null;
+      }
     },
 
     setVoxAiConfig: (cfg) =>
       set((s) => {
-        const next = { ...s.voxAiConfig, ...cfg };
+        const nextProvider = cfg.provider ?? s.voxAiConfig.provider;
+        let nextModel = cfg.model !== undefined ? cfg.model : s.voxAiConfig.model;
+        if (cfg.provider && cfg.provider !== s.voxAiConfig.provider && cfg.model === undefined) {
+          const curTrimmed = s.voxAiConfig.model.trim();
+          if (!curTrimmed || DEFAULT_MODEL_VALUES.has(curTrimmed)) {
+            nextModel = DEFAULT_VOXAI_MODELS[nextProvider];
+          }
+        }
+        const next: VoxAiConfig = {
+          ...s.voxAiConfig,
+          ...cfg,
+          provider: nextProvider,
+          model: nextModel,
+        };
         localStorage.setItem(VOXAI_STORAGE_KEY, JSON.stringify(next));
         return { voxAiConfig: next };
       }),

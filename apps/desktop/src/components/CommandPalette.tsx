@@ -9,9 +9,11 @@ import {
   TERMIUS_THEMES,
   buildImportedEntities,
 } from "@terminvox/core";
+import { useIsMobile } from "../hooks/useIsMobile";
 import { backend, getActiveTabSessionId, useTerminvoxStore } from "../store/useTerminvoxStore";
 
 export function CommandPalette() {
+  const isMobile = useIsMobile();
   const paletteOpen = useTerminvoxStore((s) => s.paletteOpen);
   const setPaletteOpen = useTerminvoxStore((s) => s.setPaletteOpen);
   const snapshot = useTerminvoxStore((s) => s.snapshot);
@@ -130,25 +132,28 @@ export function CommandPalette() {
         display: "flex",
         alignItems: "flex-start",
         justifyContent: "center",
-        paddingTop: 112,
+        paddingTop: isMobile ? "calc(14px + var(--tvx-safe-top))" : 112,
+        paddingBottom: isMobile ? "calc(14px + var(--tvx-safe-bottom))" : 24,
       }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setPaletteOpen(false);
       }}
     >
-      <div style={{ width: 680, maxWidth: "calc(100vw - 32px)" }}>
+      <div style={{ width: 680, maxWidth: "calc(100vw - 24px)" }}>
         <Glass
           variant="regular"
           style={{
             borderRadius: 22,
-            padding: 16,
+            padding: isMobile ? 12 : 16,
             display: "flex",
             flexDirection: "column",
             gap: 12,
+            maxHeight: "calc(100dvh - 28px - var(--tvx-safe-top) - var(--tvx-safe-bottom))",
+            overflowY: "auto",
           }}
         >
-          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            <div style={{ flex: 1 }}>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: isMobile ? "wrap" : "nowrap" }}>
+            <div style={{ flex: "1 1 200px", minWidth: 0 }}>
               <SearchField
                 ref={inputRef}
                 aria-label="Поиск хостов, сниппетов или быстрый вход ssh"

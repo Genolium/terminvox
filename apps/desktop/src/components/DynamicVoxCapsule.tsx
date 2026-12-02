@@ -1,9 +1,23 @@
 import { Button, Glass, SegmentedControl } from "glisse";
-import { Lock, Palette, Settings } from "lucide-react";
+import {
+  Code2,
+  FolderSync,
+  KeyRound,
+  Lock,
+  Network,
+  Palette,
+  Search,
+  Server,
+  Settings,
+  Terminal,
+} from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
+import { useIsMobile } from "../hooks/useIsMobile";
 import { collectLeafPanes, useTerminvoxStore, type AppSection } from "../store/useTerminvoxStore";
+import { TerminvoxLogo } from "./TerminvoxLogo";
 
 export function DynamicVoxCapsule() {
+  const isMobile = useIsMobile();
   const section = useTerminvoxStore((s) => s.section);
   const setSection = useTerminvoxStore((s) => s.setSection);
   const setPaletteOpen = useTerminvoxStore((s) => s.setPaletteOpen);
@@ -44,6 +58,215 @@ export function DynamicVoxCapsule() {
 
   const profileLabel = authEmail ? authEmail.split("@")[0] : authDisplayName || "Локально";
 
+  if (isMobile) {
+    const mobileTabs: Array<{
+      id: AppSection;
+      label: string;
+      badge?: number;
+      icon: typeof Server;
+    }> = [
+      { id: "hosts", label: "Хосты", icon: Server },
+      { id: "shell", label: "Шелл", badge: tabCount > 0 ? tabCount : undefined, icon: Terminal },
+      { id: "sftp", label: "SFTP", icon: FolderSync },
+      { id: "tunnels", label: "Туннели", badge: activeTunnelCount > 0 ? activeTunnelCount : undefined, icon: Network },
+      { id: "keychain", label: "Ключи", icon: KeyRound },
+      { id: "snippets", label: "Снипп.", icon: Code2 },
+    ];
+
+    return (
+      <>
+        <header
+          style={{
+            position: "fixed",
+            top: 0,
+            left: 0,
+            right: 0,
+            zIndex: 40,
+            padding: "calc(8px + var(--tvx-safe-top)) 12px 8px",
+            background: "var(--tvx-toolbar-bg)",
+            borderBottom: "1px solid var(--tvx-border)",
+            backdropFilter: "blur(16px)",
+            WebkitBackdropFilter: "blur(16px)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+            <TerminvoxLogo
+              width={22}
+              height={13}
+              tone={isProd ? "danger" : gatewayOnline ? "brand" : "warning"}
+            />
+            <span
+              style={{
+                fontSize: 13.5,
+                fontWeight: 600,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {activeContextTitle}
+            </span>
+            {!gatewayOnline ? (
+              <button
+                type="button"
+                onClick={() => void refreshGatewayHealth()}
+                title="Шлюз недоступен. Нажмите для повтора"
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  fontFamily: "var(--tvx-mono)",
+                  fontSize: 11,
+                  color: "var(--tvx-warning)",
+                  cursor: "pointer",
+                  whiteSpace: "nowrap",
+                  flexShrink: 0,
+                }}
+              >
+                Offline ↻
+              </button>
+            ) : (
+              activeMeta && (
+                <span
+                  style={{
+                    fontFamily: "var(--tvx-mono)",
+                    fontSize: 11,
+                    color: "var(--tvx-muted)",
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  {activeMeta}
+                </span>
+              )
+            )}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <Button
+              size="sm"
+              aria-label="Быстрый поиск и команды"
+              icon={<Search size={14} strokeWidth={1.7} />}
+              onClick={() => setPaletteOpen(!paletteOpen)}
+            />
+            <Button
+              size="sm"
+              aria-label="Темы оформления"
+              icon={<Palette size={14} strokeWidth={1.7} />}
+              onClick={() => openSettings("themes")}
+            />
+            <Button
+              size="sm"
+              aria-label="Настройки и аккаунт"
+              icon={<Settings size={14} strokeWidth={1.7} />}
+              onClick={() => openSettings("account")}
+            />
+            {hasMasterKey && (
+              <Button
+                size="sm"
+                aria-label="Заблокировать сейф"
+                icon={<Lock size={14} strokeWidth={1.7} />}
+                onClick={lockVault}
+              />
+            )}
+          </div>
+        </header>
+
+        <nav
+          aria-label="Разделы Terminvox"
+          style={{
+            position: "fixed",
+            bottom: 0,
+            left: 0,
+            right: 0,
+            zIndex: 40,
+            padding: "6px 6px calc(6px + var(--tvx-safe-bottom))",
+            background: "var(--tvx-toolbar-bg)",
+            borderTop: "1px solid var(--tvx-border)",
+            backdropFilter: "blur(16px)",
+            WebkitBackdropFilter: "blur(16px)",
+            display: "flex",
+            alignItems: "stretch",
+            justifyContent: "space-around",
+            gap: 2,
+          }}
+        >
+          {mobileTabs.map((item) => {
+            const Icon = item.icon;
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                aria-current={active ? "page" : undefined}
+                onClick={() => setSection(item.id)}
+                style={{
+                  position: "relative",
+                  flex: 1,
+                  minWidth: 0,
+                  minHeight: 48,
+                  padding: "4px 2px",
+                  border: "none",
+                  borderRadius: 12,
+                  background: active ? "var(--tvx-accent-soft)" : "transparent",
+                  color: active ? "var(--tvx-accent)" : "var(--tvx-muted)",
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 3,
+                  cursor: "pointer",
+                  WebkitTapHighlightColor: "transparent",
+                }}
+              >
+                <Icon size={17} strokeWidth={active ? 2 : 1.65} />
+                <span
+                  style={{
+                    fontSize: 10.5,
+                    fontWeight: active ? 600 : 500,
+                    lineHeight: 1.1,
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    maxWidth: "100%",
+                  }}
+                >
+                  {item.label}
+                </span>
+                {typeof item.badge === "number" && (
+                  <span
+                    style={{
+                      position: "absolute",
+                      top: 3,
+                      right: 8,
+                      minWidth: 15,
+                      height: 15,
+                      padding: "0 4px",
+                      borderRadius: 999,
+                      background: "var(--tvx-accent)",
+                      color: "var(--tvx-on-accent, #ffffff)",
+                      fontFamily: "var(--tvx-mono)",
+                      fontSize: 9.5,
+                      fontWeight: 700,
+                      lineHeight: "15px",
+                      textAlign: "center",
+                    }}
+                  >
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+      </>
+    );
+  }
+
   return (
     <div
       style={{
@@ -69,14 +292,11 @@ export function DynamicVoxCapsule() {
       >
         {/* Theremin Resonant Wave + Context */}
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-          <svg width="22" height="14" viewBox="0 0 22 14" fill="none" aria-hidden="true">
-            <path
-              d="M1 7C3.8 1.5 6.8 1.5 9.6 7C12.4 12.5 15.4 12.5 18.2 7C19.4 4.5 20.4 4.5 21 7"
-              stroke={isProd ? "var(--tvx-danger)" : gatewayOnline ? "var(--tvx-text)" : "var(--tvx-warning)"}
-              strokeWidth="1.65"
-              strokeLinecap="round"
-            />
-          </svg>
+          <TerminvoxLogo
+            width={24}
+            height={14}
+            tone={isProd ? "danger" : gatewayOnline ? "brand" : "warning"}
+          />
           <span style={{ fontSize: 13, fontWeight: 600, whiteSpace: "nowrap" }}>{activeContextTitle}</span>
           {!gatewayOnline ? (
             <button

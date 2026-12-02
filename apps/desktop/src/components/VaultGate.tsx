@@ -1,8 +1,11 @@
 import { useState } from "react";
 import { Button, Dialog, Glass, Input } from "glisse";
+import { useIsMobile } from "../hooks/useIsMobile";
 import { useTerminvoxStore } from "../store/useTerminvoxStore";
+import { TerminvoxLogo } from "./TerminvoxLogo";
 
 export function VaultGate() {
+  const isMobile = useIsMobile();
   const authUser = useTerminvoxStore((s) => s.authUser);
   const unlockVault = useTerminvoxStore((s) => s.unlockVault);
   const resetLocalVault = useTerminvoxStore((s) => s.resetLocalVault);
@@ -33,33 +36,28 @@ export function VaultGate() {
         inset: 0,
         zIndex: 80,
         background: "var(--tvx-bg)",
+        overflowY: "auto",
+        WebkitOverflowScrolling: "touch",
         display: "flex",
-        alignItems: "center",
+        alignItems: "flex-start",
         justifyContent: "center",
-        padding: 16,
+        padding: "calc(16px + var(--tvx-safe-top)) 14px calc(24px + var(--tvx-safe-bottom))",
       }}
     >
-      <div style={{ width: 420, maxWidth: "100%" }}>
+      <div style={{ width: 420, maxWidth: "100%", margin: "auto 0" }}>
         <Glass
           variant="regular"
           style={{
             borderRadius: 22,
-            padding: 24,
+            padding: isMobile ? 18 : 24,
             display: "flex",
             flexDirection: "column",
-            gap: 16,
+            gap: isMobile ? 14 : 16,
           }}
         >
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <svg width="20" height="12" viewBox="0 0 22 14" fill="none" aria-hidden="true">
-                <path
-                  d="M1 7C3.8 1.5 6.8 1.5 9.6 7C12.4 12.5 15.4 12.5 18.2 7C19.4 4.5 20.4 4.5 21 7"
-                  stroke="var(--tvx-accent)"
-                  strokeWidth="1.75"
-                  strokeLinecap="round"
-                />
-              </svg>
+              <TerminvoxLogo width={24} height={14} />
               <span style={{ fontSize: 13.5, fontWeight: 600 }}>Terminvox</span>
             </div>
             <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-muted)" }}>
@@ -87,7 +85,7 @@ export function VaultGate() {
               placeholder="Введите мастер-пароль..."
             />
             {error && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{error}</div>}
-            <div style={{ display: "flex", gap: 8, justifyContent: "space-between", marginTop: 4 }}>
+            <div style={{ display: "flex", gap: 8, justifyContent: "space-between", marginTop: 4, flexWrap: "wrap" }}>
               <Button type="button" destructive onClick={() => setConfirmResetOpen(true)}>
                 Сбросить / Выйти
               </Button>

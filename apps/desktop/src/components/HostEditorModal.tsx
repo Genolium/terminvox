@@ -116,7 +116,7 @@ export function HostEditorModal() {
       size="sm"
       footer={
         tab === "host" ? (
-          <div style={{ display: "flex", justifyContent: "space-between", width: "100%" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", width: "100%", gap: 8, flexWrap: "wrap" }}>
             {existing ? (
               <Button
                 destructive
@@ -130,7 +130,7 @@ export function HostEditorModal() {
             ) : (
               <span />
             )}
-            <div style={{ display: "flex", gap: 8 }}>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <Button onClick={closeHostModal}>Отмена</Button>
               <Button variant="filled" onClick={() => void handleSave()}>
                 {existing ? "Сохранить" : "Сохранить и подключиться"}
@@ -138,7 +138,7 @@ export function HostEditorModal() {
             </div>
           </div>
         ) : (
-          <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <Button onClick={closeHostModal}>Закрыть</Button>
             <Button variant="filled" onClick={() => void handleImportText()}>
               Импортировать
@@ -147,7 +147,7 @@ export function HostEditorModal() {
         )
       }
     >
-      <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+      <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
         <Button size="sm" variant={tab === "host" ? "filled" : "glass"} onClick={() => setTab("host")}>
           Параметры хоста
         </Button>
@@ -157,7 +157,7 @@ export function HostEditorModal() {
       </div>
 
       {tab === "host" ? (
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+        <div className="tvx-modal-grid">
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <label htmlFor="h-label" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Название</label>
             <Input id="h-label" value={label} onValueChange={setLabel} placeholder="prod-app-01" />

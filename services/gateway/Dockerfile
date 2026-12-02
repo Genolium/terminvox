@@ -12,6 +12,7 @@ COPY packages/transport/src packages/transport/src
 COPY services/gateway/src services/gateway/src
 COPY apps/desktop/src apps/desktop/src
 COPY apps/desktop/public apps/desktop/public
+COPY apps/cli/src apps/cli/src
 RUN npm run build
 
 FROM node:22-alpine
