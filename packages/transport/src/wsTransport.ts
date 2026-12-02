@@ -18,6 +18,8 @@ import type {
 } from "./types.js";
 
 const AUTH_TOKEN_KEY = "terminvox_auth_token";
+const MAX_PENDING_WS_MESSAGES = 256;
+const HTTP_TIMEOUT_MS = 25_000;
 
 export class WsBridgeTransport implements TerminvoxBackend {
   private baseUrl: string;
@@ -41,7 +43,11 @@ export class WsBridgeTransport implements TerminvoxBackend {
   }
 
   setBaseUrl(url: string): void {
-    this.baseUrl = url.replace(/\/+$/, "");
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("URL шлюза должен использовать протокол http:// или https://");
+    }
+    this.baseUrl = parsed.toString().replace(/\/+$/, "");
     if (this.ws) {
       this.ws.close();
       this.ws = null;
@@ -58,7 +64,12 @@ export class WsBridgeTransport implements TerminvoxBackend {
       if (token) localStorage.setItem(AUTH_TOKEN_KEY, token);
       else localStorage.removeItem(AUTH_TOKEN_KEY);
     }
-    if (this.ws) {
+    if (!token) {
+      this.pendingMessages = [];
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: "auth", token }));
+    } else if (this.ws) {
       this.ws.close();
       this.ws = null;
     }
@@ -70,12 +81,15 @@ export class WsBridgeTransport implements TerminvoxBackend {
       return this.ws;
     }
 
-    const tokenParam = this.authToken ? `?token=${encodeURIComponent(this.authToken)}` : "";
-    const wsUrl = this.baseUrl.replace(/^http/i, "ws") + "/ws" + tokenParam;
+    // Never place Bearer tokens inside query strings (prevents leakage into proxy/server logs)
+    const wsUrl = this.baseUrl.replace(/^http/i, "ws") + "/ws";
     const sock = new WebSocket(wsUrl);
     this.ws = sock;
 
     sock.addEventListener("open", () => {
+      if (this.authToken) {
+        sock.send(JSON.stringify({ type: "auth", token: this.authToken }));
+      }
       while (this.pendingMessages.length > 0 && sock.readyState === WebSocket.OPEN) {
         const msg = this.pendingMessages.shift();
         if (msg) sock.send(msg);
@@ -105,6 +119,9 @@ export class WsBridgeTransport implements TerminvoxBackend {
     if (sock.readyState === WebSocket.OPEN) {
       sock.send(raw);
     } else {
+      if (this.pendingMessages.length >= MAX_PENDING_WS_MESSAGES) {
+        this.pendingMessages.shift();
+      }
       this.pendingMessages.push(raw);
     }
   }
@@ -118,6 +135,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
       method,
       headers: Object.keys(headers).length > 0 ? headers : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: typeof AbortSignal !== "undefined" && "timeout" in AbortSignal ? AbortSignal.timeout(HTTP_TIMEOUT_MS) : undefined,
     });
     const text = await res.text();
     const data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
@@ -214,8 +232,14 @@ export class WsBridgeTransport implements TerminvoxBackend {
     return this.request("/api/sftp/read", "POST", { sessionId, path: remotePath });
   }
 
-  async sftpWriteFile(sessionId: string, remotePath: string, content: string, useSudo = false): Promise<void> {
-    await this.request("/api/sftp/write", "POST", { sessionId, path: remotePath, content, useSudo });
+  async sftpWriteFile(
+    sessionId: string,
+    remotePath: string,
+    content: string,
+    useSudo = false,
+    encoding: "utf8" | "base64" = "utf8"
+  ): Promise<void> {
+    await this.request("/api/sftp/write", "POST", { sessionId, path: remotePath, content, useSudo, encoding });
   }
 
   async sftpMkdir(sessionId: string, remotePath: string): Promise<void> {

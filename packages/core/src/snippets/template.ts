@@ -6,17 +6,20 @@ export interface SnippetParam {
 }
 
 const HOST_BUILTINS = new Set(["host.ip", "host.address", "host.label", "host.user", "host.port"]);
-const PARAM_RE = /\{\{\s*([a-zA-Z0-9_.-]+)(?:=([^}]*))?\s*\}\}/g;
+
+function createParamRegex(): RegExp {
+  return /\{\{\s*([a-zA-Z0-9_.-]+)(?:=([^}]*))?\s*\}\}/g;
+}
 
 /**
- * Extracts user-fillable {{var=default}} parameters from a snippet script.
+ * Extracts user-fillable {{var=default}} parameters from a snippet script (stateless per call).
  */
 export function extractSnippetParams(script: string): SnippetParam[] {
   const seen = new Map<string, string>();
+  const re = createParamRegex();
   let match: RegExpExecArray | null;
-  PARAM_RE.lastIndex = 0;
 
-  while ((match = PARAM_RE.exec(script)) !== null) {
+  while ((match = re.exec(script)) !== null) {
     const name = match[1];
     if (HOST_BUILTINS.has(name)) continue;
     const def = (match[2] ?? "").trim();
@@ -39,7 +42,7 @@ export function renderSnippet(
   values: Record<string, string>,
   host?: Partial<HostConfig> & { effectiveUsername?: string }
 ): string {
-  return script.replace(PARAM_RE, (_full, name: string, rawDef?: string) => {
+  return script.replace(createParamRegex(), (_full, name: string, rawDef?: string) => {
     if (name === "host.ip" || name === "host.address") return host?.address ?? "";
     if (name === "host.label") return host?.label ?? "";
     if (name === "host.user") return host?.effectiveUsername ?? host?.username ?? "";

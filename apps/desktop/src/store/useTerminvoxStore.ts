@@ -7,9 +7,12 @@ import {
   generateSalt,
   mergeVaultSnapshots,
   parseQuickConnect,
+  parseSafeJson,
   resolveEffectiveHostConfig,
   tickHlc,
   toBase64,
+  VaultSnapshotSchema,
+  zeroizeBytes,
   type HostConfig,
   type HostGroup,
   type IdentityRecord,
@@ -610,9 +613,9 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
               const plainRaw = localStorage.getItem(PLAIN_VAULT_KEY);
               if (plainRaw) {
                 try {
-                  nextSnap = JSON.parse(plainRaw) as VaultSnapshot;
+                  nextSnap = parseSafeJson(plainRaw, VaultSnapshotSchema);
                 } catch {
-                  // Corrupted local cache falls back to empty vault
+                  // Corrupted or invalid local cache falls back to empty vault
                 }
               }
               set({
@@ -637,7 +640,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           const plainRaw = localStorage.getItem(PLAIN_VAULT_KEY);
           if (plainRaw) {
             try {
-              nextSnap = JSON.parse(plainRaw) as VaultSnapshot;
+              nextSnap = parseSafeJson(plainRaw, VaultSnapshotSchema);
             } catch {
               // Ignore
             }
@@ -818,7 +821,13 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const stored = await backend.loadEncryptedVault();
       if (!stored) throw new Error("Зашифрованный сейф не найден");
       const key = deriveMasterKey(password, fromBase64(stored.saltB64), 16384);
-      const snap = decryptPayload<VaultSnapshot>(key, stored.blob, "terminvox-vault:v1");
+      let snap: VaultSnapshot;
+      try {
+        snap = VaultSnapshotSchema.parse(decryptPayload<VaultSnapshot>(key, stored.blob, "terminvox-vault:v1"));
+      } catch (err) {
+        zeroizeBytes(key);
+        throw err;
+      }
       localStorage.setItem(ONBOARDING_DONE_KEY, "1");
       set({
         masterKey: key,
@@ -830,6 +839,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     initializeVaultWithPassword: async (password) => {
+      const prevKey = get().masterKey;
       const salt = generateSalt(16);
       const saltB64 = toBase64(salt);
       const key = deriveMasterKey(password, salt, 16384);
@@ -837,6 +847,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const blob = encryptPayload(key, snap, "terminvox-vault:v1");
       const payload: StoredVaultPayload = { saltB64, blob, updatedAt: Date.now() };
       await backend.saveEncryptedVault(payload);
+      zeroizeBytes(prevKey);
       localStorage.removeItem(PLAIN_VAULT_KEY);
       localStorage.setItem(ONBOARDING_DONE_KEY, "1");
       set({
@@ -848,9 +859,12 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     lockVault: () => {
-      if (!get().masterKey) return;
+      const key = get().masterKey;
+      if (!key) return;
+      zeroizeBytes(key);
       set({
         masterKey: null,
+        snapshot: createEmptySnapshot(),
         lifecycle: "locked",
         paletteOpen: false,
         settingsOpen: false,
@@ -858,6 +872,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     resetLocalVault: async () => {
+      zeroizeBytes(get().masterKey);
       try {
         await backend.deleteEncryptedVault();
       } catch {

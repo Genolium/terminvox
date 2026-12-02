@@ -175,7 +175,13 @@ export interface TerminvoxBackend {
 
   sftpList(sessionId: string, remotePath: string): Promise<{ path: string; entries: SftpEntry[] }>;
   sftpReadFile(sessionId: string, remotePath: string): Promise<{ path: string; content: string }>;
-  sftpWriteFile(sessionId: string, remotePath: string, content: string, useSudo?: boolean): Promise<void>;
+  sftpWriteFile(
+    sessionId: string,
+    remotePath: string,
+    content: string,
+    useSudo?: boolean,
+    encoding?: "utf8" | "base64"
+  ): Promise<void>;
   sftpMkdir(sessionId: string, remotePath: string): Promise<void>;
   sftpDelete(sessionId: string, remotePath: string, isDir: boolean): Promise<void>;
   sftpRename(sessionId: string, oldPath: string, newPath: string): Promise<void>;

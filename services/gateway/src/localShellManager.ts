@@ -1,5 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { LocalShellRequest, SshSessionInfo, TerminalServerEvent } from "@terminvox/transport";
 
 interface LocalSession {
@@ -8,6 +11,8 @@ interface LocalSession {
   lineBuffer: string;
   isWindowsShell: boolean;
 }
+
+const ALLOWED_SHELLS = new Set(["auto", "pwsh", "powershell", "cmd", "wsl", "bash", "zsh"]);
 
 export class LocalShellManager {
   private sessions = new Map<string, LocalSession>();
@@ -18,28 +23,43 @@ export class LocalShellManager {
   }
 
   openSession(req: LocalShellRequest): SshSessionInfo {
+    const requestedShell = req.shell || "auto";
+    if (!ALLOWED_SHELLS.has(requestedShell)) {
+      throw new Error(`Недопустимый профиль шелла: ${requestedShell}`);
+    }
+
     const isWin = process.platform === "win32";
     let bin: string;
     let args: string[] = [];
 
     if (isWin) {
-      if (req.shell === "cmd") {
+      if (requestedShell === "cmd") {
         bin = "cmd.exe";
         args = ["/Q", "/K", "chcp 65001 >nul"];
-      } else if (req.shell === "wsl") {
+      } else if (requestedShell === "wsl") {
         bin = "wsl.exe";
         args = [];
       } else {
-        bin = req.shell === "pwsh" ? "pwsh.exe" : "powershell.exe";
+        bin = requestedShell === "pwsh" ? "pwsh.exe" : "powershell.exe";
         args = ["-NoLogo", "-NoExit", "-Command", "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"];
       }
     } else {
-      bin = req.shell && req.shell !== "auto" ? req.shell : process.env.SHELL || "/bin/bash";
+      bin = requestedShell !== "auto" ? requestedShell : process.env.SHELL || "/bin/bash";
       args = ["-i"];
     }
 
+    let cwd = os.homedir();
+    if (req.cwd) {
+      const candidate = path.resolve(req.cwd);
+      try {
+        if (fs.statSync(candidate).isDirectory()) cwd = candidate;
+      } catch {
+        // Fallback safely to homedir if directory does not exist
+      }
+    }
+
     const proc = spawn(bin, args, {
-      cwd: req.cwd || os.homedir(),
+      cwd,
       env: { ...process.env, TERM: "xterm-256color" },
       windowsHide: true,
     });
@@ -52,14 +72,18 @@ export class LocalShellManager {
     };
     this.sessions.set(req.sessionId, session);
 
+    const outDecoder = new StringDecoder("utf8");
+    const errDecoder = new StringDecoder("utf8");
     const normalizeCrLf = (text: string) => text.replace(/\r?\n/g, "\r\n");
 
     proc.stdout.on("data", (chunk: Buffer) => {
-      this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(chunk.toString("utf8")) });
+      const text = outDecoder.write(chunk);
+      if (text) this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(text) });
     });
 
     proc.stderr.on("data", (chunk: Buffer) => {
-      this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(chunk.toString("utf8")) });
+      const text = errDecoder.write(chunk);
+      if (text) this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(text) });
     });
 
     proc.on("error", (err) => {
@@ -67,16 +91,19 @@ export class LocalShellManager {
     });
 
     proc.on("close", (code) => {
+      const remOut = outDecoder.end();
+      const remErr = errDecoder.end();
+      if (remOut) this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(remOut) });
+      if (remErr) this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(remErr) });
       this.sessions.delete(req.sessionId);
       this.emit({ type: "exit", sessionId: req.sessionId, code });
     });
 
-    // Emit initial prompt banner
     const label = isWin ? `${bin} (Local)` : `${bin}`;
     this.emit({
       type: "data",
       sessionId: req.sessionId,
-      data: `\x1b[32mTerminvox Local Shell\x1b[0m · ${label} · ${req.cwd || os.homedir()}\r\n`,
+      data: `\x1b[32mTerminvox Local Shell\x1b[0m · ${label} · ${cwd}\r\n`,
     });
 
     return {
@@ -95,8 +122,6 @@ export class LocalShellManager {
       return true;
     }
 
-    // Without ConPTY/PTY, pipe-attached Windows PowerShell doesn't echo typed characters back.
-    // Echo printable characters locally to xterm and flush complete lines on Enter.
     for (const ch of data) {
       if (ch === "\r" || ch === "\n") {
         const line = s.lineBuffer;
@@ -126,5 +151,11 @@ export class LocalShellManager {
     s.proc.kill();
     this.sessions.delete(sessionId);
     return true;
+  }
+
+  closeAll(): void {
+    for (const id of Array.from(this.sessions.keys())) {
+      this.close(id);
+    }
   }
 }

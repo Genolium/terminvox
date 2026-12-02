@@ -241,54 +241,68 @@ function rgbFloatToHex(r: number, g: number, b: number): string {
   );
 }
 
+function sanitizeHexColor(val: string | undefined, fallback: string): string {
+  return val && /^#[0-9A-Fa-f]{6}$/.test(val) ? val : fallback;
+}
+
 /**
  * Parses an Apple iTerm2 (.itermcolors) XML plist into a Terminvox TerminalTheme.
+ * Caps input size to prevent ReDoS and sanitizes all color values to #RRGGBB.
  */
 export function parseItermColorsXml(xmlText: string, themeName: string): TerminalTheme {
+  if (xmlText.length > 524_288) {
+    throw new Error(".itermcolors XML exceeds maximum allowed size (512 KB)");
+  }
   const colors: Record<string, string> = {};
-  const keyRegex = /<key>([^<]+)<\/key>\s*<dict>([\s\S]*?)<\/dict>/g;
+  const keyRegex = /<key>([^<]{1,120})<\/key>\s*<dict>([\s\S]{1,2000}?)<\/dict>/g;
   let match: RegExpExecArray | null;
 
   while ((match = keyRegex.exec(xmlText)) !== null) {
     const name = match[1];
     const body = match[2];
-    const r = /<key>Red Component<\/key>\s*<real>([\d.]+)<\/real>/.exec(body);
-    const g = /<key>Green Component<\/key>\s*<real>([\d.]+)<\/real>/.exec(body);
-    const b = /<key>Blue Component<\/key>\s*<real>([\d.]+)<\/real>/.exec(body);
+    const r = /<key>Red Component<\/key>\s*<real>([\d.+-]+)<\/real>/.exec(body);
+    const g = /<key>Green Component<\/key>\s*<real>([\d.+-]+)<\/real>/.exec(body);
+    const b = /<key>Blue Component<\/key>\s*<real>([\d.+-]+)<\/real>/.exec(body);
     if (r && g && b) {
-      colors[name] = rgbFloatToHex(Number(r[1]), Number(g[1]), Number(b[1]));
+      const rn = Number(r[1]);
+      const gn = Number(g[1]);
+      const bn = Number(b[1]);
+      if (Number.isFinite(rn) && Number.isFinite(gn) && Number.isFinite(bn)) {
+        colors[name] = rgbFloatToHex(rn, gn, bn);
+      }
     }
   }
 
-  const bg = colors["Background Color"] ?? "#0B0C0E";
-  const fg = colors["Foreground Color"] ?? "#E4E4E7";
-  const slug = themeName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "imported";
+  const bg = sanitizeHexColor(colors["Background Color"], "#0B0C0E");
+  const fg = sanitizeHexColor(colors["Foreground Color"], "#E4E4E7");
+  const cleanName = themeName.replace(/[<>"'&]/g, "").trim().slice(0, 64) || "Imported Theme";
+  const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "imported";
 
   return {
     id: `custom-${slug}`,
-    name: themeName,
+    name: cleanName,
     category: "custom",
     isDark: true,
     background: bg,
     foreground: fg,
-    cursor: colors["Cursor Color"] ?? fg,
-    cursorAccent: colors["Cursor Text Color"] ?? bg,
-    selectionBackground: colors["Selection Color"] ?? "#334155",
-    black: colors["Ansi 0 Color"] ?? "#000000",
-    red: colors["Ansi 1 Color"] ?? "#EF4444",
-    green: colors["Ansi 2 Color"] ?? "#22C55E",
-    yellow: colors["Ansi 3 Color"] ?? "#EAB308",
-    blue: colors["Ansi 4 Color"] ?? "#3B82F6",
-    magenta: colors["Ansi 5 Color"] ?? "#A855F7",
-    cyan: colors["Ansi 6 Color"] ?? "#06B6D4",
-    white: colors["Ansi 7 Color"] ?? "#E5E7EB",
-    brightBlack: colors["Ansi 8 Color"] ?? "#6B7280",
-    brightRed: colors["Ansi 9 Color"] ?? "#F87171",
-    brightGreen: colors["Ansi 10 Color"] ?? "#4ADE80",
-    brightYellow: colors["Ansi 11 Color"] ?? "#FACC15",
-    brightBlue: colors["Ansi 12 Color"] ?? "#60A5FA",
-    brightMagenta: colors["Ansi 13 Color"] ?? "#C084FC",
-    brightCyan: colors["Ansi 14 Color"] ?? "#22D3EE",
-    brightWhite: colors["Ansi 15 Color"] ?? "#FFFFFF",
+    cursor: sanitizeHexColor(colors["Cursor Color"], fg),
+    cursorAccent: sanitizeHexColor(colors["Cursor Text Color"], bg),
+    selectionBackground: sanitizeHexColor(colors["Selection Color"], "#334155"),
+    black: sanitizeHexColor(colors["Ansi 0 Color"], "#000000"),
+    red: sanitizeHexColor(colors["Ansi 1 Color"], "#EF4444"),
+    green: sanitizeHexColor(colors["Ansi 2 Color"], "#22C55E"),
+    yellow: sanitizeHexColor(colors["Ansi 3 Color"], "#EAB308"),
+    blue: sanitizeHexColor(colors["Ansi 4 Color"], "#3B82F6"),
+    magenta: sanitizeHexColor(colors["Ansi 5 Color"], "#A855F7"),
+    cyan: sanitizeHexColor(colors["Ansi 6 Color"], "#06B6D4"),
+    white: sanitizeHexColor(colors["Ansi 7 Color"], "#E5E7EB"),
+    brightBlack: sanitizeHexColor(colors["Ansi 8 Color"], "#6B7280"),
+    brightRed: sanitizeHexColor(colors["Ansi 9 Color"], "#F87171"),
+    brightGreen: sanitizeHexColor(colors["Ansi 10 Color"], "#4ADE80"),
+    brightYellow: sanitizeHexColor(colors["Ansi 11 Color"], "#FACC15"),
+    brightBlue: sanitizeHexColor(colors["Ansi 12 Color"], "#60A5FA"),
+    brightMagenta: sanitizeHexColor(colors["Ansi 13 Color"], "#C084FC"),
+    brightCyan: sanitizeHexColor(colors["Ansi 14 Color"], "#22D3EE"),
+    brightWhite: sanitizeHexColor(colors["Ansi 15 Color"], "#FFFFFF"),
   };
 }

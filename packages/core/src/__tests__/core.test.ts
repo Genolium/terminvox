@@ -15,6 +15,7 @@ import {
   parseOpenSshConfig,
   parsePuttyReg,
   parseQuickConnect,
+  parseSafeJson,
   renderSnippet,
   resolveEffectiveHostConfig,
   signEnvelopeDigest,
@@ -22,6 +23,8 @@ import {
   unwrapVaultKeyForMember,
   verifyEnvelopeDigest,
   wrapVaultKeyForMember,
+  zeroizeBytes,
+  VaultSnapshotSchema,
   type HostConfig,
   type HostGroup,
   type IdentityRecord,
@@ -276,5 +279,72 @@ describe("@terminvox/core", () => {
 
     const merged = mergeVaultSnapshots(snapA, snapB);
     expect(merged.hosts[0].label).toBe("updated-from-mobile");
+  });
+
+  it("handles security edge cases: invalid % in PuTTY, IPv6 quick-connect, prototype pollution, zeroize & future HLC drift", () => {
+    // 1. PuTTY malformed URI escape must not throw URIError
+    const malformedPutty = `
+[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\prod%db_100%]
+"HostName"="10.0.0.99"
+`;
+    const puttyParsed = parsePuttyReg(malformedPutty);
+    expect(puttyParsed).toHaveLength(1);
+    expect(puttyParsed[0].label).toBe("prod%db_100%");
+
+    // 2. Bracketed IPv6 in QuickConnect & LocalForward
+    const ipv6Quick = parseQuickConnect("ssh -l ops [2001:db8::1]:2222");
+    expect(ipv6Quick).toMatchObject({
+      protocol: "ssh",
+      username: "ops",
+      address: "2001:db8::1",
+      port: 2222,
+    });
+    const ipv6Cfg = parseOpenSshConfig(`
+Host v6-node
+  HostName [::1]
+  LocalForward [::1]:8443 [::1]:443
+`);
+    expect(ipv6Cfg[0].localForwards[0]).toEqual({
+      bindAddress: "::1",
+      localPort: 8443,
+      targetHost: "::1",
+      targetPort: 443,
+    });
+
+    // 3. Prototype pollution blocked in decryptPayload & parseSafeJson
+    const polluted = parseSafeJson<Record<string, unknown>>(
+      '{"__proto__":{"polluted":"yes"},"constructor":{"bad":1},"safe":"ok"}'
+    );
+    expect(Object.prototype.hasOwnProperty.call(polluted, "__proto__")).toBe(false);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(polluted.safe).toBe("ok");
+
+    const key = generateVaultKey();
+    const blob = encryptPayload(key, { hello: "world" }, "ctx");
+    expect(decryptPayload(key, blob, "ctx")).toEqual({ hello: "world" });
+    zeroizeBytes(key);
+    expect(key.every((b) => b === 0)).toBe(true);
+
+    // 4. Future clock drift clamp in HLC
+    const skewedHlc = "9999999999999:5:skewed-node";
+    const recovered = tickHlc(skewedHlc, 1_700_000_000_000, "healthy-node");
+    expect(recovered).toBe("1700000000000:0:healthy-node");
+
+    // 5. VaultSnapshotSchema validates clean snapshots
+    const validSnap: VaultSnapshot = {
+      version: 1,
+      vaults: [{ id: "v1", name: "Main", kind: "personal", role: "owner", updatedAt: 1, hlc: "1:0:a" }],
+      groups: [],
+      hosts: [],
+      identities: [],
+      keys: [],
+      knownHosts: [],
+      tunnels: [],
+      snippets: [],
+      workspaces: [],
+      customThemes: [],
+      defaultThemeId: "terminvox-aether",
+    };
+    expect(VaultSnapshotSchema.parse(validSnap).version).toBe(1);
   });
 });

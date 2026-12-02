@@ -1,18 +1,49 @@
-import { useEffect } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { AuthOnboardingFlow } from "./components/AuthOnboardingFlow";
 import { CommandPalette } from "./components/CommandPalette";
-import { DualPaneSftpView } from "./components/DualPaneSftpView";
 import { DynamicVoxCapsule } from "./components/DynamicVoxCapsule";
 import { HostEditorModal } from "./components/HostEditorModal";
 import { HostsVaultView } from "./components/HostsVaultView";
-import { KeychainSecurityView } from "./components/KeychainSecurityView";
-import { MultiplayerRoomView } from "./components/MultiplayerRoomView";
-import { SettingsAccountModal } from "./components/SettingsAccountModal";
-import { SnippetsMultiExecView } from "./components/SnippetsMultiExecView";
-import { TerminalWorkspace } from "./components/TerminalWorkspace";
-import { TunnelStudioView } from "./components/TunnelStudioView";
 import { VaultGate } from "./components/VaultGate";
 import { useTerminvoxStore } from "./store/useTerminvoxStore";
+
+const DualPaneSftpView = lazy(() => import("./components/DualPaneSftpView").then((m) => ({ default: m.DualPaneSftpView })));
+const KeychainSecurityView = lazy(() =>
+  import("./components/KeychainSecurityView").then((m) => ({ default: m.KeychainSecurityView }))
+);
+const MultiplayerRoomView = lazy(() =>
+  import("./components/MultiplayerRoomView").then((m) => ({ default: m.MultiplayerRoomView }))
+);
+const SettingsAccountModal = lazy(() =>
+  import("./components/SettingsAccountModal").then((m) => ({ default: m.SettingsAccountModal }))
+);
+const SnippetsMultiExecView = lazy(() =>
+  import("./components/SnippetsMultiExecView").then((m) => ({ default: m.SnippetsMultiExecView }))
+);
+const TerminalWorkspace = lazy(() =>
+  import("./components/TerminalWorkspace").then((m) => ({ default: m.TerminalWorkspace }))
+);
+const TunnelStudioView = lazy(() =>
+  import("./components/TunnelStudioView").then((m) => ({ default: m.TunnelStudioView }))
+);
+
+function ViewFallback() {
+  return (
+    <div
+      style={{
+        width: "100%",
+        height: "100%",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        color: "#9CA3AF",
+        fontSize: 13,
+      }}
+    >
+      Загрузка модуля...
+    </div>
+  );
+}
 
 export function App() {
   const bootstrap = useTerminvoxStore((s) => s.bootstrap);
@@ -47,7 +78,11 @@ export function App() {
   }, [lifecycle, masterKey, autoLockMinutes, lockVault]);
 
   if (activeMultiplayerRoomId) {
-    return <MultiplayerRoomView roomId={activeMultiplayerRoomId} />;
+    return (
+      <Suspense fallback={<ViewFallback />}>
+        <MultiplayerRoomView roomId={activeMultiplayerRoomId} />
+      </Suspense>
+    );
   }
 
   if (lifecycle === "booting") {
@@ -84,16 +119,20 @@ export function App() {
         <>
           <DynamicVoxCapsule />
           <main data-glisse-backdrop="" style={{ width: "100%", height: "100%" }}>
-            {section === "hosts" && <HostsVaultView />}
-            {section === "shell" && <TerminalWorkspace />}
-            {section === "sftp" && <DualPaneSftpView />}
-            {section === "tunnels" && <TunnelStudioView />}
-            {section === "keychain" && <KeychainSecurityView />}
-            {section === "snippets" && <SnippetsMultiExecView />}
+            <Suspense fallback={<ViewFallback />}>
+              {section === "hosts" && <HostsVaultView />}
+              {section === "shell" && <TerminalWorkspace />}
+              {section === "sftp" && <DualPaneSftpView />}
+              {section === "tunnels" && <TunnelStudioView />}
+              {section === "keychain" && <KeychainSecurityView />}
+              {section === "snippets" && <SnippetsMultiExecView />}
+            </Suspense>
           </main>
           <CommandPalette />
           <HostEditorModal />
-          <SettingsAccountModal />
+          <Suspense fallback={null}>
+            <SettingsAccountModal />
+          </Suspense>
         </>
       )}
 

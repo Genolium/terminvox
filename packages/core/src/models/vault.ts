@@ -81,9 +81,9 @@ export const HostGroupSchema = z.object({
   keyId: z.string().optional(),
   jumpHostId: z.string().optional(),
   proxy: ProxyConfigSchema.optional(),
-  themeId: z.string().optional(),
-  envVars: z.record(z.string()).optional(),
-  startupSnippetId: z.string().optional(),
+  themeId: z.string().max(128).optional(),
+  envVars: z.record(z.string().max(128), z.string().max(4096)).optional(),
+  startupSnippetId: z.string().max(128).optional(),
   updatedAt: z.number().int().nonnegative(),
   hlc: z.string().default("0:0:local"),
   deleted: z.boolean().optional(),
@@ -108,9 +108,9 @@ export const HostConfigSchema = z.object({
   keyId: z.string().optional(),
   jumpHostId: z.string().optional(),
   proxy: ProxyConfigSchema.optional(),
-  themeId: z.string().optional(),
-  envVars: z.record(z.string()).optional(),
-  startupSnippetId: z.string().optional(),
+  themeId: z.string().max(128).optional(),
+  envVars: z.record(z.string().max(128), z.string().max(4096)).optional(),
+  startupSnippetId: z.string().max(128).optional(),
   legacyKex: z.boolean().default(false),
   agentForwarding: z.boolean().default(false),
   keepAliveSec: z.number().int().nonnegative().default(15),
@@ -229,6 +229,59 @@ export interface EncryptedBlob {
   alg: "xchacha20-poly1305";
   nonceB64: string;
   ciphertextB64: string;
+}
+
+export const TerminalThemeSchema = z.object({
+  id: z.string().min(1).max(128),
+  name: z.string().min(1).max(128),
+  category: z.enum(["core", "dev", "modern", "retro", "specialty", "custom"]),
+  isDark: z.boolean(),
+  background: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  foreground: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  cursor: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  cursorAccent: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  selectionBackground: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  black: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  red: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  green: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  yellow: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  blue: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  magenta: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  cyan: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  white: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  brightBlack: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  brightRed: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  brightGreen: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  brightYellow: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  brightBlue: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  brightMagenta: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  brightCyan: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  brightWhite: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+});
+
+export const VaultSnapshotSchema = z.object({
+  version: z.literal(1),
+  vaults: z.array(VaultSchema).min(1).max(100),
+  groups: z.array(HostGroupSchema).max(2000),
+  hosts: z.array(HostConfigSchema).max(10000),
+  identities: z.array(IdentityRecordSchema).max(2000),
+  keys: z.array(SshKeyRecordSchema).max(2000),
+  knownHosts: z.array(KnownHostRecordSchema).max(10000),
+  tunnels: z.array(PortForwardRuleSchema).max(2000),
+  snippets: z.array(SnippetRecordSchema).max(5000),
+  workspaces: z.array(WorkspacePresetSchema).max(500),
+  customThemes: z.array(TerminalThemeSchema).max(200),
+  defaultThemeId: z.string().min(1).max(128),
+});
+
+const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/**
+ * Safely parses JSON while stripping prototype-pollution keys and optionally validating against a Zod schema.
+ */
+export function parseSafeJson<T>(raw: string, schema?: z.ZodType<T>): T {
+  const parsed = JSON.parse(raw, (key, value) => (FORBIDDEN_JSON_KEYS.has(key) ? undefined : value)) as unknown;
+  return schema ? schema.parse(parsed) : (parsed as T);
 }
 
 export interface SyncEnvelope {

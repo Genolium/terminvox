@@ -23,6 +23,46 @@ export interface QuickConnectTarget {
   identityFile?: string;
 }
 
+function safeDecodeUriComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function stripUnquotedComment(line: string): string {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if ((ch === '"' || ch === "'") && line[i - 1] !== "\\") {
+      quote = quote === ch ? null : quote === null ? ch : quote;
+    } else if (ch === "#" && quote === null) {
+      return line.slice(0, i).trim();
+    }
+  }
+  return line.trim();
+}
+
+function splitHostAndPort(token: string): { host: string; port?: number } {
+  const bracketed = /^\[([^\]]+)\](?::(\d+))?$/.exec(token);
+  if (bracketed) {
+    const p = bracketed[2] ? Number.parseInt(bracketed[2], 10) : undefined;
+    return {
+      host: bracketed[1],
+      port: p && p > 0 && p <= 65535 ? p : undefined,
+    };
+  }
+  const colonIdx = token.lastIndexOf(":");
+  if (colonIdx > 0 && token.indexOf(":") === colonIdx) {
+    const p = Number.parseInt(token.slice(colonIdx + 1), 10);
+    if (Number.isInteger(p) && p > 0 && p <= 65535) {
+      return { host: token.slice(0, colonIdx), port: p };
+    }
+  }
+  return { host: token };
+}
+
 /**
  * Parses standard OpenSSH ~/.ssh/config files into structured host drafts.
  */
@@ -42,7 +82,7 @@ export function parseOpenSshConfig(configText: string): ImportedHostDraft[] {
   };
 
   for (const rawLine of lines) {
-    const trimmed = rawLine.replace(/#.*$/, "").trim();
+    const trimmed = stripUnquotedComment(rawLine);
     if (!trimmed) continue;
 
     const eqIdx = trimmed.indexOf("=");
@@ -94,16 +134,16 @@ export function parseOpenSshConfig(configText: string): ImportedHostDraft[] {
         current.proxyJump = value;
         break;
       case "localforward": {
-        // Format: [bind_address:]port host:hostport
+        // Format: [bind_address:]port host:hostport (supports [::1]:port)
         const parts = value.split(/\s+/);
         if (parts.length >= 2) {
-          const left = parts[0].split(":");
-          const right = parts[1].split(":");
-          const localPort = Number.parseInt(left[left.length - 1], 10);
-          const bindAddress = left.length > 1 ? left[0] : "127.0.0.1";
-          const targetHost = right[0] || "127.0.0.1";
-          const targetPort = Number.parseInt(right[1] ?? "0", 10);
-          if (localPort > 0 && targetPort > 0) {
+          const leftParsed = splitHostAndPort(parts[0]);
+          const rightParsed = splitHostAndPort(parts[1]);
+          const localPort = leftParsed.port ?? (Number.parseInt(parts[0], 10) || 0);
+          const bindAddress = leftParsed.port ? leftParsed.host : "127.0.0.1";
+          const targetHost = rightParsed.host || "127.0.0.1";
+          const targetPort = rightParsed.port ?? 0;
+          if (localPort > 0 && localPort <= 65535 && targetPort > 0 && targetPort <= 65535) {
             current.localForwards.push({
               bindAddress,
               localPort,
@@ -122,7 +162,7 @@ export function parseOpenSshConfig(configText: string): ImportedHostDraft[] {
 }
 
 /**
- * Parses exported PuTTY .reg session files into host drafts.
+ * Parses exported PuTTY .reg session files into host drafts (decoding invalid % escapes safely).
  */
 export function parsePuttyReg(regText: string): ImportedHostDraft[] {
   const sections = regText.split(/\r?\n\[/);
@@ -135,8 +175,10 @@ export function parsePuttyReg(regText: string): ImportedHostDraft[] {
     const marker = "\\Sessions\\";
     const idx = header.indexOf(marker);
     if (idx === -1) continue;
-    const rawName = decodeURIComponent(header.slice(idx + marker.length));
-    if (!rawName || rawName === "Default%20Settings") continue;
+    const rawSegment = header.slice(idx + marker.length);
+    if (!rawSegment || rawSegment === "Default%20Settings") continue;
+    const rawName = safeDecodeUriComponent(rawSegment);
+    if (!rawName || rawName === "Default Settings") continue;
 
     const body = sec.slice(headerEnd + 1);
     const hostMatch = /"HostName"="([^"]+)"/.exec(body);
@@ -158,11 +200,7 @@ export function parsePuttyReg(regText: string): ImportedHostDraft[] {
 }
 
 /**
- * Parses quick-connect strings like:
- * - "ssh -p 2222 deploy@10.24.0.10 -i ~/.ssh/id_ed25519"
- * - "root@192.168.1.50:2222"
- * - "10.0.0.5"
- * - "local" / "pwsh" / "zsh"
+ * Parses quick-connect strings including IPv4, domains, and bracketed IPv6 ([2001:db8::1]:2222).
  */
 export function parseQuickConnect(rawInput: string): QuickConnectTarget | null {
   const input = rawInput.trim();
@@ -220,21 +258,16 @@ export function parseQuickConnect(rawInput: string): QuickConnectTarget | null {
     hostPart = targetToken.slice(atIdx + 1);
   }
 
-  // Handle host:port (excluding IPv6 literals without brackets)
-  const colonIdx = hostPart.lastIndexOf(":");
-  if (colonIdx > 0 && hostPart.indexOf(":") === colonIdx) {
-    const maybePort = Number.parseInt(hostPart.slice(colonIdx + 1), 10);
-    if (Number.isInteger(maybePort) && maybePort > 0 && maybePort <= 65535) {
-      port = maybePort;
-      hostPart = hostPart.slice(0, colonIdx);
-    }
-  }
+  const parsedEndpoint = splitHostAndPort(hostPart);
+  hostPart = parsedEndpoint.host;
+  if (parsedEndpoint.port) port = parsedEndpoint.port;
 
   if (!hostPart || hostPart.includes(" ")) return null;
   const looksLikeHost =
     hostPart === "localhost" ||
     /^[a-zA-Z0-9.-]+\.[a-zA-Z0-9.-]+$/.test(hostPart) ||
-    /^\d{1,3}(\.\d{1,3}){3}$/.test(hostPart);
+    /^\d{1,3}(\.\d{1,3}){3}$/.test(hostPart) ||
+    hostPart.includes(":");
 
   if (!looksLikeHost && tokens[0].toLowerCase() !== "ssh" && atIdx === -1) {
     return null;

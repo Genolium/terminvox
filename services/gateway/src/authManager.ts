@@ -2,7 +2,14 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import type { AuthUser, DeviceSessionInfo } from "@terminvox/transport";
+import { writeJsonAtomic } from "./atomicFs.js";
+
+const scryptAsync = promisify(crypto.scrypt);
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const RATE_WINDOW_MS = 60_000;
+const MAX_AUTH_FAILURES_PER_WINDOW = 10;
 
 interface StoredUserRecord {
   id: string;
@@ -34,6 +41,7 @@ export class AuthManager {
   private users = new Map<string, StoredUserRecord>();
   private usersByEmail = new Map<string, StoredUserRecord>();
   private sessions = new Map<string, StoredSessionRecord>();
+  private rateBuckets = new Map<string, { count: number; resetAt: number }>();
 
   constructor(dataDir = process.env.TERMINVOX_DATA_DIR || path.join(os.homedir(), ".terminvox")) {
     this.dataDir = dataDir;
@@ -62,26 +70,37 @@ export class AuthManager {
     try {
       const rawSessions = await fs.readFile(this.sessionsPath, "utf8");
       const list = JSON.parse(rawSessions) as StoredSessionRecord[];
+      const now = Date.now();
       for (const s of list) {
-        this.sessions.set(s.token, s);
+        if (now - s.lastSeenAt <= SESSION_TTL_MS) {
+          this.sessions.set(s.token, s);
+        }
       }
     } catch {
       // Fresh sessions
     }
   }
 
-  private async persistUsers(): Promise<void> {
-    await fs.mkdir(this.dataDir, { recursive: true });
-    await fs.writeFile(this.usersPath, JSON.stringify(Array.from(this.users.values()), null, 2), "utf8");
+  private checkRateLimit(bucketKey: string): void {
+    const now = Date.now();
+    const cur = this.rateBuckets.get(bucketKey);
+    if (!cur || now >= cur.resetAt) {
+      this.rateBuckets.set(bucketKey, { count: 1, resetAt: now + RATE_WINDOW_MS });
+      return;
+    }
+    cur.count += 1;
+    if (cur.count > MAX_AUTH_FAILURES_PER_WINDOW) {
+      throw new AuthError("Слишком много попыток входа. Повторите через минуту.", 429);
+    }
   }
 
-  private async persistSessions(): Promise<void> {
-    await fs.mkdir(this.dataDir, { recursive: true });
-    await fs.writeFile(this.sessionsPath, JSON.stringify(Array.from(this.sessions.values()), null, 2), "utf8");
+  private clearRateLimit(bucketKey: string): void {
+    this.rateBuckets.delete(bucketKey);
   }
 
-  private hashPassword(password: string, saltHex: string): string {
-    return crypto.scryptSync(password, saltHex, 64).toString("hex");
+  private async hashPassword(password: string, saltHex: string): Promise<string> {
+    const derived = (await scryptAsync(password, saltHex, 64)) as Buffer;
+    return derived.toString("hex");
   }
 
   private toPublicUser(u: StoredUserRecord): AuthUser {
@@ -93,75 +112,84 @@ export class AuthManager {
     };
   }
 
-  async register(params: {
-    email: string;
-    password: string;
-    displayName?: string;
-    deviceName?: string;
-  }): Promise<{ token: string; user: AuthUser }> {
-    const email = params.email.trim().toLowerCase();
-    if (!email || !email.includes("@")) {
+  async register(
+    params: { email: string; password: string; displayName?: string; deviceName?: string },
+    clientIp = "local"
+  ): Promise<{ token: string; user: AuthUser }> {
+    this.checkRateLimit(`reg:${clientIp}`);
+    const email = (params.email ?? "").trim().toLowerCase();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
       throw new AuthError("Укажите корректный email.", 400);
     }
-    if (!params.password || params.password.length < 6) {
-      throw new AuthError("Пароль аккаунта должен содержать минимум 6 символов.", 400);
+    if (!params.password || params.password.length < 6 || params.password.length > 512) {
+      throw new AuthError("Пароль аккаунта должен содержать от 6 до 512 символов.", 400);
     }
     if (this.usersByEmail.has(email)) {
       throw new AuthError("Аккаунт с таким email уже зарегистрирован.", 409);
     }
 
     const saltHex = crypto.randomBytes(16).toString("hex");
+    const passwordHashHex = await this.hashPassword(params.password, saltHex);
     const userRecord: StoredUserRecord = {
       id: `usr_${crypto.randomBytes(8).toString("hex")}`,
       email,
-      displayName: params.displayName?.trim() || email.split("@")[0] || "Engineer",
+      displayName: (params.displayName?.trim() || email.split("@")[0] || "Engineer").slice(0, 80),
       saltHex,
-      passwordHashHex: this.hashPassword(params.password, saltHex),
+      passwordHashHex,
       createdAt: Date.now(),
     };
 
     this.users.set(userRecord.id, userRecord);
     this.usersByEmail.set(email, userRecord);
-    await this.persistUsers();
+    await writeJsonAtomic(this.usersPath, Array.from(this.users.values()));
 
+    this.clearRateLimit(`reg:${clientIp}`);
     const token = await this.createSession(userRecord.id, params.deviceName);
     return { token, user: this.toPublicUser(userRecord) };
   }
 
-  async login(params: {
-    email: string;
-    password: string;
-    deviceName?: string;
-  }): Promise<{ token: string; user: AuthUser }> {
-    const email = params.email.trim().toLowerCase();
+  async login(
+    params: { email: string; password: string; deviceName?: string },
+    clientIp = "local"
+  ): Promise<{ token: string; user: AuthUser }> {
+    const email = (params.email ?? "").trim().toLowerCase();
+    this.checkRateLimit(`login:${clientIp}:${email}`);
+
     const userRecord = this.usersByEmail.get(email);
-    if (!userRecord) {
+    if (!userRecord || !params.password) {
       throw new AuthError("Неверный email или пароль.", 401);
     }
 
-    const candidateHex = this.hashPassword(params.password, userRecord.saltHex);
+    const candidateHex = await this.hashPassword(params.password, userRecord.saltHex);
     const expectedBuf = Buffer.from(userRecord.passwordHashHex, "hex");
     const candidateBuf = Buffer.from(candidateHex, "hex");
     if (expectedBuf.length !== candidateBuf.length || !crypto.timingSafeEqual(expectedBuf, candidateBuf)) {
       throw new AuthError("Неверный email или пароль.", 401);
     }
 
+    this.clearRateLimit(`login:${clientIp}:${email}`);
     const token = await this.createSession(userRecord.id, params.deviceName);
     return { token, user: this.toPublicUser(userRecord) };
   }
 
   private async createSession(userId: string, deviceName?: string): Promise<string> {
     const now = Date.now();
+    // Prune expired sessions opportunistically
+    for (const [tok, sess] of this.sessions.entries()) {
+      if (now - sess.lastSeenAt > SESSION_TTL_MS) {
+        this.sessions.delete(tok);
+      }
+    }
     const token = `tvx_${crypto.randomBytes(24).toString("hex")}`;
     const sess: StoredSessionRecord = {
       token,
       userId,
-      deviceName: deviceName?.trim() || `${os.hostname()} (${os.platform()})`,
+      deviceName: (deviceName?.trim() || `${os.hostname()} (${os.platform()})`).slice(0, 100),
       createdAt: now,
       lastSeenAt: now,
     };
     this.sessions.set(token, sess);
-    await this.persistSessions();
+    await writeJsonAtomic(this.sessionsPath, Array.from(this.sessions.values()));
     return token;
   }
 
@@ -178,16 +206,22 @@ export class AuthManager {
     if (!token) return null;
     const sess = this.sessions.get(token);
     if (!sess) return null;
+    const now = Date.now();
+    if (now - sess.lastSeenAt > SESSION_TTL_MS) {
+      this.sessions.delete(token);
+      return null;
+    }
     const user = this.users.get(sess.userId);
     if (!user) return null;
-    sess.lastSeenAt = Date.now();
+    sess.lastSeenAt = now;
     return { user: this.toPublicUser(user), token };
   }
 
   listUserDevices(userId: string, currentToken: string): DeviceSessionInfo[] {
     const devices: DeviceSessionInfo[] = [];
+    const now = Date.now();
     for (const s of this.sessions.values()) {
-      if (s.userId === userId) {
+      if (s.userId === userId && now - s.lastSeenAt <= SESSION_TTL_MS) {
         devices.push({
           tokenPrefix: `${s.token.slice(0, 12)}...`,
           deviceName: s.deviceName,
@@ -204,7 +238,7 @@ export class AuthManager {
     const token = this.extractToken(authHeaderOrToken);
     if (!token) return;
     if (this.sessions.delete(token)) {
-      await this.persistSessions();
+      await writeJsonAtomic(this.sessionsPath, Array.from(this.sessions.values()));
     }
   }
 }

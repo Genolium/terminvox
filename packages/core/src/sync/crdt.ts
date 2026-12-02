@@ -26,9 +26,12 @@ export function compareHlc(a: string, b: string): number {
   return na < nb ? -1 : na > nb ? 1 : 0;
 }
 
+const MAX_FUTURE_DRIFT_MS = 5 * 60 * 1000;
+
 export function tickHlc(prevHlc: string, nowMs: number, nodeId: string): string {
   const [prevPhys, prevCounter] = parseHlc(prevHlc);
-  if (nowMs > prevPhys) {
+  // Protect against a single far-future skewed device clock poisoning subsequent timestamps
+  if (prevPhys > nowMs + MAX_FUTURE_DRIFT_MS || nowMs > prevPhys) {
     return `${nowMs}:0:${nodeId}`;
   }
   return `${prevPhys}:${prevCounter + 1}:${nodeId}`;
@@ -48,10 +51,19 @@ export function mergeRecordLists<T extends SyncableRecord>(local: T[], remote: T
   return Array.from(merged.values());
 }
 
+function maxVaultHlc(snap: VaultSnapshot): string {
+  let max = "0:0:local";
+  for (const v of snap.vaults) {
+    if (compareHlc(v.hlc, max) > 0) max = v.hlc;
+  }
+  return max;
+}
+
 /**
  * Deterministic, offline-safe LWW-CRDT merge of two decrypted vault snapshots.
  */
 export function mergeVaultSnapshots(local: VaultSnapshot, remote: VaultSnapshot): VaultSnapshot {
+  const remoteNewer = compareHlc(maxVaultHlc(remote), maxVaultHlc(local)) >= 0;
   return {
     version: 1,
     vaults: mergeRecordLists(local.vaults, remote.vaults),
@@ -64,6 +76,6 @@ export function mergeVaultSnapshots(local: VaultSnapshot, remote: VaultSnapshot)
     snippets: mergeRecordLists(local.snippets, remote.snippets),
     workspaces: mergeRecordLists(local.workspaces, remote.workspaces),
     customThemes: [...local.customThemes, ...remote.customThemes.filter((rt) => !local.customThemes.some((lt) => lt.id === rt.id))],
-    defaultThemeId: remote.defaultThemeId || local.defaultThemeId,
+    defaultThemeId: remoteNewer ? remote.defaultThemeId || local.defaultThemeId : local.defaultThemeId || remote.defaultThemeId,
   };
 }

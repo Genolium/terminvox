@@ -130,7 +130,16 @@ function TerminalPane({
 
     const fit = new FitAddon();
     const search = new SearchAddon();
-    const links = new WebLinksAddon();
+    const links = new WebLinksAddon((_event, uri) => {
+      try {
+        const parsed = new URL(uri);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          window.open(parsed.toString(), "_blank", "noopener,noreferrer");
+        }
+      } catch {
+        // Block invalid or unsafe URI schemes (javascript:, file:, etc.)
+      }
+    });
     term.loadAddon(fit);
     term.loadAddon(search);
     term.loadAddon(links);

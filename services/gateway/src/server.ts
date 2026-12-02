@@ -1,8 +1,9 @@
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
 import type { SyncEnvelope } from "@terminvox/core";
 import type {
@@ -19,23 +20,122 @@ import { SshHostKeyError, SshManager } from "./sshManager.js";
 import { SyncStore } from "./syncStore.js";
 import { TunnelManager } from "./tunnelManager.js";
 
-async function readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
   }
-  const text = Buffer.concat(chunks).toString("utf8");
-  return (text ? JSON.parse(text) : {}) as T;
 }
 
-function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Access-Control-Allow-Origin": "*",
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
+
+function isAllowedOrigin(origin: string | undefined): boolean {
+  if (!origin) return true; // Non-browser clients (Node tests, tvx CLI, curl)
+  if (
+    origin === "tauri://localhost" ||
+    origin === "https://tauri.localhost" ||
+    origin === "http://tauri.localhost" ||
+    origin === "https://genolium.github.io"
+  ) {
+    return true;
+  }
+  try {
+    const parsed = new URL(origin);
+    if (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1")
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+
+  const extra = (process.env.TERMINVOX_ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return extra.includes(origin);
+}
+
+async function readJsonBody<T>(req: http.IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<T> {
+  const declaredLen = Number.parseInt(String(req.headers["content-length"] ?? "0"), 10);
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    req.resume();
+    throw new HttpError(413, `Request body exceeds ${maxBytes} bytes`);
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      req.resume();
+      throw new HttpError(413, `Request body exceeds ${maxBytes} bytes`);
+    }
+    chunks.push(buf);
+  }
+  const text = Buffer.concat(chunks).toString("utf8");
+  if (!text) return {} as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new HttpError(400, "Malformed JSON payload");
+  }
+}
+
+function securityHeaders(origin?: string): Record<string, string> {
+  const h: Record<string, string> = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    Vary: "Origin",
+  };
+  if (origin && isAllowedOrigin(origin)) {
+    h["Access-Control-Allow-Origin"] = origin;
+  }
+  return h;
+}
+
+function sendJson(res: http.ServerResponse, status: number, payload: unknown, origin?: string): void {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    ...securityHeaders(origin),
   });
   res.end(JSON.stringify(payload));
+}
+
+function resolveDefaultStaticDir(): string | null {
+  const explicit = process.env.TERMINVOX_STATIC_DIR;
+  if (explicit && fsSync.existsSync(explicit)) return path.resolve(explicit);
+  const candidate = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../apps/desktop/dist");
+  return fsSync.existsSync(candidate) ? candidate : null;
+}
+
+function assertValidEndpointUrl(rawUrl: string): string {
+  const u = new URL(rawUrl);
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new HttpError(400, "Invalid AI endpoint protocol");
+  }
+  const host = u.hostname.toLowerCase();
+  if (host === "169.254.169.254" || host === "metadata.google.internal") {
+    throw new HttpError(403, "Access to cloud metadata endpoint is forbidden");
+  }
+  return u.toString().replace(/\/+$/, "");
 }
 
 export async function createGatewayServer(dataDir?: string) {
@@ -43,15 +143,24 @@ export async function createGatewayServer(dataDir?: string) {
   const authManager = new AuthManager(dataDir);
   await Promise.all([syncStore.init(), authManager.init()]);
 
-  const clients = new Set<WebSocket>();
+  const staticDir = resolveDefaultStaticDir();
+  const disableHostLocal = process.env.TERMINVOX_DISABLE_HOST_LOCAL === "1";
+
+  const clients = new Map<WebSocket, string>();
   const roomSubscribers = new Map<string, Set<WebSocket>>();
+  const sessionOwners = new Map<string, string>();
 
   const broadcastEvent = (ev: TerminalServerEvent) => {
     const raw = JSON.stringify(ev);
-    for (const ws of clients) {
-      if (ws.readyState === WebSocket.OPEN) {
+    const ownerScope = "sessionId" in ev ? sessionOwners.get(ev.sessionId) : undefined;
+    for (const [ws, wsScope] of clients.entries()) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      if (!ownerScope || ownerScope === wsScope) {
         ws.send(raw);
       }
+    }
+    if (ev.type === "exit") {
+      sessionOwners.delete(ev.sessionId);
     }
     if (ev.type === "data") {
       const matchingRooms = syncStore.recordRoomOutput(ev.sessionId, ev.data);
@@ -71,61 +180,130 @@ export async function createGatewayServer(dataDir?: string) {
   const sftpManager = new SftpManager(sshManager, broadcastEvent);
   const tunnelManager = new TunnelManager();
 
+  const assertSessionAccess = (sessionId: string, scopeKey: string) => {
+    const owner = sessionOwners.get(sessionId);
+    if (owner && owner !== scopeKey) {
+      throw new HttpError(403, "Доступ к чужой сессии запрещён");
+    }
+  };
+
   const server = http.createServer(async (req, res) => {
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+    if (!isAllowedOrigin(origin)) {
+      sendJson(res, 403, { error: "Origin not allowed by CORS policy" });
+      return;
+    }
+
     if (req.method === "OPTIONS") {
-      sendJson(res, 204, {});
+      sendJson(res, 204, {}, origin);
       return;
     }
 
     const url = new URL(req.url || "/", "http://127.0.0.1");
     const pathname = url.pathname;
+    const clientIp = req.socket.remoteAddress || "local";
     const authCtx = authManager.authenticate(req.headers.authorization);
     const scopeKey = authCtx ? authCtx.user.id : "local";
 
     try {
+      // Static Web / PWA asset hosting on non-API routes
+      if (req.method === "GET" && !pathname.startsWith("/api/") && pathname !== "/ws") {
+        if (!staticDir) {
+          sendJson(res, 404, { error: "Not found" }, origin);
+          return;
+        }
+        const relPath = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+        const resolved = path.resolve(staticDir, relPath);
+        if (!resolved.startsWith(staticDir)) {
+          sendJson(res, 403, { error: "Forbidden path" }, origin);
+          return;
+        }
+        let targetFile = resolved;
+        let isHtml = targetFile.endsWith(".html");
+        try {
+          const st = await fs.stat(targetFile);
+          if (!st.isFile()) throw new Error("Not file");
+        } catch {
+          targetFile = path.join(staticDir, "index.html");
+          isHtml = true;
+        }
+        try {
+          const data = await fs.readFile(targetFile);
+          const ext = path.extname(targetFile);
+          const headers: Record<string, string> = {
+            "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
+            "Cache-Control": targetFile.includes(`${path.sep}assets${path.sep}`)
+              ? "public, max-age=31536000, immutable"
+              : "no-cache",
+            ...securityHeaders(origin),
+          };
+          if (isHtml) {
+            headers["Content-Security-Policy"] =
+              "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:* https: wss:; img-src 'self' data: blob:;";
+          }
+          res.writeHead(200, headers);
+          res.end(data);
+          return;
+        } catch {
+          sendJson(res, 404, { error: "Static file not found" }, origin);
+          return;
+        }
+      }
+
       if (req.method === "GET" && pathname === "/api/health") {
-        sendJson(res, 200, {
-          ok: true,
-          version: "2.0.0",
-          platform: process.platform,
-          cwd: os.homedir(),
-        });
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            version: "2.1.0",
+            platform: process.platform,
+            cwd: disableHostLocal ? "/" : os.homedir(),
+            hostLocalDisabled: disableHostLocal,
+          },
+          origin
+        );
         return;
       }
 
       if (req.method === "POST" && pathname === "/api/auth/register") {
         const b = await readJsonBody<{ email: string; password: string; displayName?: string; deviceName?: string }>(req);
-        const session = await authManager.register(b);
+        const session = await authManager.register(b, clientIp);
         await syncStore.appendAudit(session.user.id, {
           actorEmail: session.user.email,
           action: "auth.register",
           target: b.deviceName || "desktop",
         });
-        sendJson(res, 200, session);
+        sendJson(res, 200, session, origin);
         return;
       }
 
       if (req.method === "POST" && pathname === "/api/auth/login") {
         const b = await readJsonBody<{ email: string; password: string; deviceName?: string }>(req);
-        const session = await authManager.login(b);
+        const session = await authManager.login(b, clientIp);
         await syncStore.appendAudit(session.user.id, {
           actorEmail: session.user.email,
           action: "auth.login",
           target: b.deviceName || "desktop",
         });
-        sendJson(res, 200, session);
+        sendJson(res, 200, session, origin);
         return;
       }
 
       if (req.method === "GET" && pathname === "/api/auth/me") {
         if (!authCtx) {
-          sendJson(res, 401, { error: "Необходима авторизация" });
+          sendJson(res, 401, { error: "Необходима авторизация" }, origin);
           return;
         }
-        sendJson(res, 200, {
-          user: authCtx.user,
-          devices: authManager.listUserDevices(authCtx.user.id, authCtx.token),
-        });
+        sendJson(
+          res,
+          200,
+          {
+            user: authCtx.user,
+            devices: authManager.listUserDevices(authCtx.user.id, authCtx.token),
+          },
+          origin
+        );
         return;
       }
 
@@ -138,12 +316,12 @@ export async function createGatewayServer(dataDir?: string) {
           });
           await authManager.logout(authCtx.token);
         }
-        sendJson(res, 200, { ok: true });
+        sendJson(res, 200, { ok: true }, origin);
         return;
       }
 
       if (req.method === "GET" && pathname === "/api/audit") {
-        sendJson(res, 200, { logs: syncStore.listAudits(scopeKey) });
+        sendJson(res, 200, { logs: syncStore.listAudits(scopeKey) }, origin);
         return;
       }
 
@@ -151,124 +329,160 @@ export async function createGatewayServer(dataDir?: string) {
         const b = await readJsonBody<{ action: string; target: string }>(req);
         await syncStore.appendAudit(scopeKey, {
           actorEmail: authCtx?.user.email ?? "local-device",
-          action: b.action,
-          target: b.target,
+          action: String(b.action || "").slice(0, 64),
+          target: String(b.target || "").slice(0, 256),
         });
-        sendJson(res, 200, { ok: true });
+        sendJson(res, 200, { ok: true }, origin);
         return;
       }
 
       if (req.method === "POST" && pathname === "/api/sessions/ssh") {
         const body = await readJsonBody<SshConnectRequest>(req);
-        const info = await sshManager.openSession(body);
-        sendJson(res, 200, info);
+        sessionOwners.set(body.sessionId, scopeKey);
+        try {
+          const info = await sshManager.openSession(body);
+          sendJson(res, 200, info, origin);
+        } catch (err) {
+          sessionOwners.delete(body.sessionId);
+          throw err;
+        }
         return;
       }
 
       if (req.method === "POST" && pathname === "/api/sessions/local") {
+        if (disableHostLocal) {
+          throw new HttpError(403, "Локальный шелл сервера отключён в облачном Bastion-режиме");
+        }
         const body = await readJsonBody<LocalShellRequest>(req);
+        sessionOwners.set(body.sessionId, scopeKey);
         const info = localManager.openSession(body);
-        sendJson(res, 200, info);
+        sendJson(res, 200, info, origin);
         return;
       }
 
       if (req.method === "DELETE" && pathname.startsWith("/api/sessions/")) {
         const id = decodeURIComponent(pathname.slice("/api/sessions/".length));
+        assertSessionAccess(id, scopeKey);
         sshManager.close(id);
         localManager.close(id);
-        sendJson(res, 200, { closed: true });
+        sessionOwners.delete(id);
+        sendJson(res, 200, { closed: true }, origin);
         return;
       }
 
       if (req.method === "POST" && pathname === "/api/sftp/list") {
         const b = await readJsonBody<{ sessionId: string; path: string }>(req);
-        sendJson(res, 200, await sftpManager.listRemote(b.sessionId, b.path));
+        assertSessionAccess(b.sessionId, scopeKey);
+        sendJson(res, 200, await sftpManager.listRemote(b.sessionId, b.path), origin);
         return;
       }
       if (req.method === "POST" && pathname === "/api/sftp/read") {
         const b = await readJsonBody<{ sessionId: string; path: string }>(req);
-        sendJson(res, 200, await sftpManager.readRemoteFile(b.sessionId, b.path));
+        assertSessionAccess(b.sessionId, scopeKey);
+        sendJson(res, 200, await sftpManager.readRemoteFile(b.sessionId, b.path), origin);
         return;
       }
       if (req.method === "POST" && pathname === "/api/sftp/write") {
-        const b = await readJsonBody<{ sessionId: string; path: string; content: string; useSudo?: boolean }>(req);
-        await sftpManager.writeRemoteFile(b.sessionId, b.path, b.content, Boolean(b.useSudo));
-        sendJson(res, 200, { ok: true });
+        const b = await readJsonBody<{
+          sessionId: string;
+          path: string;
+          content: string;
+          useSudo?: boolean;
+          encoding?: "utf8" | "base64";
+        }>(req, 10 * 1024 * 1024);
+        assertSessionAccess(b.sessionId, scopeKey);
+        await sftpManager.writeRemoteFile(b.sessionId, b.path, b.content, Boolean(b.useSudo), b.encoding ?? "utf8");
+        sendJson(res, 200, { ok: true }, origin);
         return;
       }
       if (req.method === "POST" && pathname === "/api/sftp/mkdir") {
         const b = await readJsonBody<{ sessionId: string; path: string }>(req);
+        assertSessionAccess(b.sessionId, scopeKey);
         await sftpManager.mkdir(b.sessionId, b.path);
-        sendJson(res, 200, { ok: true });
+        sendJson(res, 200, { ok: true }, origin);
         return;
       }
       if (req.method === "POST" && pathname === "/api/sftp/delete") {
         const b = await readJsonBody<{ sessionId: string; path: string; isDir: boolean }>(req);
+        assertSessionAccess(b.sessionId, scopeKey);
         await sftpManager.delete(b.sessionId, b.path, b.isDir);
-        sendJson(res, 200, { ok: true });
+        sendJson(res, 200, { ok: true }, origin);
         return;
       }
       if (req.method === "POST" && pathname === "/api/sftp/rename") {
         const b = await readJsonBody<{ sessionId: string; oldPath: string; newPath: string }>(req);
+        assertSessionAccess(b.sessionId, scopeKey);
         await sftpManager.rename(b.sessionId, b.oldPath, b.newPath);
-        sendJson(res, 200, { ok: true });
+        sendJson(res, 200, { ok: true }, origin);
         return;
       }
       if (req.method === "POST" && pathname === "/api/sftp/chmod") {
         const b = await readJsonBody<{ sessionId: string; path: string; octalMode: string }>(req);
+        assertSessionAccess(b.sessionId, scopeKey);
         await sftpManager.chmod(b.sessionId, b.path, b.octalMode);
-        sendJson(res, 200, { ok: true });
+        sendJson(res, 200, { ok: true }, origin);
         return;
       }
       if (req.method === "POST" && pathname === "/api/sftp/upload-local") {
+        if (disableHostLocal) throw new HttpError(403, "Доступ к ФС хоста отключён");
         const b = await readJsonBody<{ sessionId: string; localPath: string; remotePath: string }>(req);
-        sendJson(res, 200, await sftpManager.uploadLocal(b.sessionId, b.localPath, b.remotePath));
+        assertSessionAccess(b.sessionId, scopeKey);
+        sendJson(res, 200, await sftpManager.uploadLocal(b.sessionId, b.localPath, b.remotePath), origin);
         return;
       }
       if (req.method === "POST" && pathname === "/api/sftp/download-local") {
+        if (disableHostLocal) throw new HttpError(403, "Доступ к ФС хоста отключён");
         const b = await readJsonBody<{ sessionId: string; remotePath: string; localPath: string }>(req);
-        sendJson(res, 200, await sftpManager.downloadLocal(b.sessionId, b.remotePath, b.localPath));
+        assertSessionAccess(b.sessionId, scopeKey);
+        sendJson(res, 200, await sftpManager.downloadLocal(b.sessionId, b.remotePath, b.localPath), origin);
         return;
       }
       if (req.method === "POST" && pathname === "/api/sftp/remote-to-remote") {
         const b = await readJsonBody<{ srcSessionId: string; srcPath: string; dstSessionId: string; dstPath: string }>(req);
-        sendJson(res, 200, await sftpManager.transferRemoteToRemote(b.srcSessionId, b.srcPath, b.dstSessionId, b.dstPath));
+        assertSessionAccess(b.srcSessionId, scopeKey);
+        assertSessionAccess(b.dstSessionId, scopeKey);
+        sendJson(res, 200, await sftpManager.transferRemoteToRemote(b.srcSessionId, b.srcPath, b.dstSessionId, b.dstPath), origin);
         return;
       }
       if (req.method === "POST" && pathname === "/api/local-fs/list") {
+        if (disableHostLocal) throw new HttpError(403, "Просмотр ФС шлюза отключён в облачном режиме");
         const b = await readJsonBody<{ path?: string }>(req);
-        sendJson(res, 200, await sftpManager.listLocal(b.path));
+        sendJson(res, 200, await sftpManager.listLocal(b.path), origin);
         return;
       }
 
       if (req.method === "GET" && pathname === "/api/tunnels") {
-        sendJson(res, 200, tunnelManager.list());
+        sendJson(res, 200, tunnelManager.list(), origin);
         return;
       }
       if (req.method === "POST" && pathname === "/api/tunnels/start") {
         const b = await readJsonBody<{ rule: Parameters<TunnelManager["start"]>[0]; host: SshConnectRequest["host"] }>(req);
-        sendJson(res, 200, await tunnelManager.start(b.rule, b.host));
+        sendJson(res, 200, await tunnelManager.start(b.rule, b.host), origin);
         return;
       }
       if (req.method === "DELETE" && pathname.startsWith("/api/tunnels/")) {
         const id = decodeURIComponent(pathname.slice("/api/tunnels/".length));
         await tunnelManager.stop(id);
-        sendJson(res, 200, { stopped: true });
+        sendJson(res, 200, { stopped: true }, origin);
         return;
       }
 
       if (req.method === "POST" && pathname === "/api/keys/generate") {
         const b = await readJsonBody<{ algorithm: "ed25519" | "rsa" | "ecdsa"; comment?: string }>(req);
-        sendJson(res, 200, generateOpenSshKeypair(b.algorithm, b.comment));
+        sendJson(res, 200, generateOpenSshKeypair(b.algorithm, b.comment), origin);
         return;
       }
       if (req.method === "POST" && pathname === "/api/keys/copy-id") {
         const b = await readJsonBody<{ host: SshConnectRequest["host"]; publicKey: string }>(req);
         await sshManager.copyPublicKey(b.host, b.publicKey);
-        sendJson(res, 200, { ok: true });
+        sendJson(res, 200, { ok: true }, origin);
         return;
       }
       if (req.method === "GET" && pathname === "/api/import/ssh-config") {
+        if (disableHostLocal) {
+          sendJson(res, 200, { raw: "", path: "~/.ssh/config" }, origin);
+          return;
+        }
         const cfgPath = path.join(os.homedir(), ".ssh", "config");
         let raw = "";
         try {
@@ -276,7 +490,7 @@ export async function createGatewayServer(dataDir?: string) {
         } catch {
           raw = "";
         }
-        sendJson(res, 200, { raw, path: cfgPath });
+        sendJson(res, 200, { raw, path: cfgPath }, origin);
         return;
       }
 
@@ -285,51 +499,53 @@ export async function createGatewayServer(dataDir?: string) {
           targets: Array<{ hostId: string; label: string; host: SshConnectRequest["host"] }>;
           command: string;
         }>(req);
-        sendJson(res, 200, await sshManager.runMultiExec(b.targets, b.command));
+        sendJson(res, 200, await sshManager.runMultiExec(b.targets, b.command), origin);
         return;
       }
 
       if (req.method === "GET" && pathname.startsWith("/api/pulse/")) {
         const sessionId = decodeURIComponent(pathname.slice("/api/pulse/".length));
-        sendJson(res, 200, await sshManager.fetchVoxPulse(sessionId));
+        assertSessionAccess(sessionId, scopeKey);
+        sendJson(res, 200, await sshManager.fetchVoxPulse(sessionId), origin);
         return;
       }
 
       if (req.method === "GET" && pathname === "/api/vault") {
-        sendJson(res, 200, { vault: await syncStore.loadVault(scopeKey) });
+        sendJson(res, 200, { vault: await syncStore.loadVault(scopeKey) }, origin);
         return;
       }
       if (req.method === "PUT" && pathname === "/api/vault") {
-        const body = await readJsonBody<StoredVaultPayload>(req);
+        const body = await readJsonBody<StoredVaultPayload>(req, 10 * 1024 * 1024);
         await syncStore.saveVault(body, scopeKey);
-        sendJson(res, 200, { ok: true });
+        sendJson(res, 200, { ok: true }, origin);
         return;
       }
       if (req.method === "DELETE" && pathname === "/api/vault") {
         await syncStore.deleteVault(scopeKey);
-        sendJson(res, 200, { deleted: true });
+        sendJson(res, 200, { deleted: true }, origin);
         return;
       }
 
       if (req.method === "POST" && /^\/api\/sync\/([^/]+)\/push$/.test(pathname)) {
         const vaultId = decodeURIComponent(pathname.split("/")[3]);
-        const env = await readJsonBody<SyncEnvelope>(req);
+        const env = await readJsonBody<SyncEnvelope>(req, 10 * 1024 * 1024);
         const revision = await syncStore.pushEnvelope(vaultId, env, scopeKey);
         broadcastEvent({ type: "sync-update", vaultId, revision });
-        sendJson(res, 200, { revision });
+        sendJson(res, 200, { revision }, origin);
         return;
       }
       if (req.method === "GET" && /^\/api\/sync\/([^/]+)\/pull$/.test(pathname)) {
         const vaultId = decodeURIComponent(pathname.split("/")[3]);
         const since = Number.parseInt(url.searchParams.get("since") ?? "0", 10) || 0;
-        sendJson(res, 200, syncStore.pullEnvelopes(vaultId, since, scopeKey));
+        sendJson(res, 200, syncStore.pullEnvelopes(vaultId, since, scopeKey), origin);
         return;
       }
 
       if (req.method === "POST" && pathname === "/api/multiplayer/rooms") {
         const b = await readJsonBody<{ sessionId: string; mode: "read-only" | "read-write" }>(req);
+        assertSessionAccess(b.sessionId, scopeKey);
         const room = syncStore.createRoom(b.sessionId, b.mode);
-        sendJson(res, 200, { roomId: room.roomId });
+        sendJson(res, 200, { roomId: room.roomId }, origin);
         return;
       }
 
@@ -344,45 +560,76 @@ export async function createGatewayServer(dataDir?: string) {
           terminalTail?: string;
         }>(req);
         const result = await resolveVoxAi(b);
-        sendJson(res, 200, result);
+        sendJson(res, 200, result, origin);
         return;
       }
 
-      sendJson(res, 404, { error: "Not found" });
+      sendJson(res, 404, { error: "Not found" }, origin);
     } catch (err) {
+      if (err instanceof HttpError) {
+        sendJson(res, err.status, { error: err.message }, origin);
+        return;
+      }
       if (err instanceof AuthError) {
-        sendJson(res, err.status, { error: err.message });
+        sendJson(res, err.status, { error: err.message }, origin);
         return;
       }
       if (err instanceof SshHostKeyError) {
-        sendJson(res, 409, {
-          error: err.message,
-          code: err.code,
-          fingerprintSha256: err.fingerprintSha256,
-        });
+        sendJson(
+          res,
+          409,
+          {
+            error: err.message,
+            code: err.code,
+            fingerprintSha256: err.fingerprintSha256,
+          },
+          origin
+        );
         return;
       }
-      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) }, origin);
     }
   });
 
-  const wss = new WebSocketServer({ server, path: "/ws" });
+  const wss = new WebSocketServer({
+    server,
+    path: "/ws",
+    maxPayload: 2 * 1024 * 1024,
+    verifyClient: (info, done) => {
+      if (!isAllowedOrigin(info.origin)) {
+        done(false, 403, "Forbidden Origin");
+        return;
+      }
+      done(true);
+    },
+  });
+
   wss.on("connection", (ws) => {
-    clients.add(ws);
+    clients.set(ws, "local");
 
     ws.on("message", (raw) => {
       try {
         const msg = JSON.parse(String(raw)) as
+          | { type: "auth"; token: string | null }
           | { type: "stdin"; sessionId: string; data: string }
           | { type: "resize"; sessionId: string; cols: number; rows: number }
           | { type: "multiplayer-join"; roomId: string }
           | { type: "multiplayer-stdin"; roomId: string; data: string };
 
-        if (msg.type === "stdin") {
+        if (msg.type === "auth") {
+          const verified = msg.token ? authManager.authenticate(msg.token) : null;
+          clients.set(ws, verified ? verified.user.id : "local");
+        } else if (msg.type === "stdin") {
+          const wsScope = clients.get(ws) ?? "local";
+          const owner = sessionOwners.get(msg.sessionId);
+          if (owner && owner !== wsScope) return;
           if (!sshManager.write(msg.sessionId, msg.data)) {
             localManager.write(msg.sessionId, msg.data);
           }
         } else if (msg.type === "resize") {
+          const wsScope = clients.get(ws) ?? "local";
+          const owner = sessionOwners.get(msg.sessionId);
+          if (owner && owner !== wsScope) return;
           sshManager.resize(msg.sessionId, msg.cols, msg.rows);
         } else if (msg.type === "multiplayer-join") {
           const set = roomSubscribers.get(msg.roomId) ?? new Set<WebSocket>();
@@ -425,6 +672,8 @@ export async function createGatewayServer(dataDir?: string) {
     wss,
     tunnelManager,
     closeAll: async () => {
+      sshManager.closeAll();
+      localManager.closeAll();
       await tunnelManager.stopAll();
       for (const ws of wss.clients) {
         ws.terminate();
@@ -434,6 +683,19 @@ export async function createGatewayServer(dataDir?: string) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };
+}
+
+function parseSafeAiJson(raw: string): { command: string; explanation: string; risk: "safe" | "modifies" | "destructive" } | null {
+  try {
+    const obj = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof obj.command === "string" && typeof obj.explanation === "string") {
+      const risk = obj.risk === "modifies" || obj.risk === "destructive" ? obj.risk : "safe";
+      return { command: obj.command, explanation: obj.explanation, risk };
+    }
+  } catch {
+    // Fall through to deterministic offline fallback
+  }
+  return null;
 }
 
 async function resolveVoxAi(params: {
@@ -446,12 +708,14 @@ async function resolveVoxAi(params: {
   terminalTail?: string;
 }): Promise<{ command: string; explanation: string; risk: "safe" | "modifies" | "destructive" }> {
   const sys = `You are VoxAI inside Terminvox SSH. Convert the user's request into a single exact shell command for ${params.osHint || "Linux"}. Reply strictly as JSON: {"command":"...","explanation":"...","risk":"safe|modifies|destructive"}.`;
+  const timeoutSignal = AbortSignal.timeout(15_000);
 
   if (params.provider === "ollama") {
-    const base = (params.endpoint || "http://127.0.0.1:11434").replace(/\/+$/, "");
+    const base = assertValidEndpointUrl(params.endpoint || "http://127.0.0.1:11434");
     const res = await fetch(`${base}/api/generate`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: timeoutSignal,
       body: JSON.stringify({
         model: params.model || "qwen2.5-coder:7b",
         prompt: `${sys}\nRequest: ${params.prompt}`,
@@ -461,19 +725,19 @@ async function resolveVoxAi(params: {
     });
     if (res.ok) {
       const json = (await res.json()) as { response?: string };
-      if (json.response) {
-        return JSON.parse(json.response);
-      }
+      const parsed = json.response ? parseSafeAiJson(json.response) : null;
+      if (parsed) return parsed;
     }
   }
 
   if (params.provider === "gemini" && params.apiKey) {
-    const model = params.model || "gemini-2.5-flash";
+    const model = encodeURIComponent(params.model || "gemini-2.5-flash");
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(params.apiKey)}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: timeoutSignal,
         body: JSON.stringify({
           contents: [{ parts: [{ text: `${sys}\nRequest: ${params.prompt}` }] }],
           generationConfig: { responseMimeType: "application/json" },
@@ -485,18 +749,20 @@ async function resolveVoxAi(params: {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
       };
       const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (text) return JSON.parse(text);
+      const parsed = text ? parseSafeAiJson(text) : null;
+      if (parsed) return parsed;
     }
   }
 
   if (params.provider === "openai" && params.apiKey) {
-    const base = (params.endpoint || "https://api.openai.com/v1").replace(/\/+$/, "");
+    const base = assertValidEndpointUrl(params.endpoint || "https://api.openai.com/v1");
     const res = await fetch(`${base}/chat/completions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${params.apiKey}`,
       },
+      signal: timeoutSignal,
       body: JSON.stringify({
         model: params.model || "gpt-4o-mini",
         response_format: { type: "json_object" },
@@ -509,11 +775,11 @@ async function resolveVoxAi(params: {
     if (res.ok) {
       const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
       const text = data.choices?.[0]?.message?.content;
-      if (text) return JSON.parse(text);
+      const parsed = text ? parseSafeAiJson(text) : null;
+      if (parsed) return parsed;
     }
   }
 
-  // Deterministic offline fallback when no API key is configured
   const q = params.prompt.toLowerCase();
   if (q.includes("порт") || q.includes("port") || q.includes("8080")) {
     return {

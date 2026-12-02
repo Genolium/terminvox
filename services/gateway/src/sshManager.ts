@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type { Readable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { Client, type ClientChannel, type ConnectConfig } from "ssh2";
 import type {
   MultiExecItemResult,
@@ -8,6 +9,10 @@ import type {
   TerminalServerEvent,
   VoxPulseMetrics,
 } from "@terminvox/transport";
+
+const MAX_EXEC_OUTPUT_BYTES = 2 * 1024 * 1024;
+const OPENSSH_PUBKEY_RE =
+  /^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/=]{16,16384}(?:\s+[A-Za-z0-9._@+\-=]{1,128})?$/;
 
 export interface ManagedSshSession {
   id: string;
@@ -109,12 +114,17 @@ export async function connectSshClient(
       trustOnFirstUse: true,
     });
     jumpClient = jumpConn.client;
-    sockStream = await new Promise<NodeJS.ReadWriteStream>((resolve, reject) => {
-      jumpClient!.forwardOut("127.0.0.1", 0, host.address, host.port || 22, (err, stream) => {
-        if (err) reject(err);
-        else resolve(stream);
+    try {
+      sockStream = await new Promise<NodeJS.ReadWriteStream>((resolve, reject) => {
+        jumpClient!.forwardOut("127.0.0.1", 0, host.address, host.port || 22, (err, stream) => {
+          if (err) reject(err);
+          else resolve(stream);
+        });
       });
-    });
+    } catch (err) {
+      jumpClient.end();
+      throw err;
+    }
   }
 
   return await new Promise((resolve, reject) => {
@@ -143,6 +153,7 @@ export async function connectSshClient(
     client.on("error", (err) => {
       if (settled) return;
       settled = true;
+      client.end();
       if (jumpClient) jumpClient.end();
 
       if (err.message.toLowerCase().includes("verification failed")) {
@@ -171,26 +182,57 @@ export function execSshCommand(
   timeoutMs = 12000
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
+    const outDecoder = new StringDecoder("utf8");
+    const errDecoder = new StringDecoder("utf8");
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    let activeStream: ClientChannel | undefined;
+
     const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        activeStream?.close();
+        activeStream?.destroy();
+      } catch {
+        // Ignore
+      }
       reject(new Error(`Command timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
     client.exec(command, (err, stream) => {
       if (err) {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         reject(err);
         return;
       }
+      activeStream = stream;
+
       stream.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
+        if (stdout.length < MAX_EXEC_OUTPUT_BYTES) {
+          stdout += outDecoder.write(chunk);
+        }
       });
       stream.stderr.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8");
+        if (stderr.length < MAX_EXEC_OUTPUT_BYTES) {
+          stderr += errDecoder.write(chunk);
+        }
+      });
+      stream.on("error", (streamErr: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(streamErr);
       });
       stream.on("close", (code: number | null) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
+        stdout += outDecoder.end();
+        stderr += errDecoder.end();
         resolve({ exitCode: code ?? 0, stdout, stderr });
       });
     });
@@ -214,19 +256,26 @@ export class SshManager {
     const { client, jumpClient, fingerprintSha256, keyType } = await connectSshClient(req.host);
     const rttMs = Date.now() - start;
 
-    const stream = await new Promise<ClientChannel>((resolve, reject) => {
-      client.shell(
-        {
-          term: "xterm-256color",
-          cols: req.cols ?? 120,
-          rows: req.rows ?? 34,
-        },
-        (err, channel) => {
-          if (err) reject(err);
-          else resolve(channel);
-        }
-      );
-    });
+    let stream: ClientChannel;
+    try {
+      stream = await new Promise<ClientChannel>((resolve, reject) => {
+        client.shell(
+          {
+            term: "xterm-256color",
+            cols: req.cols ?? 120,
+            rows: req.rows ?? 34,
+          },
+          (err, channel) => {
+            if (err) reject(err);
+            else resolve(channel);
+          }
+        );
+      });
+    } catch (err) {
+      client.end();
+      if (jumpClient) jumpClient.end();
+      throw err;
+    }
 
     const managed: ManagedSshSession = {
       id: req.sessionId,
@@ -238,15 +287,26 @@ export class SshManager {
     };
     this.sessions.set(req.sessionId, managed);
 
+    // Stateful StringDecoders prevent multi-byte UTF-8 glyphs from corrupting at TCP chunk boundaries
+    const outDecoder = new StringDecoder("utf8");
+    const errDecoder = new StringDecoder("utf8");
+
     stream.on("data", (chunk: Buffer) => {
-      this.emit({ type: "data", sessionId: req.sessionId, data: chunk.toString("utf8") });
+      const text = outDecoder.write(chunk);
+      if (text) this.emit({ type: "data", sessionId: req.sessionId, data: text });
     });
 
     stream.stderr.on("data", (chunk: Buffer) => {
-      this.emit({ type: "data", sessionId: req.sessionId, data: chunk.toString("utf8") });
+      const text = errDecoder.write(chunk);
+      if (text) this.emit({ type: "data", sessionId: req.sessionId, data: text });
     });
 
     stream.on("close", () => {
+      const remOut = outDecoder.end();
+      const remErr = errDecoder.end();
+      if (remOut) this.emit({ type: "data", sessionId: req.sessionId, data: remOut });
+      if (remErr) this.emit({ type: "data", sessionId: req.sessionId, data: remErr });
+
       this.sessions.delete(req.sessionId);
       client.end();
       if (jumpClient) jumpClient.end();
@@ -289,11 +349,20 @@ export class SshManager {
     return true;
   }
 
+  closeAll(): void {
+    for (const id of Array.from(this.sessions.keys())) {
+      this.close(id);
+    }
+  }
+
   async copyPublicKey(host: SshConnectRequest["host"], publicKey: string): Promise<void> {
+    const trimmed = publicKey.trim();
+    if (!OPENSSH_PUBKEY_RE.test(trimmed)) {
+      throw new Error("Некорректный формат публичного OpenSSH-ключа (отклонено во избежание инъекции).");
+    }
     const { client, jumpClient } = await connectSshClient(host);
     try {
-      const escaped = publicKey.trim().replace(/'/g, "'\\''");
-      const cmd = `mkdir -p ~/.ssh && chmod 700 ~/.ssh && grep -qxF '${escaped}' ~/.ssh/authorized_keys 2>/dev/null || echo '${escaped}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
+      const cmd = `mkdir -p ~/.ssh && chmod 700 ~/.ssh && grep -qxF '${trimmed}' ~/.ssh/authorized_keys 2>/dev/null || echo '${trimmed}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
       const res = await execSshCommand(client, cmd);
       if (res.exitCode !== 0) {
         throw new Error(res.stderr || `ssh-copy-id failed with exit ${res.exitCode}`);

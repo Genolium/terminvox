@@ -4,17 +4,29 @@ import { ed25519, x25519 } from "@noble/curves/ed25519";
 import { hkdf } from "@noble/hashes/hkdf";
 import { scrypt } from "@noble/hashes/scrypt";
 import { sha256 } from "@noble/hashes/sha256";
-import type { EncryptedBlob } from "../models/vault.js";
+import { parseSafeJson, type EncryptedBlob } from "../models/vault.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+/**
+ * Zeroizes sensitive byte buffers in memory (best-effort wipe for JS typed arrays).
+ */
+export function zeroizeBytes(buf: Uint8Array | null | undefined): void {
+  if (buf) buf.fill(0);
+}
+
+/**
+ * Chunked O(N) Base64 encoder safe for large binary payloads without call-stack overflow or O(N^2) string concat.
+ */
 export function toBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  const chunkSize = 8192;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    parts.push(String.fromCharCode(...slice));
   }
-  return btoa(binary);
+  return btoa(parts.join(""));
 }
 
 export function fromBase64(b64: string): Uint8Array {
@@ -42,12 +54,17 @@ export function deriveMasterKey(
   salt: Uint8Array,
   costN = 32768
 ): Uint8Array {
-  return scrypt(encoder.encode(password), salt, {
-    N: costN,
-    r: 8,
-    p: 1,
-    dkLen: 32,
-  });
+  const pwBytes = encoder.encode(password);
+  try {
+    return scrypt(pwBytes, salt, {
+      N: costN,
+      r: 8,
+      p: 1,
+      dkLen: 32,
+    });
+  } finally {
+    zeroizeBytes(pwBytes);
+  }
 }
 
 export function encryptPayload(
@@ -61,14 +78,18 @@ export function encryptPayload(
   const nonce = randomBytes(24);
   const aad = encoder.encode(aadContext);
   const data = encoder.encode(JSON.stringify(plaintext));
-  const cipher = xchacha20poly1305(key, nonce, aad);
-  const ciphertext = cipher.encrypt(data);
-  return {
-    v: 1,
-    alg: "xchacha20-poly1305",
-    nonceB64: toBase64(nonce),
-    ciphertextB64: toBase64(ciphertext),
-  };
+  try {
+    const cipher = xchacha20poly1305(key, nonce, aad);
+    const ciphertext = cipher.encrypt(data);
+    return {
+      v: 1,
+      alg: "xchacha20-poly1305",
+      nonceB64: toBase64(nonce),
+      ciphertextB64: toBase64(ciphertext),
+    };
+  } finally {
+    zeroizeBytes(data);
+  }
 }
 
 export function decryptPayload<T>(
@@ -79,12 +100,22 @@ export function decryptPayload<T>(
   if (key.length !== 32) {
     throw new Error("decryptPayload requires a 32-byte key");
   }
+  if (!blob || blob.v !== 1 || blob.alg !== "xchacha20-poly1305") {
+    throw new Error("Unsupported or malformed encrypted blob envelope");
+  }
   const nonce = fromBase64(blob.nonceB64);
+  if (nonce.length !== 24) {
+    throw new Error("Invalid XChaCha20-Poly1305 nonce length");
+  }
   const ciphertext = fromBase64(blob.ciphertextB64);
   const aad = encoder.encode(aadContext);
   const cipher = xchacha20poly1305(key, nonce, aad);
   const plaintext = cipher.decrypt(ciphertext);
-  return JSON.parse(decoder.decode(plaintext)) as T;
+  try {
+    return parseSafeJson<T>(decoder.decode(plaintext));
+  } finally {
+    zeroizeBytes(plaintext);
+  }
 }
 
 export interface TeamKeypair {
@@ -122,13 +153,21 @@ export function wrapVaultKeyForMember(
 ): WrappedTeamVaultKey {
   const ephPriv = x25519.utils.randomPrivateKey();
   const ephPub = x25519.getPublicKey(ephPriv);
-  const shared = x25519.getSharedSecret(ephPriv, fromBase64(recipientX25519PubB64));
-  const wrappingKey = hkdf(sha256, shared, encoder.encode(vaultId), encoder.encode("terminvox-team-key-v1"), 32);
-  const blob = encryptPayload(wrappingKey, { vaultKeyB64: toBase64(vaultKey) }, `team-wrap:${vaultId}`);
-  return {
-    ephemeralPubB64: toBase64(ephPub),
-    blob,
-  };
+  let shared: Uint8Array | undefined;
+  let wrappingKey: Uint8Array | undefined;
+  try {
+    shared = x25519.getSharedSecret(ephPriv, fromBase64(recipientX25519PubB64));
+    wrappingKey = hkdf(sha256, shared, encoder.encode(vaultId), encoder.encode("terminvox-team-key-v1"), 32);
+    const blob = encryptPayload(wrappingKey, { vaultKeyB64: toBase64(vaultKey) }, `team-wrap:${vaultId}`);
+    return {
+      ephemeralPubB64: toBase64(ephPub),
+      blob,
+    };
+  } finally {
+    zeroizeBytes(ephPriv);
+    zeroizeBytes(shared);
+    zeroizeBytes(wrappingKey);
+  }
 }
 
 export function unwrapVaultKeyForMember(
@@ -136,13 +175,19 @@ export function unwrapVaultKeyForMember(
   recipientX25519PrivB64: string,
   vaultId: string
 ): Uint8Array {
-  const shared = x25519.getSharedSecret(
-    fromBase64(recipientX25519PrivB64),
-    fromBase64(wrapped.ephemeralPubB64)
-  );
-  const wrappingKey = hkdf(sha256, shared, encoder.encode(vaultId), encoder.encode("terminvox-team-key-v1"), 32);
-  const decoded = decryptPayload<{ vaultKeyB64: string }>(wrappingKey, wrapped.blob, `team-wrap:${vaultId}`);
-  return fromBase64(decoded.vaultKeyB64);
+  const privBytes = fromBase64(recipientX25519PrivB64);
+  let shared: Uint8Array | undefined;
+  let wrappingKey: Uint8Array | undefined;
+  try {
+    shared = x25519.getSharedSecret(privBytes, fromBase64(wrapped.ephemeralPubB64));
+    wrappingKey = hkdf(sha256, shared, encoder.encode(vaultId), encoder.encode("terminvox-team-key-v1"), 32);
+    const decoded = decryptPayload<{ vaultKeyB64: string }>(wrappingKey, wrapped.blob, `team-wrap:${vaultId}`);
+    return fromBase64(decoded.vaultKeyB64);
+  } finally {
+    zeroizeBytes(privBytes);
+    zeroizeBytes(shared);
+    zeroizeBytes(wrappingKey);
+  }
 }
 
 export function signEnvelopeDigest(ed25519PrivB64: string, digestInput: string): string {

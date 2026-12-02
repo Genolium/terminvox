@@ -1,4 +1,4 @@
-use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -9,6 +9,7 @@ use tauri::{AppHandle, Emitter, State};
 struct PtyHandle {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
 }
 
 #[derive(Default)]
@@ -65,6 +66,25 @@ fn read_local_ssh_config() -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| e.to_string())
 }
 
+fn validate_allowed_shell(shell: Option<String>) -> Result<String, String> {
+    let req = shell.unwrap_or_else(|| "auto".to_string());
+    if cfg!(windows) {
+        match req.as_str() {
+            "auto" | "powershell" => Ok("powershell.exe".to_string()),
+            "pwsh" => Ok("pwsh.exe".to_string()),
+            "cmd" => Ok("cmd.exe".to_string()),
+            "wsl" => Ok("wsl.exe".to_string()),
+            other => Err(format!("Disallowed shell profile: {other}")),
+        }
+    } else {
+        match req.as_str() {
+            "auto" => Ok(std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string())),
+            "bash" | "zsh" | "sh" | "fish" => Ok(req),
+            other => Err(format!("Disallowed shell profile: {other}")),
+        }
+    }
+}
+
 #[tauri::command]
 fn open_native_pty(
     app: AppHandle,
@@ -74,6 +94,7 @@ fn open_native_pty(
     cols: Option<u16>,
     rows: Option<u16>,
 ) -> Result<(), String> {
+    let resolved_shell = validate_allowed_shell(shell)?;
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize {
@@ -84,20 +105,9 @@ fn open_native_pty(
         })
         .map_err(|e| e.to_string())?;
 
-    let default_shell = if cfg!(windows) {
-        match shell.as_deref() {
-            Some("cmd") => "cmd.exe".to_string(),
-            Some("wsl") => "wsl.exe".to_string(),
-            _ => "powershell.exe".to_string(),
-        }
-    } else {
-        shell.filter(|s| s != "auto").unwrap_or_else(|| {
-            std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string())
-        })
-    };
-
-    let cmd = CommandBuilder::new(default_shell);
+    let cmd = CommandBuilder::new(resolved_shell);
     let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+    let killer = child.clone_killer();
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
 
@@ -108,6 +118,7 @@ fn open_native_pty(
             PtyHandle {
                 master: pair.master,
                 writer,
+                killer,
             },
         );
     }
@@ -116,20 +127,55 @@ fn open_native_pty(
     let registry_ref = state.sessions.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
+        let mut pending: Vec<u8> = Vec::with_capacity(4);
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let _ = app.emit(
-                        "native-pty-data",
-                        NativePtyDataPayload {
-                            session_id: sid_clone.clone(),
-                            data: chunk,
-                        },
-                    );
+                    pending.extend_from_slice(&buf[..n]);
+                    // Emit valid UTF-8 prefix and carry incomplete trailing sequence to next chunk
+                    let mut valid_up_to = pending.len();
+                    match std::str::from_utf8(&pending) {
+                        Ok(s) => {
+                            let _ = app.emit(
+                                "native-pty-data",
+                                NativePtyDataPayload {
+                                    session_id: sid_clone.clone(),
+                                    data: s.to_string(),
+                                },
+                            );
+                            pending.clear();
+                            continue;
+                        }
+                        Err(err) => {
+                            if err.error_len().is_none() {
+                                valid_up_to = err.valid_up_to();
+                            }
+                        }
+                    }
+                    if valid_up_to > 0 {
+                        let chunk = String::from_utf8_lossy(&pending[..valid_up_to]).to_string();
+                        let _ = app.emit(
+                            "native-pty-data",
+                            NativePtyDataPayload {
+                                session_id: sid_clone.clone(),
+                                data: chunk,
+                            },
+                        );
+                        pending.drain(..valid_up_to);
+                    }
                 }
             }
+        }
+        if !pending.is_empty() {
+            let chunk = String::from_utf8_lossy(&pending).to_string();
+            let _ = app.emit(
+                "native-pty-data",
+                NativePtyDataPayload {
+                    session_id: sid_clone.clone(),
+                    data: chunk,
+                },
+            );
         }
         let _ = child.wait();
         if let Ok(mut map) = registry_ref.lock() {
@@ -186,7 +232,9 @@ fn close_native_pty(
     session_id: String,
 ) -> Result<(), String> {
     let mut map = state.sessions.lock().map_err(|e| e.to_string())?;
-    map.remove(&session_id);
+    if let Some(mut handle) = map.remove(&session_id) {
+        let _ = handle.killer.kill();
+    }
     Ok(())
 }
 

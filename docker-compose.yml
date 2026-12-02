@@ -1,5 +1,5 @@
 services:
-  terminvox-gateway:
+  terminvox-web-gateway:
     build:
       context: .
       dockerfile: services/gateway/Dockerfile
@@ -11,8 +11,14 @@ services:
       - HOST=0.0.0.0
       - PORT=47821
       - TERMINVOX_DATA_DIR=/data
+      - TERMINVOX_DISABLE_HOST_LOCAL=1
+      - TERMINVOX_ALLOWED_ORIGINS=http://127.0.0.1:47821,http://localhost:47821
     volumes:
       - terminvox_data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
 volumes:
   terminvox_data:

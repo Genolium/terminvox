@@ -1,10 +1,15 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import type { SFTPWrapper } from "ssh2";
 import type { SftpEntry, TerminalServerEvent } from "@terminvox/transport";
 import { execSshCommand, type SshManager } from "./sshManager.js";
+
+const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
+const STAT_CONCURRENCY = 32;
 
 function toOctal(mode: number): string {
   return "0" + (mode & 0o777).toString(8).padStart(3, "0");
@@ -41,6 +46,7 @@ export class SftpManager {
           reject(err);
         } else {
           sftp.on("close", () => this.sftpCache.delete(sessionId));
+          sftp.on("error", () => this.sftpCache.delete(sessionId));
           resolve(sftp);
         }
       });
@@ -91,42 +97,70 @@ export class SftpManager {
 
   async readRemoteFile(sessionId: string, remotePath: string): Promise<{ path: string; content: string }> {
     const sftp = await this.getSftp(sessionId);
+    const stat = await new Promise<{ size: number }>((resolve, reject) => {
+      sftp.stat(remotePath, (err, st) => (err ? reject(err) : resolve(st)));
+    });
+    if (stat.size > MAX_READ_FILE_BYTES) {
+      throw new Error(`Файл слишком велик для встроенного редактора (${stat.size} байт; лимит ${MAX_READ_FILE_BYTES} байт).`);
+    }
+
     const content = await new Promise<string>((resolve, reject) => {
       const chunks: Buffer[] = [];
+      let total = 0;
       const rs = sftp.createReadStream(remotePath);
-      rs.on("data", (c: Buffer) => chunks.push(c));
+      rs.on("data", (c: Buffer) => {
+        total += c.length;
+        if (total > MAX_READ_FILE_BYTES) {
+          rs.destroy(new Error("File exceeded read limit"));
+          return;
+        }
+        chunks.push(c);
+      });
       rs.on("error", reject);
       rs.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
     });
     return { path: remotePath, content };
   }
 
-  async writeRemoteFile(sessionId: string, remotePath: string, content: string, useSudo = false): Promise<void> {
+  async writeRemoteFile(
+    sessionId: string,
+    remotePath: string,
+    content: string,
+    useSudo = false,
+    encoding: "utf8" | "base64" = "utf8"
+  ): Promise<void> {
+    const buf = Buffer.from(content, encoding);
     if (!useSudo) {
       const sftp = await this.getSftp(sessionId);
       await new Promise<void>((resolve, reject) => {
         const ws = sftp.createWriteStream(remotePath);
         ws.on("error", reject);
         ws.on("close", () => resolve());
-        ws.end(Buffer.from(content, "utf8"));
+        ws.end(buf);
       });
       return;
     }
 
     const session = this.sshManager.getSession(sessionId);
     if (!session) throw new Error("SSH session not found");
-    const tmpPath = `/tmp/.terminvox-edit-${Date.now()}`;
+    // Unpredictable temp filename + 0600 mode prevents /tmp symlink/race attacks
+    const tmpPath = `/tmp/.tvx-${crypto.randomBytes(12).toString("hex")}`;
     const sftp = await this.getSftp(sessionId);
     await new Promise<void>((resolve, reject) => {
-      const ws = sftp.createWriteStream(tmpPath);
+      const ws = sftp.createWriteStream(tmpPath, { mode: 0o600 });
       ws.on("error", reject);
       ws.on("close", () => resolve());
-      ws.end(Buffer.from(content, "utf8"));
+      ws.end(buf);
     });
     const escapedTarget = remotePath.replace(/'/g, "'\\''");
-    const res = await execSshCommand(session.client, `sudo mv '${tmpPath}' '${escapedTarget}'`);
-    if (res.exitCode !== 0) {
-      throw new Error(res.stderr || `sudo mv failed with code ${res.exitCode}`);
+    try {
+      const res = await execSshCommand(session.client, `sudo mv '${tmpPath}' '${escapedTarget}'`);
+      if (res.exitCode !== 0) {
+        throw new Error(res.stderr || `sudo mv failed with code ${res.exitCode}`);
+      }
+    } catch (err) {
+      await execSshCommand(session.client, `rm -f '${tmpPath}'`).catch(() => {});
+      throw err;
     }
   }
 
@@ -139,7 +173,12 @@ export class SftpManager {
 
   async delete(sessionId: string, remotePath: string, isDir: boolean): Promise<void> {
     const sftp = await this.getSftp(sessionId);
-    if (!isDir) {
+    // Check lstat so we never recursively descend through symlinks
+    const lstatMode = await new Promise<number | null>((resolve) => {
+      sftp.lstat(remotePath, (err, st) => resolve(err ? null : st.mode));
+    });
+    const isSymlink = lstatMode !== null && (lstatMode & 0o170000) === 0o120000;
+    if (!isDir || isSymlink) {
       await new Promise<void>((resolve, reject) => {
         sftp.unlink(remotePath, (err) => (err ? reject(err) : resolve()));
       });
@@ -147,7 +186,7 @@ export class SftpManager {
     }
     const listing = await this.listRemote(sessionId, remotePath);
     for (const child of listing.entries) {
-      await this.delete(sessionId, child.path, child.isDirectory);
+      await this.delete(sessionId, child.path, child.isDirectory && !child.isSymlink);
     }
     await new Promise<void>((resolve, reject) => {
       sftp.rmdir(remotePath, (err) => (err ? reject(err) : resolve()));
@@ -162,6 +201,9 @@ export class SftpManager {
   }
 
   async chmod(sessionId: string, remotePath: string, octalMode: string): Promise<void> {
+    if (!/^[0-7]{3,4}$/.test(octalMode.trim())) {
+      throw new Error(`Некорректный восьмеричный режим chmod: ${octalMode}`);
+    }
     const sftp = await this.getSftp(sessionId);
     const numeric = Number.parseInt(octalMode, 8);
     await new Promise<void>((resolve, reject) => {
@@ -172,41 +214,25 @@ export class SftpManager {
   async uploadLocal(sessionId: string, localPath: string, remotePath: string): Promise<{ bytes: number }> {
     const sftp = await this.getSftp(sessionId);
     const stat = await fsp.stat(localPath);
-    const transferId = `tx_${Date.now()}`;
+    const transferId = `tx_${crypto.randomBytes(6).toString("hex")}`;
     const fileName = path.basename(localPath);
     let bytesSent = 0;
 
-    await new Promise<void>((resolve, reject) => {
-      const rs = fs.createReadStream(localPath);
-      const ws = sftp.createWriteStream(remotePath);
-      rs.on("data", (chunk: string | Buffer) => {
-        bytesSent += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
-        this.emit({
-          type: "transfer",
-          transferId,
-          fileName,
-          bytesSent,
-          totalBytes: stat.size,
-          status: "running",
-        });
-      });
-      rs.on("error", reject);
-      ws.on("error", reject);
-      ws.on("close", () => {
-        this.emit({
-          type: "transfer",
-          transferId,
-          fileName,
-          bytesSent: stat.size,
-          totalBytes: stat.size,
-          status: "done",
-        });
-        resolve();
-      });
-      rs.pipe(ws);
+    const rs = fs.createReadStream(localPath);
+    const ws = sftp.createWriteStream(remotePath);
+    rs.on("data", (chunk: string | Buffer) => {
+      bytesSent += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
+      this.emit({ type: "transfer", transferId, fileName, bytesSent, totalBytes: stat.size, status: "running" });
     });
 
-    return { bytes: stat.size };
+    try {
+      await pipeline(rs, ws);
+      this.emit({ type: "transfer", transferId, fileName, bytesSent: stat.size, totalBytes: stat.size, status: "done" });
+      return { bytes: stat.size };
+    } catch (err) {
+      this.emit({ type: "transfer", transferId, fileName, bytesSent, totalBytes: stat.size, status: "error" });
+      throw err;
+    }
   }
 
   async downloadLocal(sessionId: string, remotePath: string, localPath: string): Promise<{ bytes: number }> {
@@ -214,47 +240,28 @@ export class SftpManager {
     const stat = await new Promise<{ size: number }>((resolve, reject) => {
       sftp.stat(remotePath, (err, st) => (err ? reject(err) : resolve(st)));
     });
-    const transferId = `tx_${Date.now()}`;
+    const transferId = `tx_${crypto.randomBytes(6).toString("hex")}`;
     const fileName = path.basename(remotePath);
     let bytesSent = 0;
 
     await fsp.mkdir(path.dirname(localPath), { recursive: true });
-    await new Promise<void>((resolve, reject) => {
-      const rs = sftp.createReadStream(remotePath);
-      const ws = fs.createWriteStream(localPath);
-      rs.on("data", (chunk: string | Buffer) => {
-        bytesSent += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
-        this.emit({
-          type: "transfer",
-          transferId,
-          fileName,
-          bytesSent,
-          totalBytes: stat.size,
-          status: "running",
-        });
-      });
-      rs.on("error", reject);
-      ws.on("error", reject);
-      ws.on("close", () => {
-        this.emit({
-          type: "transfer",
-          transferId,
-          fileName,
-          bytesSent: stat.size,
-          totalBytes: stat.size,
-          status: "done",
-        });
-        resolve();
-      });
-      rs.pipe(ws);
+    const rs = sftp.createReadStream(remotePath);
+    const ws = fs.createWriteStream(localPath);
+    rs.on("data", (chunk: string | Buffer) => {
+      bytesSent += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
+      this.emit({ type: "transfer", transferId, fileName, bytesSent, totalBytes: stat.size, status: "running" });
     });
 
-    return { bytes: stat.size };
+    try {
+      await pipeline(rs, ws);
+      this.emit({ type: "transfer", transferId, fileName, bytesSent: stat.size, totalBytes: stat.size, status: "done" });
+      return { bytes: stat.size };
+    } catch (err) {
+      this.emit({ type: "transfer", transferId, fileName, bytesSent, totalBytes: stat.size, status: "error" });
+      throw err;
+    }
   }
 
-  /**
-   * Direct Remote-to-Remote streaming across two distinct SSH/SFTP sessions without touching local disk.
-   */
   async transferRemoteToRemote(
     srcSessionId: string,
     srcPath: string,
@@ -265,41 +272,25 @@ export class SftpManager {
     const stat = await new Promise<{ size: number }>((resolve, reject) => {
       srcSftp.stat(srcPath, (err, st) => (err ? reject(err) : resolve(st)));
     });
-    const transferId = `tx_${Date.now()}`;
+    const transferId = `tx_${crypto.randomBytes(6).toString("hex")}`;
     const fileName = path.posix.basename(srcPath);
     let bytesSent = 0;
 
-    await new Promise<void>((resolve, reject) => {
-      const rs = srcSftp.createReadStream(srcPath);
-      const ws = dstSftp.createWriteStream(dstPath);
-      rs.on("data", (chunk: string | Buffer) => {
-        bytesSent += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
-        this.emit({
-          type: "transfer",
-          transferId,
-          fileName,
-          bytesSent,
-          totalBytes: stat.size,
-          status: "running",
-        });
-      });
-      rs.on("error", reject);
-      ws.on("error", reject);
-      ws.on("close", () => {
-        this.emit({
-          type: "transfer",
-          transferId,
-          fileName,
-          bytesSent: stat.size,
-          totalBytes: stat.size,
-          status: "done",
-        });
-        resolve();
-      });
-      rs.pipe(ws);
+    const rs = srcSftp.createReadStream(srcPath);
+    const ws = dstSftp.createWriteStream(dstPath);
+    rs.on("data", (chunk: string | Buffer) => {
+      bytesSent += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
+      this.emit({ type: "transfer", transferId, fileName, bytesSent, totalBytes: stat.size, status: "running" });
     });
 
-    return { bytes: stat.size };
+    try {
+      await pipeline(rs, ws);
+      this.emit({ type: "transfer", transferId, fileName, bytesSent: stat.size, totalBytes: stat.size, status: "done" });
+      return { bytes: stat.size };
+    } catch (err) {
+      this.emit({ type: "transfer", transferId, fileName, bytesSent, totalBytes: stat.size, status: "error" });
+      throw err;
+    }
   }
 
   async listLocal(localPath?: string): Promise<{ path: string; entries: SftpEntry[] }> {
@@ -307,24 +298,33 @@ export class SftpManager {
     const dirents = await fsp.readdir(target, { withFileTypes: true });
     const entries: SftpEntry[] = [];
 
-    for (const d of dirents) {
-      const full = path.join(target, d.name);
-      try {
-        const st = await fsp.stat(full);
-        entries.push({
-          name: d.name,
-          path: full,
-          isDirectory: d.isDirectory(),
-          isSymlink: d.isSymbolicLink(),
-          size: st.size,
-          mode: st.mode,
-          modeOctal: toOctal(st.mode),
-          uid: st.uid,
-          gid: st.gid,
-          mtimeMs: st.mtimeMs,
-        });
-      } catch {
-        // Skip unreadable OS system entries (e.g. Windows junction locks)
+    // Batched parallel stat calls reduce latency on large local directories
+    for (let i = 0; i < dirents.length; i += STAT_CONCURRENCY) {
+      const batch = dirents.slice(i, i + STAT_CONCURRENCY);
+      const settled = await Promise.all(
+        batch.map(async (d): Promise<SftpEntry | null> => {
+          const full = path.join(target, d.name);
+          try {
+            const st = await fsp.stat(full);
+            return {
+              name: d.name,
+              path: full,
+              isDirectory: d.isDirectory(),
+              isSymlink: d.isSymbolicLink(),
+              size: st.size,
+              mode: st.mode,
+              modeOctal: toOctal(st.mode),
+              uid: st.uid,
+              gid: st.gid,
+              mtimeMs: st.mtimeMs,
+            };
+          } catch {
+            return null;
+          }
+        })
+      );
+      for (const item of settled) {
+        if (item) entries.push(item);
       }
     }
 

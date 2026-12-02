@@ -1,7 +1,25 @@
 import { useMemo, useState } from "react";
 import { Button, Input, Modal, SearchField, SegmentedControl, Select, Switch } from "glisse";
-import { parseItermColorsXml, TERMIUS_THEMES, type HostConfig, type TerminalTheme } from "@terminvox/core";
+import {
+  mergeVaultSnapshots,
+  parseItermColorsXml,
+  parseSafeJson,
+  TERMIUS_THEMES,
+  VaultSnapshotSchema,
+  type HostConfig,
+  type TerminalTheme,
+} from "@terminvox/core";
 import { useTerminvoxStore, type SettingsTab } from "../store/useTerminvoxStore";
+
+const auditDateFormatter = new Intl.DateTimeFormat("ru-RU", {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  timeZoneName: "shortOffset",
+});
 
 export function SettingsAccountModal() {
   const settingsOpen = useTerminvoxStore((s) => s.settingsOpen);
@@ -101,6 +119,22 @@ export function SettingsAccountModal() {
     a.download = `terminvox-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleImportBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const raw = await file.text();
+      const imported = parseSafeJson(raw, VaultSnapshotSchema);
+      const merged = mergeVaultSnapshots(snapshot, imported);
+      await persistSnapshot(merged);
+      setFeedback(`Резервная копия импортирована (хостов: ${merged.hosts.filter((h) => !h.deleted).length}).`);
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "Неверный формат файла резервной копии.");
+    } finally {
+      e.target.value = "";
+    }
   };
 
   const handleImportCloudInventory = async () => {
@@ -345,7 +379,7 @@ export function SettingsAccountModal() {
                     {log.action} · <span style={{ fontFamily: "var(--tvx-mono)", color: "#38BDF8" }}>{log.target}</span>
                   </span>
                   <span style={{ fontFamily: "var(--tvx-mono)", color: "#9CA3AF" }}>
-                    {new Date(log.timestamp).toLocaleTimeString()}
+                    {auditDateFormatter.format(new Date(log.timestamp))}
                   </span>
                 </div>
               ))}
@@ -403,10 +437,30 @@ export function SettingsAccountModal() {
               />
             </div>
 
-            <div style={{ display: "flex", gap: 8, borderTop: "1px solid var(--tvx-border)", paddingTop: 12 }}>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", borderTop: "1px solid var(--tvx-border)", paddingTop: 12 }}>
               <Button size="sm" onClick={handleExportBackup}>
-                Экспорт резервной копии (.json)
+                Экспорт (.json)
               </Button>
+              <label style={{ display: "inline-flex", alignItems: "center", cursor: "pointer" }}>
+                <input
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={(e) => void handleImportBackupFile(e)}
+                  style={{ display: "none" }}
+                />
+                <span
+                  style={{
+                    fontSize: 12.5,
+                    padding: "6px 12px",
+                    borderRadius: 999,
+                    border: "1px solid rgba(255,255,255,0.16)",
+                    background: "rgba(255,255,255,0.06)",
+                    color: "#FAFAFA",
+                  }}
+                >
+                  Импорт (.json)
+                </span>
+              </label>
               {confirmReset ? (
                 <>
                   <Button size="sm" destructive onClick={() => void resetLocalVault()}>

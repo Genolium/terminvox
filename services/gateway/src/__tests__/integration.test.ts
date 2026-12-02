@@ -397,4 +397,92 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
     const me = await clientA.authMe();
     expect(me.devices.length).toBeGreaterThanOrEqual(1);
   });
+
+  it("enforces security hardening: rejects CORS evil origin, oversized bodies (413), malformed JSON (400), SSH pubkey injection, and truncated SOCKS5 packets", async () => {
+    const baseUrl = `http://127.0.0.1:${gatewayPort}`;
+    const transport = new WsBridgeTransport(baseUrl, null);
+
+    // 1. CORS origin guard rejects cross-site browser origin
+    const evilOriginRes = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: "https://evil-attacker.example" },
+    });
+    expect(evilOriginRes.status).toBe(403);
+
+    // 2. Malformed JSON returns 400 Bad Request
+    const badJsonRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{bad-json",
+    });
+    expect(badJsonRes.status).toBe(400);
+
+    // 3. Oversized JSON payload (>2MB default) returns 413 Payload Too Large
+    const bigPayload = JSON.stringify({ junk: "A".repeat(2_200_000) });
+    const tooLargeRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: bigPayload,
+    });
+    expect(tooLargeRes.status).toBe(413);
+
+    // 4. copyPublicKey blocks command injection payloads before touching SSH
+    await expect(
+      transport.exportPublicKeyToHost(
+        {
+          address: "127.0.0.1",
+          port: sshPort,
+          username: "deploy",
+          privateKeyPem: clientKeys.privateKeyPem,
+          trustOnFirstUse: true,
+        },
+        "ssh-ed25519 AAAA'; rm -rf /tmp/pwn; #"
+      )
+    ).rejects.toThrow();
+
+    // 5. Truncated SOCKS5 packet must close socket gracefully without crashing gateway
+    const freeSockServer = net.createServer();
+    await new Promise<void>((resolve) => freeSockServer.listen(0, "127.0.0.1", resolve));
+    const socksPort = (freeSockServer.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => freeSockServer.close(() => resolve()));
+
+    await transport.startTunnel(
+      {
+        id: "tun-socks-sec",
+        vaultId: "v1",
+        label: "SOCKS5 Security Check",
+        hostId: "h1",
+        direction: "dynamic",
+        bindAddress: "127.0.0.1",
+        localPort: socksPort,
+        targetHost: "127.0.0.1",
+        targetPort: 0,
+        autoStart: false,
+        updatedAt: Date.now(),
+        hlc: "1:0:test",
+      },
+      {
+        address: "127.0.0.1",
+        port: sshPort,
+        username: "deploy",
+        privateKeyPem: clientKeys.privateKeyPem,
+        trustOnFirstUse: true,
+      }
+    );
+
+    await new Promise<void>((resolve) => {
+      const s = net.connect(socksPort, "127.0.0.1", () => {
+        s.write(Buffer.from([0x05, 0x01, 0x00]));
+      });
+      s.once("data", () => {
+        // Send truncated IPv4 SOCKS5 header (must not trigger RangeError crash)
+        s.end(Buffer.from([0x05, 0x01, 0x00, 0x01, 127]));
+      });
+      s.on("close", () => resolve());
+      s.on("error", () => resolve());
+    });
+
+    await transport.stopTunnel("tun-socks-sec");
+    const stillAlive = await transport.health();
+    expect(stillAlive.ok).toBe(true);
+  });
 });

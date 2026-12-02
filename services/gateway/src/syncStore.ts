@@ -3,6 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import type { SyncEnvelope } from "@terminvox/core";
 import type { AuditLogEntry, StoredVaultPayload } from "@terminvox/transport";
+import { writeJsonAtomic } from "./atomicFs.js";
+
+const MAX_ROOM_TAIL_BYTES = 65_536;
+const MAX_ROOM_AGE_MS = 24 * 60 * 60 * 1000;
 
 export interface MultiplayerRoom {
   roomId: string;
@@ -10,6 +14,7 @@ export interface MultiplayerRoom {
   mode: "read-only" | "read-write";
   createdAt: number;
   tailChunks: string[];
+  tailBytes: number;
 }
 
 export class SyncStore {
@@ -79,9 +84,7 @@ export class SyncStore {
   }
 
   async saveVault(payload: StoredVaultPayload, scopeKey = "local"): Promise<void> {
-    const target = this.vaultPath(scopeKey);
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    await fs.writeFile(target, JSON.stringify(payload, null, 2), "utf8");
+    await writeJsonAtomic(this.vaultPath(scopeKey), payload);
   }
 
   async deleteVault(scopeKey = "local"): Promise<void> {
@@ -97,10 +100,12 @@ export class SyncStore {
     const nextRev = list.length > 0 ? list[list.length - 1].revision + 1 : 1;
     const stored: SyncEnvelope = { ...envelope, vaultId, revision: nextRev };
     list.push(stored);
+    // Bound sync history to latest 500 envelopes per vault
+    if (list.length > 500) {
+      list.splice(0, list.length - 500);
+    }
     this.syncLogs.set(compositeKey, list);
-    await fs.mkdir(this.dataDir, { recursive: true });
-    const serialized = Object.fromEntries(this.syncLogs.entries());
-    await fs.writeFile(this.syncPath, JSON.stringify(serialized), "utf8");
+    await writeJsonAtomic(this.syncPath, Object.fromEntries(this.syncLogs.entries()));
     return nextRev;
   }
 
@@ -124,8 +129,7 @@ export class SyncStore {
     };
     const list = [item, ...(this.auditLogs.get(scopeKey) ?? [])].slice(0, 200);
     this.auditLogs.set(scopeKey, list);
-    await fs.mkdir(this.dataDir, { recursive: true });
-    await fs.writeFile(this.auditPath, JSON.stringify(Object.fromEntries(this.auditLogs.entries())), "utf8");
+    await writeJsonAtomic(this.auditPath, Object.fromEntries(this.auditLogs.entries()));
     return item;
   }
 
@@ -134,8 +138,19 @@ export class SyncStore {
   }
 
   createRoom(sessionId: string, mode: "read-only" | "read-write"): MultiplayerRoom {
+    const now = Date.now();
+    for (const [id, r] of this.rooms.entries()) {
+      if (now - r.createdAt > MAX_ROOM_AGE_MS) this.rooms.delete(id);
+    }
     const roomId = `vox_${Math.random().toString(36).slice(2, 10)}`;
-    const room: MultiplayerRoom = { roomId, sessionId, mode, createdAt: Date.now(), tailChunks: [] };
+    const room: MultiplayerRoom = {
+      roomId,
+      sessionId,
+      mode,
+      createdAt: now,
+      tailChunks: [],
+      tailBytes: 0,
+    };
     this.rooms.set(roomId, room);
     return room;
   }
@@ -145,8 +160,10 @@ export class SyncStore {
     for (const room of this.rooms.values()) {
       if (room.sessionId === sessionId) {
         room.tailChunks.push(chunk);
-        if (room.tailChunks.length > 150) {
-          room.tailChunks.shift();
+        room.tailBytes += chunk.length;
+        while ((room.tailBytes > MAX_ROOM_TAIL_BYTES || room.tailChunks.length > 150) && room.tailChunks.length > 0) {
+          const removed = room.tailChunks.shift()!;
+          room.tailBytes -= removed.length;
         }
         matching.push(room);
       }
@@ -155,6 +172,11 @@ export class SyncStore {
   }
 
   getRoom(roomId: string): MultiplayerRoom | undefined {
-    return this.rooms.get(roomId);
+    const room = this.rooms.get(roomId);
+    if (room && Date.now() - room.createdAt > MAX_ROOM_AGE_MS) {
+      this.rooms.delete(roomId);
+      return undefined;
+    }
+    return room;
   }
 }

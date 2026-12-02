@@ -6,6 +6,7 @@ import { json } from "@codemirror/lang-json";
 import { yaml } from "@codemirror/lang-yaml";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { Button, Input, Modal, Progress, Select, Switch } from "glisse";
+import { toBase64 } from "@terminvox/core";
 import type { SftpEntry } from "@terminvox/transport";
 import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
 
@@ -163,9 +164,10 @@ export function DualPaneSftpView() {
     setDragHoverSide(null);
     if (!source || source === "local" || files.length === 0) return;
     for (const file of Array.from(files)) {
-      const text = await file.text();
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const b64 = toBase64(buf);
       const target = dirPath.endsWith("/") ? `${dirPath}${file.name}` : `${dirPath}/${file.name}`;
-      await backend.sftpWriteFile(source, target, text, false);
+      await backend.sftpWriteFile(source, target, b64, false, "base64");
     }
     setStatusMessage(`Загружено файлов (Drag & Drop): ${files.length}`);
     void loadPane(side, source, dirPath);
