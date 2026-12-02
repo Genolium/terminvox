@@ -24,15 +24,15 @@ jobs:
           node-version: "22"
           cache: npm
       - run: npm ci
+      - run: npm run build:libs
       - run: npm run typecheck
       - run: npm run test
       - name: Build static web SPA with Pages base path
         env:
           VITE_BASE_PATH: /terminvox/
         run: |
-          npm run build --workspace=@terminvox/core
-          npm run build --workspace=@terminvox/transport
           npm run build --workspace=@terminvox/desktop
+          cp apps/desktop/dist/index.html apps/desktop/dist/404.html
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

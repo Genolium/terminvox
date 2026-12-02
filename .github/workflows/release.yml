@@ -2,10 +2,10 @@ name: Terminvox CI & Multi-OS Release
 
 on:
   push:
-    branches: [main]
+    branches: [master, main]
     tags: ["v*"]
   pull_request:
-    branches: [main]
+    branches: [master, main]
   workflow_dispatch:
 
 jobs:
@@ -25,6 +25,8 @@ jobs:
 
   build-desktop-installers:
     needs: verify-workspaces
+    permissions:
+      contents: write
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
