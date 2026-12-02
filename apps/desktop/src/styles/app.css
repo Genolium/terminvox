@@ -32,6 +32,8 @@
   --lg-fill: #38bdf8;
   --lg-corner-shape: squircle;
   --lg-press-stretch: none;
+  --tvx-safe-top: env(safe-area-inset-top, 0px);
+  --tvx-safe-bottom: env(safe-area-inset-bottom, 0px);
   color-scheme: dark;
 }
 

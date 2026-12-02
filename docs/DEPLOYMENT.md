@@ -60,8 +60,16 @@ cargo build --release
 ```
 Готовый автономный бинарник со встроенным `ConPTY` (`portable-pty`) появится в `apps/desktop/src-tauri/target/release/terminvox.exe` и в релизах GitHub.
 
-### Автоматическая кроссплатформенная сборка (GitHub Actions)
-При создании git-тега `v*` (например, `git tag v2.1.0 && git push origin v2.1.0`) workflow [.github/workflows/release.yml](file:///d:/Projects/thereminvox-ssh/.github/workflows/release.yml) собирает инсталляторы для:
-- **macOS Universal** (`.dmg` — Apple Silicon + Intel)
-- **Windows x64** (`.exe` / `.msi`)
-- **Linux** (`.AppImage` / `.deb`)
+### Автоматическая кроссплатформенная сборка (GitHub Actions, 5 платформ)
+При создании git-тега `v*` (например, `git tag -a v2.2.0 -m "Terminvox v2.2.0" && git push origin v2.2.0`) workflow [.github/workflows/release.yml](file:///d:/Projects/thereminvox-ssh/.github/workflows/release.yml) собирает и публикует в один релиз:
+- **macOS Universal** (`.dmg` + `.app.tar.gz` — Apple Silicon + Intel)
+- **Linux** (`.AppImage` / `.deb` / `.rpm`)
+- **Windows x64** (`-setup.exe` / `.msi` / портативный `terminvox.exe`)
+- **Android** (подписанные `Terminvox_<ver>_android_universal.apk` и `Terminvox_<ver>_android.aab`)
+- **iOS** (неподписанный `Terminvox_<ver>_ios_arm64_unsigned.ipa` для AltStore/SideStore/переподписи и `Terminvox_<ver>_ios_simulator.app.tar.gz` для Xcode Simulator)
+
+---
+
+## 4. Мобильные устройства (Android, iOS и PWA)
+- **Android (`.apk`):** скачайте `Terminvox_<ver>_android_universal.apk` со страницы релизов GitHub и установите пакет; для подключения к локальному `VoxSync` / WebSSH-шлюзу в манифесте разрешён локальный HTTP (`usesCleartextTraffic="true"`).
+- **iOS (`.ipa` или PWA):** используйте `Terminvox_<ver>_ios_arm64_unsigned.ipa` через AltStore / SideStore / Apple Configurator (либо переподпишите своим профилем Developer ID), либо откройте `https://genolium.github.io/terminvox/` в Safari и нажмите **«Поделиться» → «На экран Домой»** (PWA с поддержкой `safe-area-inset-top/bottom`).

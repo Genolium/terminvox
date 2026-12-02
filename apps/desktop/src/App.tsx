@@ -149,7 +149,16 @@ export function App() {
   }
 
   return (
-    <div style={{ position: "relative", width: "100%", height: "100%", background: "var(--tvx-bg)" }}>
+    <div
+      style={{
+        position: "relative",
+        width: "100%",
+        height: "100%",
+        background: "var(--tvx-bg)",
+        paddingTop: "var(--tvx-safe-top)",
+        paddingBottom: "var(--tvx-safe-bottom)",
+      }}
+    >
       {lifecycle === "ready" && (
         <>
           <DynamicVoxCapsule />

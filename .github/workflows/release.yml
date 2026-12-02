@@ -16,6 +16,7 @@ jobs:
     outputs:
       release_id: ${{ steps.release.outputs.release_id }}
       tag_name: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -52,7 +53,7 @@ jobs:
               -f tag_name="${TAG_NAME}" \
               -f target_commitish="${GITHUB_SHA}" \
               -f name="Terminvox ${TAG_NAME}" \
-              -f body="Cross-platform Terminvox Desktop (${TAG_NAME}) — Windows (.exe, .msi), macOS Universal (.dmg, .app.tar.gz), and Linux (.AppImage, .deb, .rpm). Zero-Knowledge E2EE SSH, SFTP, Tunnels, Command History Autosuggestions & 60 Full-App Themes." \
+              -f body="Cross-platform Terminvox (${TAG_NAME}) — macOS Universal (.dmg), Linux (.AppImage, .deb, .rpm), Windows (.exe, .msi), Android (.apk, .aab), and iOS (.ipa, Simulator). Zero-Knowledge E2EE SSH, SFTP, Tunnels, Command History Autosuggestions & 60 Full-App Themes." \
               -F draft=false \
               -F prerelease=false \
               -F generate_release_notes=true \
@@ -61,9 +62,11 @@ jobs:
 
           echo "release_id=${RELEASE_ID}" >> "${GITHUB_OUTPUT}"
           echo "tag_name=${TAG_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
 
   build-desktop-installers:
     needs: prepare-release
+    timeout-minutes: 25
     permissions:
       contents: write
     strategy:
@@ -107,3 +110,216 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "${{ needs.prepare-release.outputs.tag_name }}" apps/desktop/src-tauri/target/release/terminvox.exe --clobber
+
+  build-android:
+    needs: prepare-release
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK and Build Tools
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "ndk;27.0.12077973" "platforms;android-34" "platforms;android-35" "build-tools;34.0.0" "build-tools;35.0.0"
+          echo "NDK_HOME=${ANDROID_HOME}/ndk/27.0.12077973" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+      - run: npm ci
+      - run: npm run build
+      - name: Initialize Android project & allow LAN cleartext gateways
+        working-directory: apps/desktop
+        run: |
+          set -euo pipefail
+          npm run tauri -- android init --ci
+          node -e '
+            const fs = require("node:fs");
+            const p = "src-tauri/gen/android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(p, "utf8");
+            if (!xml.includes("usesCleartextTraffic")) {
+              xml = xml.replace("<application", "<application android:usesCleartextTraffic=\"true\"");
+              fs.writeFileSync(p, xml);
+            }
+          '
+      - name: Build Android APK & AAB
+        working-directory: apps/desktop
+        run: |
+          set -euo pipefail
+          npm run tauri -- android build --apk --aab
+      - name: Sign & align Android APK and AAB
+        working-directory: apps/desktop
+        env:
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          set -euo pipefail
+          KEYSTORE="${RUNNER_TEMP}/terminvox-release.jks"
+          ALIAS="${ANDROID_KEY_ALIAS:-terminvox}"
+          STOREPASS="${ANDROID_KEYSTORE_PASS:-terminvox-release-key}"
+          KEYPASS="${ANDROID_KEY_PASS:-$STOREPASS}"
+
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE}"
+          else
+            keytool -genkeypair -v -keystore "${KEYSTORE}" -alias "${ALIAS}" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "${STOREPASS}" -keypass "${KEYPASS}" \
+              -dname "CN=Terminvox, O=Terminvox, C=US"
+          fi
+
+          BUILD_TOOLS_DIR=$(ls -d "${ANDROID_HOME}/build-tools"/* | sort -V | tail -n 1)
+          ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+
+          RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | head -n 1)
+          if [[ -z "${RAW_APK}" ]]; then
+            echo "No APK found" >&2
+            exit 1
+          fi
+          ALIGNED_APK="${RUNNER_TEMP}/Terminvox_${VERSION}_android_aligned.apk"
+          FINAL_APK="${RUNNER_TEMP}/Terminvox_${VERSION}_android_universal.apk"
+          "${ZIPALIGN}" -p -f 4 "${RAW_APK}" "${ALIGNED_APK}"
+          "${APKSIGNER}" sign --ks "${KEYSTORE}" --ks-key-alias "${ALIAS}" \
+            --ks-pass "pass:${STOREPASS}" --key-pass "pass:${KEYPASS}" \
+            --out "${FINAL_APK}" "${ALIGNED_APK}"
+          "${APKSIGNER}" verify --verbose "${FINAL_APK}"
+
+          RAW_AAB=$(find src-tauri/gen/android/app/build/outputs/bundle -type f -name "*.aab" | head -n 1)
+          if [[ -z "${RAW_AAB}" ]]; then
+            echo "No AAB found" >&2
+            exit 1
+          fi
+          FINAL_AAB="${RUNNER_TEMP}/Terminvox_${VERSION}_android.aab"
+          cp "${RAW_AAB}" "${FINAL_AAB}"
+          jarsigner -sigalg SHA256withRSA -digestalg SHA-256 \
+            -keystore "${KEYSTORE}" -storepass "${STOREPASS}" -keypass "${KEYPASS}" \
+            "${FINAL_AAB}" "${ALIAS}"
+      - name: Upload Android APK & AAB to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+          TAG_NAME: ${{ needs.prepare-release.outputs.tag_name }}
+        run: |
+          gh release upload "${TAG_NAME}" \
+            "${RUNNER_TEMP}/Terminvox_${VERSION}_android_universal.apk" \
+            "${RUNNER_TEMP}/Terminvox_${VERSION}_android.aab" \
+            --clobber
+
+  build-ios:
+    needs: prepare-release
+    timeout-minutes: 30
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - name: Ensure xcodegen is installed
+        run: which xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - run: npm ci
+      - run: npm run build
+      - name: Initialize iOS project & configure ATS for LAN gateways
+        working-directory: apps/desktop
+        run: |
+          set -euo pipefail
+          npm run tauri -- ios init --ci
+          while IFS= read -r -d '' plist; do
+            /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "${plist}" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "${plist}"
+            /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "${plist}"
+            echo "Configured ATS in ${plist}"
+          done < <(find src-tauri/gen/apple -name "Info.plist" -print0)
+      - name: Build unsigned arm64 iOS archive & package IPA + Simulator bundle
+        working-directory: apps/desktop
+        env:
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          XCODEPROJ=$(find src-tauri/gen/apple -maxdepth 2 -name "*.xcodeproj" | head -n 1)
+          if [[ -z "${XCODEPROJ}" ]]; then
+            echo "No .xcodeproj found in src-tauri/gen/apple" >&2
+            exit 1
+          fi
+          SCHEME=$(xcodebuild -list -json -project "${XCODEPROJ}" | node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync(0, "utf8"));
+            const schemes = data.project?.schemes || [];
+            const ios = schemes.find(s => /_iOS$/i.test(s)) || schemes[0];
+            if (!ios) process.exit(1);
+            process.stdout.write(ios);
+          ')
+          echo "Using Xcode project: ${XCODEPROJ}, scheme: ${SCHEME}"
+
+          ARCHIVE_PATH="${RUNNER_TEMP}/Terminvox_iOS.xcarchive"
+          xcodebuild archive \
+            -project "${XCODEPROJ}" \
+            -scheme "${SCHEME}" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -archivePath "${ARCHIVE_PATH}" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+          APP_IN_ARCHIVE=$(find "${ARCHIVE_PATH}/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
+          if [[ -z "${APP_IN_ARCHIVE}" ]]; then
+            echo "No .app found inside xcarchive" >&2
+            exit 1
+          fi
+          PAYLOAD_DIR="${RUNNER_TEMP}/ipa_stage/Payload"
+          mkdir -p "${PAYLOAD_DIR}"
+          cp -R "${APP_IN_ARCHIVE}" "${PAYLOAD_DIR}/"
+          (cd "${RUNNER_TEMP}/ipa_stage" && zip -qry "${RUNNER_TEMP}/Terminvox_${VERSION}_ios_arm64_unsigned.ipa" Payload)
+
+          SIM_DERIVED="${RUNNER_TEMP}/sim_derived"
+          xcodebuild build \
+            -project "${XCODEPROJ}" \
+            -scheme "${SCHEME}" \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath "${SIM_DERIVED}" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+          SIM_APP=$(find "${SIM_DERIVED}/Build/Products" -maxdepth 3 -name "*.app" | head -n 1)
+          if [[ -z "${SIM_APP}" ]]; then
+            echo "No iOS Simulator .app found" >&2
+            exit 1
+          fi
+          tar -czf "${RUNNER_TEMP}/Terminvox_${VERSION}_ios_simulator.app.tar.gz" -C "$(dirname "${SIM_APP}")" "$(basename "${SIM_APP}")"
+      - name: Upload iOS IPA & Simulator archive to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+          TAG_NAME: ${{ needs.prepare-release.outputs.tag_name }}
+        run: |
+          gh release upload "${TAG_NAME}" \
+            "${RUNNER_TEMP}/Terminvox_${VERSION}_ios_arm64_unsigned.ipa" \
+            "${RUNNER_TEMP}/Terminvox_${VERSION}_ios_simulator.app.tar.gz" \
+            --clobber

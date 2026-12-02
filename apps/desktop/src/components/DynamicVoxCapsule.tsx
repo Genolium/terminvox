@@ -41,7 +41,7 @@ export function DynamicVoxCapsule() {
     <div
       style={{
         position: "fixed",
-        top: 12,
+        top: "calc(12px + var(--tvx-safe-top))",
         left: "50%",
         transform: "translateX(-50%)",
         zIndex: 40,

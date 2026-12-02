@@ -1,22 +1,37 @@
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::collections::HashMap;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::io::{Read, Write};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::path::PathBuf;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::{Arc, Mutex};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri::{AppHandle, Emitter, State};
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use tauri::{AppHandle, State};
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct PtyHandle {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[derive(Default)]
 pub struct NativePtyRegistry {
     sessions: Arc<Mutex<HashMap<String, PtyHandle>>>,
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[derive(Default)]
+pub struct NativePtyRegistry;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[derive(Serialize, Clone)]
 pub struct NativePtyDataPayload {
     pub session_id: String,
@@ -46,6 +61,7 @@ fn get_gateway_url() -> String {
         .unwrap_or_else(|_| "http://127.0.0.1:47821".to_string())
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
 fn check_local_ssh_config_path() -> Option<String> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
@@ -57,6 +73,13 @@ fn check_local_ssh_config_path() -> Option<String> {
     }
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[tauri::command]
+fn check_local_ssh_config_path() -> Option<String> {
+    None
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
 fn read_local_ssh_config() -> Result<String, String> {
     let home = std::env::var_os("USERPROFILE")
@@ -66,6 +89,13 @@ fn read_local_ssh_config() -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| e.to_string())
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[tauri::command]
+fn read_local_ssh_config() -> Result<String, String> {
+    Err("Локальный ~/.ssh/config недоступен в мобильной песочнице".to_string())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn validate_allowed_shell(shell: Option<String>) -> Result<String, String> {
     let req = shell.unwrap_or_else(|| "auto".to_string());
     if cfg!(windows) {
@@ -85,6 +115,7 @@ fn validate_allowed_shell(shell: Option<String>) -> Result<String, String> {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
 fn open_native_pty(
     app: AppHandle,
@@ -187,6 +218,21 @@ fn open_native_pty(
     Ok(())
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[allow(unused_variables)]
+#[tauri::command]
+fn open_native_pty(
+    app: AppHandle,
+    state: State<'_, NativePtyRegistry>,
+    session_id: String,
+    shell: Option<String>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> Result<(), String> {
+    Err("Локальный системный PTY недоступен в мобильной песочнице ОС; подключитесь к SSH-хосту или шлюзу VoxSync".to_string())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
 fn write_native_pty(
     state: State<'_, NativePtyRegistry>,
@@ -204,6 +250,18 @@ fn write_native_pty(
     handle.writer.flush().map_err(|e| e.to_string())
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[allow(unused_variables)]
+#[tauri::command]
+fn write_native_pty(
+    state: State<'_, NativePtyRegistry>,
+    session_id: String,
+    data: String,
+) -> Result<(), String> {
+    Err("PTY session not found".to_string())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
 fn resize_native_pty(
     state: State<'_, NativePtyRegistry>,
@@ -226,6 +284,19 @@ fn resize_native_pty(
     Ok(())
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[allow(unused_variables)]
+#[tauri::command]
+fn resize_native_pty(
+    state: State<'_, NativePtyRegistry>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
 fn close_native_pty(
     state: State<'_, NativePtyRegistry>,
@@ -235,6 +306,16 @@ fn close_native_pty(
     if let Some(mut handle) = map.remove(&session_id) {
         let _ = handle.killer.kill();
     }
+    Ok(())
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[allow(unused_variables)]
+#[tauri::command]
+fn close_native_pty(
+    state: State<'_, NativePtyRegistry>,
+    session_id: String,
+) -> Result<(), String> {
     Ok(())
 }
 

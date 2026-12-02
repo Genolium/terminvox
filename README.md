@@ -1,18 +1,26 @@
-# Terminvox (Терминвокс) v2.1.3
+# Terminvox (Терминвокс) v2.2.0
 
-Кроссплатформенный SSH/SFTP-клиент и командный центр управления инфраструктурой с нулевым разглашением (Zero-Knowledge E2EE), построенный методом «чёрного ящика» как полный функциональный аналог Termius с открытой self-hosted синхронизацией.
+Кроссплатформенный SSH/SFTP-клиент и командный центр управления инфраструктурой с нулевым разглашением (Zero-Knowledge E2EE), построенный методом «чёрного ящика» как полный функциональный аналог Termius с открытой self-hosted синхронизацией для **macOS, Linux, Windows, Android, iOS и Web PWA**.
 
-## Живой деплой и документация
+## Живой деплой и загрузка сборок
 
-- **Web-приложение (GitHub Pages):** `https://genolium.github.io/terminvox/`
-- **Репозиторий и релизы:** [https://github.com/Genolium/terminvox/releases](https://github.com/Genolium/terminvox/releases)
+- **Релизы (macOS `.dmg`, Linux `.AppImage`/`.deb`/`.rpm`, Windows `.exe`/`.msi`, Android `.apk`/`.aab`, iOS `.ipa`):** [https://github.com/Genolium/terminvox/releases](https://github.com/Genolium/terminvox/releases)
+- **Web-приложение / PWA (GitHub Pages):** `https://genolium.github.io/terminvox/`
 - **Документация:**
   - [Архитектура, состояние и API-протокол](docs/ARCHITECTURE_AND_API.md)
   - [Отчёт аудита надёжности, безопасности (OWASP) и оптимизации](docs/SECURITY_AND_AUDIT.md)
-  - [Руководство по деплою (GitHub Pages, Docker Bastion, Desktop)](docs/DEPLOYMENT.md)
+  - [Руководство по деплою (GitHub Pages, Docker Bastion, Desktop и Mobile)](docs/DEPLOYMENT.md)
   - [Спецификация функциональности (Black-Box Spec)](docs/BLACKBOX_SPEC.md) · [Брендбук](docs/BRAND_GUIDELINES.md)
 
-## Ключевые возможности v2.1.3
+## Платформы и установка v2.2.0
+
+- **macOS (Universal Apple Silicon + Intel):** `Terminvox_<ver>_universal.dmg` / `Terminvox_universal.app.tar.gz`.
+- **Linux (amd64):** `Terminvox_<ver>_amd64.AppImage`, `.deb` (`dpkg -i`), `.rpm` (`rpm -i`).
+- **Windows (x64):** `Terminvox_<ver>_x64-setup.exe`, `Terminvox_<ver>_x64_en-US.msi`, портативный `terminvox.exe` (`ConPTY`).
+- **Android:** подписанный `Terminvox_<ver>_android_universal.apk` (прямая установка на устройство) и `Terminvox_<ver>_android.aab` (Google Play). Разрешена работа с локальными LAN-шлюзами (`http://192.168.x.x:47821`).
+- **iOS:** неподписанный `Terminvox_<ver>_ios_arm64_unsigned.ipa` (установка через AltStore / SideStore / Apple Configurator или переподпись своим профилем) и `Terminvox_<ver>_ios_simulator.app.tar.gz` для симулятора Xcode. Для установки без переподписи можно также открыть `https://genolium.github.io/terminvox/` в Safari и выбрать **«На экран Домой»** (PWA с адаптацией safe-area).
+
+## Ключевые возможности v2.2.0
 
 - **Начальная локация (`cwd`), keep-alive вкладки и 60 тем для всего приложения:**
   - Мгновенный показ текущего пути и баннера сессии после подключения (SSH и локальный PTY/ConPTY), клик по бейджу локации сразу открывает нужный каталог в SFTP, а переключение вкладок и разделов сохраняет состояние буфера вывода.
