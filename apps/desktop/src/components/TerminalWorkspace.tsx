@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
@@ -46,6 +46,159 @@ interface SuggestionAnchor {
   maxWidth: number;
   maxHeight: number;
 }
+
+const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
+  environment,
+  title,
+  routeLabel,
+  cwd,
+  kind,
+  themeId,
+  themeItems,
+  historyOpen,
+  recording,
+  broadcastEnabled,
+  onOpenSftp,
+  onChangeTheme,
+  onToggleHistory,
+  onToggleAi,
+  onTogglePulse,
+  onToggleRecording,
+  onOpenShare,
+  onSplitVertical,
+  onSplitHorizontal,
+  onToggleBroadcast,
+  onToggleTouchBar,
+  onClosePane,
+}: {
+  environment: LiveSession["environment"];
+  title: string;
+  routeLabel: string;
+  cwd?: string;
+  kind: LiveSession["kind"];
+  themeId: string;
+  themeItems: Array<{ value: string; label: string }>;
+  historyOpen: boolean;
+  recording: boolean;
+  broadcastEnabled: boolean;
+  onOpenSftp: () => void;
+  onChangeTheme: (val: string) => void;
+  onToggleHistory: () => void;
+  onToggleAi: () => void;
+  onTogglePulse: () => void;
+  onToggleRecording: () => void;
+  onOpenShare: () => void;
+  onSplitVertical: () => void;
+  onSplitHorizontal: () => void;
+  onToggleBroadcast: () => void;
+  onToggleTouchBar: () => void;
+  onClosePane: () => void;
+}) {
+  return (
+    <div
+      className="tvx-no-scrollbar"
+      style={{
+        height: 40,
+        padding: "4px 12px",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        borderBottom: "1px solid var(--tvx-border-soft)",
+        background: "var(--tvx-toolbar-bg)",
+        fontSize: 12,
+        color: "var(--tvx-muted)",
+        gap: 8,
+        overflowX: "auto",
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+        {environment === "prod" && (
+          <span style={{ color: "var(--tvx-danger)", fontWeight: 700, fontSize: 11 }}>PROD</span>
+        )}
+        <span style={{ color: "var(--tvx-text)", fontWeight: 600 }}>{title}</span>
+        <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11 }}>{routeLabel}</span>
+        {cwd && (
+          <button
+            type="button"
+            onClick={onOpenSftp}
+            title="Открыть текущую директорию в SFTP"
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4,
+              padding: "2px 8px",
+              borderRadius: 6,
+              border: "1px solid var(--tvx-accent-border)",
+              background: "var(--tvx-accent-soft)",
+              color: "var(--tvx-accent)",
+              fontFamily: "var(--tvx-mono)",
+              fontSize: 11,
+              cursor: "pointer",
+              maxWidth: 260,
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
+            <FolderOpen size={11} strokeWidth={1.8} />
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{cwd}</span>
+          </button>
+        )}
+        {broadcastEnabled && (
+          <span style={{ color: "var(--tvx-accent)", fontWeight: 600 }}>Мультиввод</span>
+        )}
+      </div>
+
+      <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        <Select
+          aria-label="Тема панели"
+          size="sm"
+          value={themeId}
+          onValueChange={onChangeTheme}
+          items={themeItems}
+        />
+        <Button
+          size="sm"
+          variant={historyOpen ? "filled" : "glass"}
+          icon={<History size={12} strokeWidth={1.7} />}
+          onClick={onToggleHistory}
+          title="История и подсказки предыдущих команд"
+        >
+          История
+        </Button>
+        <Button size="sm" onClick={onToggleAi}>
+          VoxAI
+        </Button>
+        {kind === "ssh" && (
+          <Button size="sm" onClick={onTogglePulse}>
+            VoxPulse
+          </Button>
+        )}
+        <Button size="sm" destructive={recording} onClick={onToggleRecording}>
+          {recording ? "Стоп .cast" : "Запись"}
+        </Button>
+        <Button size="sm" onClick={onOpenShare}>
+          Share
+        </Button>
+        <Button size="sm" onClick={onSplitVertical} title="Вертикальный сплит">
+          Сплит ⫿
+        </Button>
+        <Button size="sm" onClick={onSplitHorizontal} title="Горизонтальный сплит">
+          Сплит ⊟
+        </Button>
+        <Button size="sm" onClick={onToggleBroadcast}>
+          {broadcastEnabled ? "Стоп ввод" : "Мультиввод"}
+        </Button>
+        <Button size="sm" onClick={onToggleTouchBar} title="Сенсорная панель клавиш">
+          Клавиши
+        </Button>
+        <Button size="sm" aria-label="Закрыть панель" onClick={onClosePane}>
+          ×
+        </Button>
+      </div>
+    </div>
+  );
+});
 
 function TerminalPane({
   tabId,
@@ -149,7 +302,11 @@ function TerminalPane({
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  const theme = getThemeById(session.themeId, customThemes);
+  const theme = useMemo(() => getThemeById(session.themeId, customThemes), [session.themeId, customThemes]);
+  const themeItems = useMemo(
+    () => [...TERMIUS_THEMES, ...customThemes].map((t) => ({ value: t.id, label: t.name })),
+    [customThemes]
+  );
   const isFocused = activePaneId === paneId;
 
   const suggestions = useMemo<CommandSuggestion[]>(() => {
@@ -695,6 +852,28 @@ function TerminalPane({
     setShareLink(`${window.location.origin}/?room=${res.roomId}#e2ee`);
   };
 
+  const handleOpenSftp = useCallback(() => openLocationInSftp(session.id), [openLocationInSftp, session.id]);
+  const handleChangeTheme = useCallback((val: string) => setSessionTheme(session.id, val), [setSessionTheme, session.id]);
+  const handleToggleHistory = useCallback(() => {
+    setHistoryOpen((v) => !v);
+    setSelectedSuggestionIdx(0);
+    termRef.current?.focus();
+  }, []);
+  const handleToggleAi = useCallback(() => setAiOpen((v) => !v), []);
+  const handleTogglePulse = useCallback(() => {
+    setPulseOpen((prev) => {
+      const next = !prev;
+      if (next) void loadPulse();
+      return next;
+    });
+  }, [session.id, session.kind]);
+  const handleToggleRecording = useCallback(() => toggleRecording(), [recording, session.id, session.title]);
+  const handleOpenShare = useCallback(() => setShareOpen(true), []);
+  const handleSplitVertical = useCallback(() => void splitPane(paneId, "vertical"), [splitPane, paneId]);
+  const handleSplitHorizontal = useCallback(() => void splitPane(paneId, "horizontal"), [splitPane, paneId]);
+  const handleToggleTouchBar = useCallback(() => setTouchBarForced(!touchBarForced), [setTouchBarForced, touchBarForced]);
+  const handleClosePane = useCallback(() => void closePane(paneId), [closePane, paneId]);
+
   return (
     <section
       ref={paneRef}
@@ -713,120 +892,31 @@ function TerminalPane({
         minHeight: 0,
       }}
     >
-      {/* Pane Toolbar */}
-      <div
-        className="tvx-no-scrollbar"
-        style={{
-          height: 40,
-          padding: "4px 12px",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          borderBottom: "1px solid var(--tvx-border-soft)",
-          background: "var(--tvx-toolbar-bg)",
-          fontSize: 12,
-          color: "var(--tvx-muted)",
-          gap: 8,
-          overflowX: "auto",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-          {session.environment === "prod" && (
-            <span style={{ color: "var(--tvx-danger)", fontWeight: 700, fontSize: 11 }}>PROD</span>
-          )}
-          <span style={{ color: "var(--tvx-text)", fontWeight: 600 }}>{session.title}</span>
-          <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11 }}>{session.routeLabel}</span>
-          {session.cwd && (
-            <button
-              type="button"
-              onClick={() => openLocationInSftp(session.id)}
-              title="Открыть текущую директорию в SFTP"
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 4,
-                padding: "2px 8px",
-                borderRadius: 6,
-                border: "1px solid var(--tvx-accent-border)",
-                background: "var(--tvx-accent-soft)",
-                color: "var(--tvx-accent)",
-                fontFamily: "var(--tvx-mono)",
-                fontSize: 11,
-                cursor: "pointer",
-                maxWidth: 260,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
-              <FolderOpen size={11} strokeWidth={1.8} />
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{session.cwd}</span>
-            </button>
-          )}
-          {broadcastEnabled && (
-            <span style={{ color: "var(--tvx-accent)", fontWeight: 600 }}>Мультиввод</span>
-          )}
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          <Select
-            aria-label="Тема панели"
-            size="sm"
-            value={session.themeId}
-            onValueChange={(val) => setSessionTheme(session.id, val)}
-            items={[...TERMIUS_THEMES, ...customThemes].map((t) => ({ value: t.id, label: t.name }))}
-          />
-          <Button
-            size="sm"
-            variant={historyOpen ? "filled" : "glass"}
-            icon={<History size={12} strokeWidth={1.7} />}
-            onClick={() => {
-              setHistoryOpen((v) => !v);
-              setSelectedSuggestionIdx(0);
-              termRef.current?.focus();
-            }}
-            title="История и подсказки предыдущих команд"
-          >
-            История
-          </Button>
-          <Button size="sm" onClick={() => setAiOpen((v) => !v)}>
-            VoxAI
-          </Button>
-          {session.kind === "ssh" && (
-            <Button
-              size="sm"
-              onClick={() => {
-                const next = !pulseOpen;
-                setPulseOpen(next);
-                if (next) void loadPulse();
-              }}
-            >
-              VoxPulse
-            </Button>
-          )}
-          <Button size="sm" destructive={recording} onClick={toggleRecording}>
-            {recording ? "Стоп .cast" : "Запись"}
-          </Button>
-          <Button size="sm" onClick={() => setShareOpen(true)}>
-            Share
-          </Button>
-          <Button size="sm" onClick={() => void splitPane(paneId, "vertical")} title="Вертикальный сплит">
-            Сплит ⫿
-          </Button>
-          <Button size="sm" onClick={() => void splitPane(paneId, "horizontal")} title="Горизонтальный сплит">
-            Сплит ⊟
-          </Button>
-          <Button size="sm" onClick={toggleBroadcast}>
-            {broadcastEnabled ? "Стоп ввод" : "Мультиввод"}
-          </Button>
-          <Button size="sm" onClick={() => setTouchBarForced(!touchBarForced)} title="Сенсорная панель клавиш">
-            Клавиши
-          </Button>
-          <Button size="sm" aria-label="Закрыть панель" onClick={() => void closePane(paneId)}>
-            ×
-          </Button>
-        </div>
-      </div>
+      {/* Pane Toolbar (memoized to prevent keystroke re-renders) */}
+      <TerminalPaneToolbar
+        environment={session.environment}
+        title={session.title}
+        routeLabel={session.routeLabel}
+        cwd={session.cwd}
+        kind={session.kind}
+        themeId={session.themeId}
+        themeItems={themeItems}
+        historyOpen={historyOpen}
+        recording={recording}
+        broadcastEnabled={broadcastEnabled}
+        onOpenSftp={handleOpenSftp}
+        onChangeTheme={handleChangeTheme}
+        onToggleHistory={handleToggleHistory}
+        onToggleAi={handleToggleAi}
+        onTogglePulse={handleTogglePulse}
+        onToggleRecording={handleToggleRecording}
+        onOpenShare={handleOpenShare}
+        onSplitVertical={handleSplitVertical}
+        onSplitHorizontal={handleSplitHorizontal}
+        onToggleBroadcast={toggleBroadcast}
+        onToggleTouchBar={handleToggleTouchBar}
+        onClosePane={handleClosePane}
+      />
 
       {/* Connecting / Error / Closed Recovery Banners */}
       {session.status === "connecting" && (
@@ -980,7 +1070,7 @@ function TerminalPane({
       <div
         ref={containerRef}
         className="tvx-xterm-host"
-        style={{ flex: 1, minHeight: 0, width: "100%", overflow: "hidden" }}
+        style={{ flex: 1, minHeight: 0, width: "100%", overflow: "hidden", contain: "layout style" }}
       />
 
       {/* Live Command History & Autosuggestions Popover */}
@@ -1001,8 +1091,7 @@ function TerminalPane({
             maxHeight: suggestionAnchor.maxHeight,
             overflowY: "auto",
             zIndex: 22,
-            background: "color-mix(in srgb, var(--tvx-surface) 94%, transparent)",
-            backdropFilter: "blur(12px)",
+            background: "var(--tvx-surface)",
             border: "1px solid var(--tvx-border)",
             borderRadius: 10,
             padding: 5,

@@ -55,11 +55,17 @@ export function App() {
   const autoLockMinutes = useTerminvoxStore((s) => s.autoLockMinutes);
   const masterKey = useTerminvoxStore((s) => s.masterKey);
   const lockVault = useTerminvoxStore((s) => s.lockVault);
-  const defaultThemeId = useTerminvoxStore((s) => s.snapshot.defaultThemeId);
   const customThemes = useTerminvoxStore((s) => s.snapshot.customThemes);
-  const tabs = useTerminvoxStore((s) => s.tabs);
-  const activeTabId = useTerminvoxStore((s) => s.activeTabId);
-  const sessions = useTerminvoxStore((s) => s.sessions);
+  const hasOpenTabs = useTerminvoxStore((s) => s.tabs.length > 0);
+  const resolvedThemeId = useTerminvoxStore((s) => {
+    if (s.section !== "shell") return s.snapshot.defaultThemeId;
+    const activeTab = s.tabs.find((t) => t.id === s.activeTabId) ?? s.tabs[0];
+    if (!activeTab) return s.snapshot.defaultThemeId;
+    const leaves = collectLeafPanes(activeTab.root);
+    const focused = leaves.find((l) => l.paneId === activeTab.activePaneId) ?? leaves[0];
+    const sid = focused?.sessionId;
+    return (sid && s.sessions[sid]?.themeId) || s.snapshot.defaultThemeId;
+  });
 
   const [mountedSections, setMountedSections] = useState<Set<AppSection>>(() => new Set(["hosts"]));
 
@@ -70,25 +76,17 @@ export function App() {
   // Keep previously opened sections & terminal workspace mounted across navigation switches
   useEffect(() => {
     setMountedSections((prev) => {
-      const needShell = tabs.length > 0 && !prev.has("shell");
+      const needShell = hasOpenTabs && !prev.has("shell");
       const needCur = !prev.has(section);
       if (!needShell && !needCur) return prev;
       const next = new Set(prev);
       next.add(section);
-      if (tabs.length > 0) next.add("shell");
+      if (hasOpenTabs) next.add("shell");
       return next;
     });
-  }, [section, tabs.length]);
+  }, [section, hasOpenTabs]);
 
   // Apply selected terminal/default theme globally across the entire app shell
-  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
-  const focusedLeaf = activeTab
-    ? collectLeafPanes(activeTab.root).find((l) => l.paneId === activeTab.activePaneId) ??
-      collectLeafPanes(activeTab.root)[0]
-    : undefined;
-  const activeSessionThemeId = focusedLeaf ? sessions[focusedLeaf.sessionId]?.themeId : undefined;
-  const resolvedThemeId = section === "shell" && activeSessionThemeId ? activeSessionThemeId : defaultThemeId;
-
   useEffect(() => {
     applyAppTheme(getThemeById(resolvedThemeId, customThemes));
   }, [resolvedThemeId, customThemes]);
@@ -162,7 +160,7 @@ export function App() {
       {lifecycle === "ready" && (
         <>
           <DynamicVoxCapsule />
-          <main data-glisse-backdrop="" style={{ position: "relative", width: "100%", height: "100%" }}>
+          <main style={{ position: "relative", width: "100%", height: "100%" }}>
             {mountedSections.has("hosts") && (
               <div style={{ width: "100%", height: "100%", display: section === "hosts" ? "block" : "none" }}>
                 <HostsVaultView />

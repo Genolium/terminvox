@@ -1,5 +1,6 @@
 import { Button, Glass, SegmentedControl } from "glisse";
 import { Lock, Palette, Settings } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { collectLeafPanes, useTerminvoxStore, type AppSection } from "../store/useTerminvoxStore";
 
 export function DynamicVoxCapsule() {
@@ -8,34 +9,40 @@ export function DynamicVoxCapsule() {
   const setPaletteOpen = useTerminvoxStore((s) => s.setPaletteOpen);
   const paletteOpen = useTerminvoxStore((s) => s.paletteOpen);
   const openSettings = useTerminvoxStore((s) => s.openSettings);
-  const tabs = useTerminvoxStore((s) => s.tabs);
-  const activeTabId = useTerminvoxStore((s) => s.activeTabId);
-  const sessions = useTerminvoxStore((s) => s.sessions);
-  const activeTunnels = useTerminvoxStore((s) => s.activeTunnels);
+  const tabCount = useTerminvoxStore((s) => s.tabs.length);
+  const activeTunnelCount = useTerminvoxStore((s) => s.activeTunnels.length);
   const lockVault = useTerminvoxStore((s) => s.lockVault);
-  const masterKey = useTerminvoxStore((s) => s.masterKey);
-  const authUser = useTerminvoxStore((s) => s.authUser);
+  const hasMasterKey = useTerminvoxStore((s) => Boolean(s.masterKey));
+  const authEmail = useTerminvoxStore((s) => s.authUser?.email);
+  const authDisplayName = useTerminvoxStore((s) => s.authUser?.displayName);
   const gatewayOnline = useTerminvoxStore((s) => s.gatewayOnline);
   const refreshGatewayHealth = useTerminvoxStore((s) => s.refreshGatewayHealth);
 
-  let activeContextTitle = "Terminvox";
-  let activeMeta = gatewayOnline ? "Готов" : "Offline";
-  let isProd = false;
+  const { activeContextTitle, activeMeta, isProd } = useTerminvoxStore(
+    useShallow((s) => {
+      if (s.section === "shell") {
+        const activeTab = s.tabs.find((t) => t.id === s.activeTabId);
+        if (activeTab) {
+          const leaf = collectLeafPanes(activeTab.root).find((l) => l.paneId === activeTab.activePaneId);
+          const sess = leaf ? s.sessions[leaf.sessionId] : undefined;
+          if (sess) {
+            return {
+              activeContextTitle: sess.title,
+              activeMeta: typeof sess.rttMs === "number" ? `${sess.rttMs} мс` : sess.kind === "local" ? "PTY" : "",
+              isProd: sess.environment === "prod",
+            };
+          }
+        }
+      }
+      return {
+        activeContextTitle: "Terminvox",
+        activeMeta: s.gatewayOnline ? s.authUser?.displayName ?? "Готов" : "Offline",
+        isProd: false,
+      };
+    })
+  );
 
-  const activeTab = tabs.find((t) => t.id === activeTabId);
-  if (section === "shell" && activeTab) {
-    const leaf = collectLeafPanes(activeTab.root).find((l) => l.paneId === activeTab.activePaneId);
-    const sess = leaf ? sessions[leaf.sessionId] : undefined;
-    if (sess) {
-      activeContextTitle = sess.title;
-      activeMeta = typeof sess.rttMs === "number" ? `${sess.rttMs} мс` : sess.kind === "local" ? "PTY" : "";
-      isProd = sess.environment === "prod";
-    }
-  } else if (authUser) {
-    activeMeta = authUser.displayName;
-  }
-
-  const profileLabel = authUser ? authUser.email.split("@")[0] : "Локально";
+  const profileLabel = authEmail ? authEmail.split("@")[0] : authDisplayName || "Локально";
 
   return (
     <div
@@ -104,11 +111,11 @@ export function DynamicVoxCapsule() {
           onValueChange={(v) => setSection(v as AppSection)}
           items={[
             { value: "hosts", label: "Хосты" },
-            { value: "shell", label: tabs.length > 0 ? `Терминал (${tabs.length})` : "Терминал" },
+            { value: "shell", label: tabCount > 0 ? `Терминал (${tabCount})` : "Терминал" },
             { value: "sftp", label: "SFTP" },
             {
               value: "tunnels",
-              label: activeTunnels.length > 0 ? `Туннели (${activeTunnels.length})` : "Туннели",
+              label: activeTunnelCount > 0 ? `Туннели (${activeTunnelCount})` : "Туннели",
             },
             { value: "keychain", label: "Ключи" },
             { value: "snippets", label: "Сниппеты" },
@@ -133,7 +140,7 @@ export function DynamicVoxCapsule() {
           >
             {profileLabel}
           </Button>
-          {masterKey && (
+          {hasMasterKey && (
             <Button
               size="sm"
               aria-label="Заблокировать сейф"
