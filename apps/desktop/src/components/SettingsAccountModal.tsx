@@ -232,6 +232,13 @@ export function SettingsAccountModal() {
     }
   };
 
+  const isMixedContentBlocked =
+    typeof window !== "undefined" &&
+    window.location.protocol === "https:" &&
+    syncServerUrl.trim().startsWith("http://") &&
+    !syncServerUrl.includes("127.0.0.1") &&
+    !syncServerUrl.includes("localhost");
+
   return (
     <Modal
       open={settingsOpen}
@@ -269,6 +276,31 @@ export function SettingsAccountModal() {
                 URL сервера VoxSync (Cloud или Self-Hosted Docker)
               </label>
               <Input id="set-sync-url" size="sm" value={syncServerUrl} onValueChange={setSyncServerUrl} />
+              {isMixedContentBlocked && (
+                <div
+                  style={{
+                    marginTop: 4,
+                    padding: "8px 10px",
+                    borderRadius: 10,
+                    border: "1px solid var(--tvx-warning)",
+                    background: "rgba(251, 191, 36, 0.1)",
+                    color: "var(--tvx-warning)",
+                    fontSize: 12,
+                    lineHeight: 1.45,
+                  }}
+                >
+                  Браузер блокирует обращение с HTTPS-страницы к HTTP-адресу ({syncServerUrl}) из-за политики Mixed Content. Откройте напрямую{" "}
+                  <a
+                    href={syncServerUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{ color: "var(--tvx-accent)", textDecoration: "underline" }}
+                  >
+                    {syncServerUrl}
+                  </a>{" "}
+                  либо настройте HTTPS перед шлюзом. Нативное приложение (ПК/Android/iOS) подключается без этого ограничения.
+                </div>
+              )}
             </div>
 
             {authUser ? (

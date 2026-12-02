@@ -478,6 +478,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
   let eventUnsubscribed = false;
   let syncInFlight: Promise<void> | null = null;
   let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  let healthCheckTimer: ReturnType<typeof setTimeout> | null = null;
   let localChangesPending = false;
 
   const clearAutoSyncTimer = () => {
@@ -705,7 +706,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
 
     activeTunnels: [],
     transfers: [],
-    syncServerUrl: localStorage.getItem("terminvox_gateway_url") || "http://127.0.0.1:47821",
+    syncServerUrl: backend.getBaseUrl(),
     syncStatus: "Локальное хранилище",
     syncRevision: 0,
     voxAiConfig: loadSavedAiConfig(),
@@ -1743,22 +1744,61 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     setSyncServerUrl: (url) => {
-      localStorage.setItem("terminvox_gateway_url", url);
-      backend.setBaseUrl(url);
       set({ syncServerUrl: url });
+      const trimmed = url.trim();
+      if (!trimmed) return;
+      try {
+        backend.setBaseUrl(trimmed);
+        localStorage.setItem("terminvox_gateway_url", backend.getBaseUrl());
+        if (healthCheckTimer) clearTimeout(healthCheckTimer);
+        healthCheckTimer = setTimeout(() => {
+          healthCheckTimer = null;
+          void get().refreshGatewayHealth();
+        }, 400);
+      } catch {
+        // User is still typing an incomplete URL
+      }
     },
 
     syncNow: async (opts) => {
       if (syncInFlight) return syncInFlight;
       const st = get();
-      const { authUser, gatewayOnline, masterKey } = st;
-      if (!authUser || !gatewayOnline) {
-        if (!opts?.silent && !gatewayOnline) {
-          set({ syncStatus: "Ожидание сервера синхронизации..." });
+      const targetUrl = st.syncServerUrl.trim();
+      if (
+        typeof window !== "undefined" &&
+        window.location.protocol === "https:" &&
+        targetUrl.startsWith("http://") &&
+        !targetUrl.includes("127.0.0.1") &&
+        !targetUrl.includes("localhost")
+      ) {
+        if (!opts?.silent) {
+          set({
+            gatewayOnline: false,
+            syncStatus: "Блокировка Mixed Content: со страницы HTTPS браузер запрещает HTTP-шлюз. Откройте напрямую сам сервер или настройте HTTPS.",
+          });
         }
         return;
       }
-      if (!masterKey) {
+
+      if (!st.authUser) {
+        if (!opts?.silent) {
+          set({ syncStatus: "Войдите в аккаунт VoxSync для облачной синхронизации." });
+        }
+        return;
+      }
+
+      if (!st.gatewayOnline) {
+        if (opts?.silent) return;
+        await get().refreshGatewayHealth();
+        if (!get().gatewayOnline) {
+          set({
+            syncStatus: `Сервер ${targetUrl || backend.getBaseUrl()} недоступен. Проверьте URL, порт и HTTPS/CORS.`,
+          });
+          return;
+        }
+      }
+
+      if (!get().masterKey) {
         if (!opts?.silent) {
           set({ syncStatus: "Задайте мастер-пароль (Безопасность) для автосинхронизации E2EE" });
         }
@@ -1825,10 +1865,19 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
             syncStatus: `Автосинхронизация · rev ${nextRev} (${timeStr})`,
           });
         } catch (err) {
-          if (opts?.silent) {
-            set({ syncStatus: "Ожидание сервера синхронизации..." });
+          const msg = err instanceof Error ? err.message : String(err);
+          const isAuthErr = /401|unauth|авториз|токен/i.test(msg);
+          if (isAuthErr) {
+            set({
+              syncStatus: "Токен не найден на сервере — нажмите «Выйти» и войдите заново.",
+            });
           } else {
-            throw err;
+            set({
+              gatewayOnline: false,
+              syncStatus: opts?.silent
+                ? "Ожидание сервера синхронизации..."
+                : `Не удалось подключиться к ${get().syncServerUrl}: ${msg}`,
+            });
           }
         }
       })();

@@ -40,7 +40,7 @@ const MIME_TYPES: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
-function isAllowedOrigin(origin: string | undefined): boolean {
+function isAllowedOrigin(origin: string | undefined, requestHost?: string): boolean {
   if (!origin) return true; // Non-browser clients (Node tests, tvx CLI, curl)
   if (
     origin === "tauri://localhost" ||
@@ -55,6 +55,13 @@ function isAllowedOrigin(origin: string | undefined): boolean {
     if (
       (parsed.protocol === "http:" || parsed.protocol === "https:") &&
       (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1")
+    ) {
+      return true;
+    }
+    if (
+      requestHost &&
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.host.toLowerCase() === requestHost.toLowerCase()
     ) {
       return true;
     }
@@ -95,7 +102,7 @@ async function readJsonBody<T>(req: http.IncomingMessage, maxBytes = 2 * 1024 * 
   }
 }
 
-function securityHeaders(origin?: string): Record<string, string> {
+function securityHeaders(origin?: string, requestHost?: string): Record<string, string> {
   const h: Record<string, string> = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
@@ -105,16 +112,17 @@ function securityHeaders(origin?: string): Record<string, string> {
     "Access-Control-Allow-Headers": "Content-Type, Authorization",
     Vary: "Origin",
   };
-  if (origin && isAllowedOrigin(origin)) {
+  if (origin && isAllowedOrigin(origin, requestHost)) {
     h["Access-Control-Allow-Origin"] = origin;
   }
   return h;
 }
 
 function sendJson(res: http.ServerResponse, status: number, payload: unknown, origin?: string): void {
+  const reqHost = typeof res.req?.headers?.host === "string" ? res.req.headers.host : undefined;
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
-    ...securityHeaders(origin),
+    ...securityHeaders(origin, reqHost),
   });
   res.end(JSON.stringify(payload));
 }
@@ -189,7 +197,8 @@ export async function createGatewayServer(dataDir?: string) {
 
   const server = http.createServer(async (req, res) => {
     const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
-    if (!isAllowedOrigin(origin)) {
+    const reqHost = typeof req.headers.host === "string" ? req.headers.host : undefined;
+    if (!isAllowedOrigin(origin, reqHost)) {
       sendJson(res, 403, { error: "Origin not allowed by CORS policy" });
       return;
     }
@@ -235,11 +244,11 @@ export async function createGatewayServer(dataDir?: string) {
             "Cache-Control": targetFile.includes(`${path.sep}assets${path.sep}`)
               ? "public, max-age=31536000, immutable"
               : "no-cache",
-            ...securityHeaders(origin),
+            ...securityHeaders(origin, reqHost),
           };
           if (isHtml) {
             headers["Content-Security-Policy"] =
-              "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:* https: wss:; img-src 'self' data: blob:;";
+              "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self' http: https: ws: wss:; img-src 'self' data: blob:;";
           }
           res.writeHead(200, headers);
           res.end(data);
@@ -256,7 +265,7 @@ export async function createGatewayServer(dataDir?: string) {
           200,
           {
             ok: true,
-            version: "2.2.1",
+            version: "2.2.2",
             platform: process.platform,
             cwd: disableHostLocal ? "/" : os.homedir(),
             hostLocalDisabled: disableHostLocal,
@@ -596,7 +605,8 @@ export async function createGatewayServer(dataDir?: string) {
     path: "/ws",
     maxPayload: 2 * 1024 * 1024,
     verifyClient: (info, done) => {
-      if (!isAllowedOrigin(info.origin)) {
+      const wsHost = typeof info.req.headers.host === "string" ? info.req.headers.host : undefined;
+      if (!isAllowedOrigin(info.origin, wsHost)) {
         done(false, 403, "Forbidden Origin");
         return;
       }

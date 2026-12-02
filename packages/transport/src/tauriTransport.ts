@@ -7,6 +7,21 @@ export function isTauriEnvironment(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+function resolveDefaultGatewayUrl(): string {
+  if (typeof window !== "undefined" && !isTauriEnvironment()) {
+    const { protocol, hostname, port, origin } = window.location;
+    if (
+      (protocol === "http:" || protocol === "https:") &&
+      hostname !== "genolium.github.io" &&
+      port !== "5173" &&
+      port !== "4173"
+    ) {
+      return origin;
+    }
+  }
+  return "http://127.0.0.1:47821";
+}
+
 /**
  * Creates the active transport backend.
  * In Tauri v2, the Rust shell starts or attaches to the embedded local bridge or native IPC.
@@ -14,5 +29,5 @@ export function isTauriEnvironment(): boolean {
 export function createTransportBackend(defaultUrl?: string): WsBridgeTransport {
   const savedUrl =
     typeof localStorage !== "undefined" ? localStorage.getItem("terminvox_gateway_url") : null;
-  return new WsBridgeTransport(defaultUrl || savedUrl || "http://127.0.0.1:47821");
+  return new WsBridgeTransport(defaultUrl || savedUrl || resolveDefaultGatewayUrl());
 }
