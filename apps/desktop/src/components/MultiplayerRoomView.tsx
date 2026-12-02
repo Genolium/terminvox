@@ -62,11 +62,11 @@ export function MultiplayerRoomView({ roomId }: { roomId: string }) {
   }, [roomId, defaultThemeId, terminalFontSize]);
 
   return (
-    <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column", background: "#0B0C0E" }}>
+    <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column", background: "var(--tvx-bg)" }}>
       <div style={{ padding: "10px 18px", display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid var(--tvx-border)" }}>
         <Glass variant="regular" style={{ borderRadius: 999, padding: "5px 14px", display: "flex", alignItems: "center", gap: 10 }}>
           <span style={{ fontWeight: 600, fontSize: 13 }}>Terminvox Multiplayer</span>
-          <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: mode === "read-write" ? "#34D399" : "#38BDF8" }}>
+          <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: mode === "read-write" ? "var(--tvx-emerald)" : "var(--tvx-accent)" }}>
             {roomId} · {mode === "read-write" ? "CO-PILOT ВВОД" : "ТОЛЬКО ЧТЕНИЕ"}
           </span>
         </Glass>

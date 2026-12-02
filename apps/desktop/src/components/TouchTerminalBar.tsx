@@ -28,7 +28,7 @@ export function TouchTerminalBar({ sessionId }: { sessionId: string }) {
   };
 
   return (
-    <div style={{ padding: "6px 10px", background: "#0B0C0E", borderTop: "1px solid var(--tvx-border)" }}>
+    <div style={{ padding: "6px 10px", background: "var(--tvx-toolbar-bg)", borderTop: "1px solid var(--tvx-border)" }}>
       <Glass
         variant="regular"
         className="tvx-no-scrollbar"

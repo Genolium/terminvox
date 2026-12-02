@@ -256,6 +256,24 @@ export class SshManager {
     const { client, jumpClient, fingerprintSha256, keyType } = await connectSshClient(req.host);
     const rttMs = Date.now() - start;
 
+    let cwd = "~";
+    let osHint: string | undefined;
+    try {
+      const probe = await execSshCommand(
+        client,
+        "printf '__TVX_CWD__=%s\\n__TVX_OS__=%s\\n' \"$(pwd 2>/dev/null || echo ~)\" \"$(uname -sr 2>/dev/null || true)\"",
+        2500
+      );
+      if (probe.exitCode === 0 && probe.stdout.includes("__TVX_CWD__=")) {
+        const cwdMatch = probe.stdout.match(/^__TVX_CWD__=(.+)$/m);
+        if (cwdMatch?.[1]?.trim()) cwd = cwdMatch[1].trim();
+        const osMatch = probe.stdout.match(/^__TVX_OS__=(.+)$/m);
+        if (osMatch?.[1]?.trim()) osHint = osMatch[1].trim();
+      }
+    } catch {
+      // Fallback safely when remote exec channel is restricted
+    }
+
     let stream: ClientChannel;
     try {
       stream = await new Promise<ClientChannel>((resolve, reject) => {
@@ -284,6 +302,7 @@ export class SshManager {
       stream,
       fingerprintSha256,
       keyType,
+      osHint,
     };
     this.sessions.set(req.sessionId, managed);
 
@@ -291,14 +310,31 @@ export class SshManager {
     const outDecoder = new StringDecoder("utf8");
     const errDecoder = new StringDecoder("utf8");
 
+    const escPath = cwd.startsWith("/") ? cwd : "/";
+    const banner =
+      `\x1b[38;5;75m● Terminvox SSH\x1b[0m · \x1b[1m${req.host.username}@${req.host.address}:${req.host.port || 22}\x1b[0m` +
+      `${osHint ? ` · ${osHint}` : ""} · ${rttMs} мс\r\n` +
+      `\x1b[90mНачальная директория:\x1b[0m \x1b[36m${cwd}\x1b[0m\r\n` +
+      `\x1b]7;file://${req.host.address}${encodeURI(escPath)}\x07`;
+
+    const earlyChunks: string[] = [banner];
+    let capturingInitial = true;
+    this.emit({ type: "data", sessionId: req.sessionId, data: banner });
+
     stream.on("data", (chunk: Buffer) => {
       const text = outDecoder.write(chunk);
-      if (text) this.emit({ type: "data", sessionId: req.sessionId, data: text });
+      if (text) {
+        if (capturingInitial) earlyChunks.push(text);
+        this.emit({ type: "data", sessionId: req.sessionId, data: text });
+      }
     });
 
     stream.stderr.on("data", (chunk: Buffer) => {
       const text = errDecoder.write(chunk);
-      if (text) this.emit({ type: "data", sessionId: req.sessionId, data: text });
+      if (text) {
+        if (capturingInitial) earlyChunks.push(text);
+        this.emit({ type: "data", sessionId: req.sessionId, data: text });
+      }
     });
 
     stream.on("close", () => {
@@ -317,12 +353,19 @@ export class SshManager {
       this.emit({ type: "error", sessionId: req.sessionId, message: err.message });
     });
 
+    // Brief capture window so fast MOTD / initial shell prompt is included in initialBuffer
+    await new Promise((r) => setTimeout(r, 90));
+    capturingInitial = false;
+
     return {
       sessionId: req.sessionId,
       kind: "ssh",
       fingerprintSha256,
       keyType,
       rttMs,
+      osHint,
+      cwd,
+      initialBuffer: earlyChunks.join(""),
     };
   }
 

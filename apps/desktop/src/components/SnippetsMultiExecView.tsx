@@ -143,7 +143,7 @@ export function SnippetsMultiExecView() {
 
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           {snippets.length === 0 ? (
-            <div style={{ padding: 20, textAlign: "center", fontSize: 13, color: "#9CA3AF" }}>
+            <div style={{ padding: 20, textAlign: "center", fontSize: 13, color: "var(--tvx-muted)" }}>
               Сохранённых сниппетов пока нет. Добавьте шаблон команды с параметрами {"{{name=default}}"}.
             </div>
           ) : (
@@ -154,7 +154,7 @@ export function SnippetsMultiExecView() {
                   padding: "10px 12px",
                   borderRadius: 10,
                   border: "1px solid var(--tvx-border)",
-                  background: "#0D0E12",
+                  background: "var(--tvx-elevated)",
                   display: "flex",
                   justifyContent: "space-between",
                   alignItems: "center",
@@ -163,7 +163,7 @@ export function SnippetsMultiExecView() {
               >
                 <div style={{ minWidth: 0 }}>
                   <div style={{ fontSize: 13.5, fontWeight: 600 }}>{snip.name}</div>
-                  <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "#38BDF8" }}>{snip.script}</div>
+                  <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "var(--tvx-accent)" }}>{snip.script}</div>
                 </div>
                 <div style={{ display: "flex", gap: 6 }}>
                   <Button size="sm" onClick={() => setMultiCmd(renderSnippet(snip.script, {}))}>
@@ -197,7 +197,7 @@ export function SnippetsMultiExecView() {
         <h2 style={{ fontSize: 16, fontWeight: 600 }}>MultiExec · Параллельный запуск на серверах</h2>
 
         {hosts.length === 0 ? (
-          <div style={{ padding: 20, textAlign: "center", fontSize: 13, color: "#9CA3AF", display: "flex", flexDirection: "column", gap: 10, alignItems: "center" }}>
+          <div style={{ padding: 20, textAlign: "center", fontSize: 13, color: "var(--tvx-muted)", display: "flex", flexDirection: "column", gap: 10, alignItems: "center" }}>
             <span>Добавьте SSH-серверы в сейф, чтобы запускать команды сразу на нескольких хостах.</span>
             <Button size="sm" variant="filled" onClick={() => openHostModal(null)}>
               + Добавить хост
@@ -248,18 +248,18 @@ export function SnippetsMultiExecView() {
                 padding: 12,
                 borderRadius: 10,
                 border: "1px solid var(--tvx-border)",
-                background: "#0B0C0E",
+                background: "var(--tvx-bg)",
                 fontFamily: "var(--tvx-mono)",
                 fontSize: 12,
               }}
             >
               <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
                 <span style={{ fontWeight: 600 }}>{r.label}</span>
-                <span style={{ color: r.exitCode === 0 ? "#34D399" : "#FCA5A5" }}>
+                <span style={{ color: r.exitCode === 0 ? "var(--tvx-emerald)" : "var(--tvx-danger)" }}>
                   {r.error ? `Error: ${r.error}` : `Exit ${r.exitCode} · ${r.durationMs} мс`}
                 </span>
               </div>
-              <pre style={{ whiteSpace: "pre-wrap", color: "#D1D5DB" }}>{r.stdout || r.stderr || r.error}</pre>
+              <pre style={{ whiteSpace: "pre-wrap", color: "var(--tvx-text-secondary)" }}>{r.stdout || r.stderr || r.error}</pre>
             </div>
           ))}
         </div>
@@ -299,7 +299,7 @@ export function SnippetsMultiExecView() {
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {extractSnippetParams(paramSnippet.script).map((p) => (
               <div key={p.name} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <label htmlFor={`param-${p.name}`} style={{ fontSize: 12, color: "#9CA3AF" }}>
+                <label htmlFor={`param-${p.name}`} style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
                   {p.name}
                 </label>
                 <Input

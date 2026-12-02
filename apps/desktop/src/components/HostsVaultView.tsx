@@ -92,7 +92,7 @@ export function HostsVaultView() {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
         <div>
           <h1 style={{ fontSize: 18, fontWeight: 600 }}>Хосты и инфраструктура</h1>
-          <p style={{ fontSize: 12.5, color: "#9CA3AF" }}>
+          <p style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>
             {activeHosts.length > 0
               ? `Серверов: ${activeHosts.length} · Групп: ${activeGroups.length}. Клик открывает новую вкладку терминала.`
               : "Сейф чист. Добавьте первый SSH-сервер или запустите локальный терминал."}
@@ -156,13 +156,13 @@ export function HostsVaultView() {
             gap: 16,
             borderRadius: 16,
             border: "1px dashed var(--tvx-border)",
-            background: "rgba(18, 20, 24, 0.5)",
+            background: "var(--tvx-surface-glass)",
             padding: 32,
           }}
         >
           <div style={{ textAlign: "center", maxWidth: 480 }}>
             <h2 style={{ fontSize: 17, fontWeight: 600, marginBottom: 6 }}>Пока нет добавленных серверов</h2>
-            <p style={{ fontSize: 13, color: "#9CA3AF", lineHeight: 1.5 }}>
+            <p style={{ fontSize: 13, color: "var(--tvx-muted)", lineHeight: 1.5 }}>
               Храните SSH-серверы, бастионы, наследование групп и SFTP-подключения в зашифрованном сейфе VoxVault.
             </p>
           </div>
@@ -198,7 +198,7 @@ export function HostsVaultView() {
                   gap: 4,
                 }}
               >
-                <div style={{ fontSize: 11.5, fontWeight: 600, color: "#9CA3AF", padding: "4px 8px" }}>
+                <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--tvx-muted)", padding: "4px 8px" }}>
                   ГРУППЫ И НАСЛЕДОВАНИЕ
                 </div>
                 <button
@@ -209,8 +209,8 @@ export function HostsVaultView() {
                     padding: "7px 10px",
                     borderRadius: 8,
                     border: "none",
-                    background: selectedGroupId === "all" ? "rgba(56, 189, 248, 0.14)" : "transparent",
-                    color: "#F4F4F5",
+                    background: selectedGroupId === "all" ? "var(--tvx-accent-soft)" : "transparent",
+                    color: "var(--tvx-text)",
                     fontSize: 13,
                     cursor: "pointer",
                   }}
@@ -228,8 +228,8 @@ export function HostsVaultView() {
                         padding: "7px 10px",
                         borderRadius: 8,
                         border: "none",
-                        background: selectedGroupId === g.id ? "rgba(56, 189, 248, 0.14)" : "transparent",
-                        color: "#F4F4F5",
+                        background: selectedGroupId === g.id ? "var(--tvx-accent-soft)" : "transparent",
+                        color: "var(--tvx-text)",
                         fontSize: 13,
                         cursor: "pointer",
                         overflow: "hidden",
@@ -258,7 +258,7 @@ export function HostsVaultView() {
                     gap: 6,
                   }}
                 >
-                  <div style={{ fontSize: 11.5, fontWeight: 600, color: "#9CA3AF", padding: "4px 8px" }}>
+                  <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--tvx-muted)", padding: "4px 8px" }}>
                     WORKSPACES (СПЛИТЫ)
                   </div>
                   {activeWorkspaces.map((ws) => (
@@ -292,7 +292,7 @@ export function HostsVaultView() {
           >
             <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
               <thead>
-                <tr style={{ color: "#9CA3AF", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
+                <tr style={{ color: "var(--tvx-muted)", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
                   <th style={{ padding: "12px 16px", fontWeight: 500 }}>Хост</th>
                   <th style={{ padding: "12px 16px", fontWeight: 500 }}>Адрес и маршрут</th>
                   <th style={{ padding: "12px 16px", fontWeight: 500 }}>Контур / Теги</th>
@@ -308,10 +308,10 @@ export function HostsVaultView() {
                       : undefined;
 
                   return (
-                    <tr key={host.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                    <tr key={host.id} style={{ borderBottom: "1px solid var(--tvx-border-soft)" }}>
                       <td style={{ padding: "12px 16px" }}>
                         <div style={{ fontWeight: 600 }}>{host.label}</div>
-                        <div style={{ fontSize: 11.5, color: "#9CA3AF" }}>
+                        <div style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>
                           {host.protocol.toUpperCase()}
                           {host.groupId && groupsMap.get(host.groupId) ? ` · ${groupsMap.get(host.groupId)?.name}` : ""}
                         </div>
@@ -321,7 +321,7 @@ export function HostsVaultView() {
                           {eff.username}@{host.address}:{host.port}
                         </div>
                         {inheritedUser && (
-                          <div style={{ fontSize: 11, color: "#9CA3AF" }}>наследует: {inheritedUser}</div>
+                          <div style={{ fontSize: 11, color: "var(--tvx-muted)" }}>наследует: {inheritedUser}</div>
                         )}
                       </td>
                       <td style={{ padding: "12px 16px" }}>
@@ -332,10 +332,10 @@ export function HostsVaultView() {
                               fontWeight: 600,
                               color:
                                 host.environment === "prod"
-                                  ? "#FCA5A5"
+                                  ? "var(--tvx-danger)"
                                   : host.environment === "staging"
-                                    ? "#FCD34D"
-                                    : "#9CA3AF",
+                                    ? "var(--tvx-warning)"
+                                    : "var(--tvx-muted)",
                             }}
                           >
                             {host.environment.toUpperCase()}
@@ -345,8 +345,8 @@ export function HostsVaultView() {
                               key={t}
                               style={{
                                 fontSize: 11,
-                                color: "#D1D5DB",
-                                background: "rgba(255,255,255,0.06)",
+                                color: "var(--tvx-text-secondary)",
+                                background: "var(--tvx-subtle)",
                                 padding: "2px 6px",
                                 borderRadius: 6,
                               }}
@@ -382,7 +382,7 @@ export function HostsVaultView() {
                 })}
                 {filteredHosts.length === 0 && (
                   <tr>
-                    <td colSpan={4} style={{ padding: 28, textAlign: "center", color: "#9CA3AF" }}>
+                    <td colSpan={4} style={{ padding: 28, textAlign: "center", color: "var(--tvx-muted)" }}>
                       По фильтру ничего не найдено.
                     </td>
                   </tr>
@@ -425,19 +425,19 @@ export function HostsVaultView() {
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="grp-name" style={{ fontSize: 12, color: "#9CA3AF" }}>
+            <label htmlFor="grp-name" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
               Название группы
             </label>
             <Input id="grp-name" value={grpName} onValueChange={setGrpName} placeholder="Production · EU" />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="grp-user" style={{ fontSize: 12, color: "#9CA3AF" }}>
+            <label htmlFor="grp-user" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
               Имя пользователя по умолчанию (наследуется хостами)
             </label>
             <Input id="grp-user" value={grpUser} onValueChange={setGrpUser} placeholder="ubuntu" />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="grp-key" style={{ fontSize: 12, color: "#9CA3AF" }}>
+            <label htmlFor="grp-key" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
               SSH-ключ группы
             </label>
             <Select
@@ -452,7 +452,7 @@ export function HostsVaultView() {
             />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="grp-jump" style={{ fontSize: 12, color: "#9CA3AF" }}>
+            <label htmlFor="grp-jump" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
               Jump Host (Бастион) для всей группы
             </label>
             <Select
@@ -467,7 +467,7 @@ export function HostsVaultView() {
             />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="grp-theme" style={{ fontSize: 12, color: "#9CA3AF" }}>
+            <label htmlFor="grp-theme" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
               Цветовая тема группы
             </label>
             <Select

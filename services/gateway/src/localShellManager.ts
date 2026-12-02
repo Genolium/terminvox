@@ -10,6 +10,7 @@ interface LocalSession {
   proc: ChildProcessWithoutNullStreams;
   lineBuffer: string;
   isWindowsShell: boolean;
+  isPowershell: boolean;
 }
 
 const ALLOWED_SHELLS = new Set(["auto", "pwsh", "powershell", "cmd", "wsl", "bash", "zsh"]);
@@ -31,17 +32,24 @@ export class LocalShellManager {
     const isWin = process.platform === "win32";
     let bin: string;
     let args: string[] = [];
+    let isPowershell = false;
 
     if (isWin) {
       if (requestedShell === "cmd") {
         bin = "cmd.exe";
-        args = ["/Q", "/K", "chcp 65001 >nul"];
+        args = ["/K", "chcp 65001 >nul"];
       } else if (requestedShell === "wsl") {
         bin = "wsl.exe";
         args = [];
       } else {
         bin = requestedShell === "pwsh" ? "pwsh.exe" : "powershell.exe";
-        args = ["-NoLogo", "-NoExit", "-Command", "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"];
+        isPowershell = true;
+        args = [
+          "-NoLogo",
+          "-NoExit",
+          "-Command",
+          "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; function prompt { $e=[char]27; \"$e]7;file://localhost/$($PWD.Path -replace '\\\\','/')$([char]7)$e[36mPS $($PWD.Path)>$e[0m \" }",
+        ];
       }
     } else {
       bin = requestedShell !== "auto" ? requestedShell : process.env.SHELL || "/bin/bash";
@@ -69,6 +77,7 @@ export class LocalShellManager {
       proc,
       lineBuffer: "",
       isWindowsShell: isWin,
+      isPowershell,
     };
     this.sessions.set(req.sessionId, session);
 
@@ -100,16 +109,27 @@ export class LocalShellManager {
     });
 
     const label = isWin ? `${bin} (Local)` : `${bin}`;
+    const cwdUri = cwd.replace(/\\/g, "/");
+    const banner =
+      `\x1b[38;5;75m● Terminvox Local Shell\x1b[0m · ${label}\r\n` +
+      `\x1b[90mНачальная директория:\x1b[0m \x1b[36m${cwd}\x1b[0m\r\n` +
+      `\x1b]7;file://localhost/${encodeURI(cwdUri)}\x07`;
     this.emit({
       type: "data",
       sessionId: req.sessionId,
-      data: `\x1b[32mTerminvox Local Shell\x1b[0m · ${label} · ${cwd}\r\n`,
+      data: banner,
     });
+    if (isPowershell) {
+      // Trigger PowerShell's own interactive prompt cleanly once after banner
+      proc.stdin.write("\n");
+    }
 
     return {
       sessionId: req.sessionId,
       kind: "local",
       osHint: process.platform,
+      cwd,
+      initialBuffer: banner,
     };
   }
 

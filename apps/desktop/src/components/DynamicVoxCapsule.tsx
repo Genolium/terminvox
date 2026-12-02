@@ -1,5 +1,5 @@
 import { Button, Glass, SegmentedControl } from "glisse";
-import { Lock, Settings } from "lucide-react";
+import { Lock, Palette, Settings } from "lucide-react";
 import { collectLeafPanes, useTerminvoxStore, type AppSection } from "../store/useTerminvoxStore";
 
 export function DynamicVoxCapsule() {
@@ -65,7 +65,7 @@ export function DynamicVoxCapsule() {
           <svg width="22" height="14" viewBox="0 0 22 14" fill="none" aria-hidden="true">
             <path
               d="M1 7C3.8 1.5 6.8 1.5 9.6 7C12.4 12.5 15.4 12.5 18.2 7C19.4 4.5 20.4 4.5 21 7"
-              stroke={isProd ? "#FCA5A5" : gatewayOnline ? "#FAFAFA" : "#F59E0B"}
+              stroke={isProd ? "var(--tvx-danger)" : gatewayOnline ? "var(--tvx-text)" : "var(--tvx-warning)"}
               strokeWidth="1.65"
               strokeLinecap="round"
             />
@@ -81,7 +81,7 @@ export function DynamicVoxCapsule() {
                 background: "transparent",
                 fontFamily: "var(--tvx-mono)",
                 fontSize: 11.5,
-                color: "#FBBF24",
+                color: "var(--tvx-warning)",
                 cursor: "pointer",
                 whiteSpace: "nowrap",
               }}
@@ -90,7 +90,7 @@ export function DynamicVoxCapsule() {
             </button>
           ) : (
             activeMeta && (
-              <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "#A1A1AA", whiteSpace: "nowrap" }}>
+              <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-muted)", whiteSpace: "nowrap" }}>
                 {activeMeta}
               </span>
             )
@@ -116,6 +116,12 @@ export function DynamicVoxCapsule() {
         />
 
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <Button
+            size="sm"
+            aria-label="Темы оформления"
+            icon={<Palette size={13} strokeWidth={1.65} />}
+            onClick={() => openSettings("themes")}
+          />
           <Button size="sm" style={{ whiteSpace: "nowrap" }} onClick={() => setPaletteOpen(!paletteOpen)}>
             ⌘K
           </Button>

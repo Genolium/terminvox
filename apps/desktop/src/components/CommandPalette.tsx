@@ -119,7 +119,7 @@ export function CommandPalette() {
         position: "fixed",
         inset: 0,
         zIndex: 60,
-        background: "rgba(6, 7, 9, 0.54)",
+        background: "var(--tvx-overlay)",
         display: "flex",
         alignItems: "flex-start",
         justifyContent: "center",
@@ -180,9 +180,9 @@ export function CommandPalette() {
                 width: "100%",
                 padding: "10px 12px",
                 borderRadius: 12,
-                border: "1px solid rgba(56, 189, 248, 0.45)",
-                background: "rgba(56, 189, 248, 0.14)",
-                color: "#FAFAFA",
+                border: "1px solid var(--tvx-accent-border)",
+                background: "var(--tvx-accent-soft)",
+                color: "var(--tvx-text)",
                 cursor: "pointer",
                 display: "flex",
                 justifyContent: "space-between",
@@ -219,7 +219,7 @@ export function CommandPalette() {
                     justifyContent: "space-between",
                     padding: "4px 6px",
                     borderRadius: 12,
-                    background: "rgba(255, 255, 255, 0.04)",
+                    background: "var(--tvx-subtle)",
                   }}
                 >
                   <button
@@ -231,7 +231,7 @@ export function CommandPalette() {
                       padding: "6px 8px",
                       border: "none",
                       background: "transparent",
-                      color: "#FAFAFA",
+                      color: "var(--tvx-text)",
                       cursor: "pointer",
                       display: "flex",
                       alignItems: "center",
@@ -243,7 +243,7 @@ export function CommandPalette() {
                     </span>
                     <div>
                       <div style={{ fontSize: 13.5, fontWeight: 600 }}>{host.label}</div>
-                      <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "#9CA3AF" }}>
+                      <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-muted)" }}>
                         {eff.username}@{host.address}:{host.port}
                         {inheritedNote ? ` · ${inheritedNote}` : ""}
                       </div>
@@ -284,7 +284,7 @@ export function CommandPalette() {
                   borderRadius: 12,
                   border: "none",
                   background: "transparent",
-                  color: "#FAFAFA",
+                  color: "var(--tvx-text)",
                   cursor: "pointer",
                   display: "flex",
                   alignItems: "center",
@@ -292,15 +292,15 @@ export function CommandPalette() {
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                  <span style={{ width: 58, fontSize: 11.5, color: "#A1A1AA" }}>Сниппет</span>
+                  <span style={{ width: 58, fontSize: 11.5, color: "var(--tvx-muted)" }}>Сниппет</span>
                   <div>
                     <div style={{ fontSize: 13, fontWeight: 500 }}>{snip.name}</div>
-                    <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "#9CA3AF" }}>
+                    <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-muted)" }}>
                       {snip.script}
                     </div>
                   </div>
                 </div>
-                <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "#D4D4D8" }}>Вставить</span>
+                <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-text-secondary)" }}>Вставить</span>
               </button>
             ))}
 
@@ -320,7 +320,7 @@ export function CommandPalette() {
                   borderRadius: 12,
                   border: "none",
                   background: "transparent",
-                  color: "#FAFAFA",
+                  color: "var(--tvx-text)",
                   cursor: "pointer",
                   display: "flex",
                   alignItems: "center",
@@ -328,10 +328,10 @@ export function CommandPalette() {
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                  <span style={{ width: 58, fontSize: 11.5, color: "#A1A1AA" }}>Тема</span>
+                  <span style={{ width: 58, fontSize: 11.5, color: "var(--tvx-muted)" }}>Тема</span>
                   <span style={{ fontSize: 13, fontWeight: 500 }}>{th.name}</span>
                 </div>
-                <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "#D4D4D8" }}>Применить</span>
+                <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-text-secondary)" }}>Применить</span>
               </button>
             ))}
           </div>
@@ -341,7 +341,7 @@ export function CommandPalette() {
             <div
               style={{
                 paddingTop: 10,
-                borderTop: "1px solid rgba(255, 255, 255, 0.12)",
+                borderTop: "1px solid var(--tvx-border)",
                 display: "flex",
                 flexDirection: "column",
                 gap: 8,
@@ -364,7 +364,7 @@ export function CommandPalette() {
                     >
                       <div>
                         <span style={{ fontWeight: 500 }}>{rule.label}</span>
-                        <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "#A1A1AA", marginLeft: 10 }}>
+                        <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-muted)", marginLeft: 10 }}>
                           {rule.bindAddress}:{rule.localPort}
                           {rule.direction !== "dynamic" ? ` -> ${rule.targetHost}:${rule.targetPort}` : " SOCKS5"}
                         </span>
@@ -384,7 +384,7 @@ export function CommandPalette() {
           <div
             style={{
               paddingTop: 10,
-              borderTop: "1px solid rgba(255, 255, 255, 0.12)",
+              borderTop: "1px solid var(--tvx-border)",
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
@@ -405,7 +405,7 @@ export function CommandPalette() {
                 Импорт ~/.ssh/config
               </Button>
             </div>
-            {importMessage && <span style={{ fontSize: 12, color: "#34D399" }}>{importMessage}</span>}
+            {importMessage && <span style={{ fontSize: 12, color: "var(--tvx-emerald)" }}>{importMessage}</span>}
           </div>
         </Glass>
       </div>

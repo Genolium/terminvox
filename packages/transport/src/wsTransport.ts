@@ -112,6 +112,27 @@ export class WsBridgeTransport implements TerminvoxBackend {
     return sock;
   }
 
+  private async ensureConnected(timeoutMs = 1500): Promise<void> {
+    const sock = this.ensureWs();
+    if (!sock || sock.readyState === WebSocket.OPEN) return;
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        sock.removeEventListener("open", finish);
+        sock.removeEventListener("error", finish);
+        sock.removeEventListener("close", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      sock.addEventListener("open", finish, { once: true });
+      sock.addEventListener("error", finish, { once: true });
+      sock.addEventListener("close", finish, { once: true });
+    });
+  }
+
   private sendWs(payload: unknown): void {
     const raw = JSON.stringify(payload);
     const sock = this.ensureWs();
@@ -202,13 +223,13 @@ export class WsBridgeTransport implements TerminvoxBackend {
     await this.request("/api/audit", "POST", { action, target });
   }
 
-  openSsh(req: SshConnectRequest): Promise<SshSessionInfo> {
-    this.ensureWs();
+  async openSsh(req: SshConnectRequest): Promise<SshSessionInfo> {
+    await this.ensureConnected();
     return this.request<SshSessionInfo>("/api/sessions/ssh", "POST", req);
   }
 
-  openLocalShell(req: LocalShellRequest): Promise<SshSessionInfo> {
-    this.ensureWs();
+  async openLocalShell(req: LocalShellRequest): Promise<SshSessionInfo> {
+    await this.ensureConnected();
     return this.request<SshSessionInfo>("/api/sessions/local", "POST", req);
   }
 

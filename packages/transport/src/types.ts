@@ -46,6 +46,8 @@ export interface SshSessionInfo {
   keyType?: string;
   rttMs?: number;
   osHint?: string;
+  cwd?: string;
+  initialBuffer?: string;
 }
 
 export interface SftpEntry {

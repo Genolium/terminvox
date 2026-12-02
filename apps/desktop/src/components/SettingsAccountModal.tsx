@@ -255,12 +255,12 @@ export function SettingsAccountModal() {
           ]}
         />
 
-        {feedback && <div style={{ fontSize: 12.5, color: "#34D399" }}>{feedback}</div>}
+        {feedback && <div style={{ fontSize: 12.5, color: "var(--tvx-emerald)" }}>{feedback}</div>}
 
         {settingsTab === "account" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <label htmlFor="set-sync-url" style={{ fontSize: 12, color: "#9CA3AF" }}>
+              <label htmlFor="set-sync-url" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
                 URL сервера VoxSync (Cloud или Self-Hosted Docker)
               </label>
               <Input id="set-sync-url" size="sm" value={syncServerUrl} onValueChange={setSyncServerUrl} />
@@ -281,7 +281,7 @@ export function SettingsAccountModal() {
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <div>
                     <div style={{ fontWeight: 600, fontSize: 14 }}>{authUser.displayName}</div>
-                    <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "#9CA3AF" }}>{authUser.email}</div>
+                    <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "var(--tvx-muted)" }}>{authUser.email}</div>
                   </div>
                   <Button size="sm" onClick={() => void logoutAccount()}>
                     Выйти
@@ -289,7 +289,7 @@ export function SettingsAccountModal() {
                 </div>
 
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12.5 }}>
-                  <span style={{ color: "#9CA3AF" }}>{syncStatus}</span>
+                  <span style={{ color: "var(--tvx-muted)" }}>{syncStatus}</span>
                   <Button size="sm" variant="filled" onClick={() => void syncNow()}>
                     Синхронизировать E2EE
                   </Button>
@@ -299,9 +299,9 @@ export function SettingsAccountModal() {
                   <div style={{ borderTop: "1px solid var(--tvx-border)", paddingTop: 8 }}>
                     <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Активные устройства ({authDevices.length})</div>
                     {authDevices.slice(0, 4).map((d) => (
-                      <div key={d.tokenPrefix} style={{ fontSize: 12, color: "#D1D5DB", display: "flex", justifyContent: "space-between" }}>
+                      <div key={d.tokenPrefix} style={{ fontSize: 12, color: "var(--tvx-text-secondary)", display: "flex", justifyContent: "space-between" }}>
                         <span>{d.deviceName}{d.current ? " (текущее)" : ""}</span>
-                        <span style={{ fontFamily: "var(--tvx-mono)", color: "#9CA3AF" }}>{d.tokenPrefix}</span>
+                        <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)" }}>{d.tokenPrefix}</span>
                       </div>
                     ))}
                   </div>
@@ -372,18 +372,18 @@ export function SettingsAccountModal() {
                     justifyContent: "space-between",
                     fontSize: 12,
                     padding: "3px 0",
-                    color: "#D1D5DB",
+                    color: "var(--tvx-text-secondary)",
                   }}
                 >
                   <span>
-                    {log.action} · <span style={{ fontFamily: "var(--tvx-mono)", color: "#38BDF8" }}>{log.target}</span>
+                    {log.action} · <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-accent)" }}>{log.target}</span>
                   </span>
-                  <span style={{ fontFamily: "var(--tvx-mono)", color: "#9CA3AF" }}>
+                  <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)" }}>
                     {auditDateFormatter.format(new Date(log.timestamp))}
                   </span>
                 </div>
               ))}
-              {auditLogs.length === 0 && <div style={{ fontSize: 12, color: "#9CA3AF" }}>Событий пока нет.</div>}
+              {auditLogs.length === 0 && <div style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Событий пока нет.</div>}
             </div>
           </div>
         )}
@@ -392,7 +392,7 @@ export function SettingsAccountModal() {
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div style={{ display: "flex", gap: 8, alignItems: "end" }}>
               <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 4 }}>
-                <label htmlFor="sec-master-pw" style={{ fontSize: 12, color: "#9CA3AF" }}>
+                <label htmlFor="sec-master-pw" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
                   {masterKey ? "Задать новый мастер-пароль E2EE" : "Установить мастер-пароль E2EE (Scrypt + XChaCha20)"}
                 </label>
                 <Input
@@ -453,9 +453,9 @@ export function SettingsAccountModal() {
                     fontSize: 12.5,
                     padding: "6px 12px",
                     borderRadius: 999,
-                    border: "1px solid rgba(255,255,255,0.16)",
-                    background: "rgba(255,255,255,0.06)",
-                    color: "#FAFAFA",
+                    border: "1px solid var(--tvx-border)",
+                    background: "var(--tvx-subtle)",
+                    color: "var(--tvx-text)",
                   }}
                 >
                   Импорт (.json)
@@ -483,7 +483,7 @@ export function SettingsAccountModal() {
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ fontSize: 12.5, color: "#9CA3AF" }}>Шрифт терминала: {terminalFontSize}px</span>
+                <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Шрифт терминала: {terminalFontSize}px</span>
                 <Button size="sm" onClick={() => setTerminalFontSize(terminalFontSize - 1)}>
                   A-
                 </Button>
@@ -492,7 +492,7 @@ export function SettingsAccountModal() {
                 </Button>
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ fontSize: 12.5, color: "#9CA3AF" }}>Мигающий курсор</span>
+                <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Мигающий курсор</span>
                 <Switch aria-label="Мигающий курсор" checked={cursorBlink} onCheckedChange={setCursorBlink} />
               </div>
               <div style={{ width: 220 }}>
@@ -520,7 +520,7 @@ export function SettingsAccountModal() {
                       textAlign: "left",
                       padding: 10,
                       borderRadius: 10,
-                      border: isCurrent ? "1.5px solid #38BDF8" : "1px solid var(--tvx-border)",
+                      border: isCurrent ? "1.5px solid var(--tvx-accent)" : "1px solid var(--tvx-border)",
                       background: th.background,
                       color: th.foreground,
                       cursor: "pointer",
@@ -531,7 +531,7 @@ export function SettingsAccountModal() {
                   >
                     <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, fontWeight: 600 }}>
                       <span>{th.name}</span>
-                      {isCurrent && <span style={{ color: "#38BDF8" }}>●</span>}
+                      {isCurrent && <span style={{ color: "var(--tvx-accent)" }}>●</span>}
                     </div>
                     <div style={{ display: "flex", gap: 3 }}>
                       {[th.red, th.green, th.yellow, th.blue, th.magenta, th.cyan].map((hex, i) => (
@@ -569,7 +569,7 @@ export function SettingsAccountModal() {
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
               <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <label htmlFor="ai-prov" style={{ fontSize: 12, color: "#9CA3AF" }}>Провайдер VoxAI (Ctrl+I)</label>
+                <label htmlFor="ai-prov" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Провайдер VoxAI (Ctrl+I)</label>
                 <Select
                   id="ai-prov"
                   aria-label="Провайдер ИИ"
@@ -584,7 +584,7 @@ export function SettingsAccountModal() {
                 />
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <label htmlFor="ai-mod" style={{ fontSize: 12, color: "#9CA3AF" }}>Модель</label>
+                <label htmlFor="ai-mod" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Модель</label>
                 <Input id="ai-mod" size="sm" value={voxAiConfig.model} onValueChange={(model) => setVoxAiConfig({ model })} placeholder="qwen2.5-coder:7b" />
               </div>
             </div>
@@ -612,14 +612,14 @@ export function SettingsAccountModal() {
                   padding: 10,
                   borderRadius: 10,
                   border: "1px solid var(--tvx-border)",
-                  background: "#0B0C0E",
-                  color: "#F4F4F5",
+                  background: "var(--tvx-bg)",
+                  color: "var(--tvx-text)",
                   fontFamily: "var(--tvx-mono)",
                   fontSize: 12,
                 }}
               />
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <span style={{ fontSize: 12, color: "#34D399" }}>{cloudMsg || ""}</span>
+                <span style={{ fontSize: 12, color: "var(--tvx-emerald)" }}>{cloudMsg || ""}</span>
                 <Button size="sm" variant="filled" onClick={() => void handleImportCloudInventory()}>
                   Импортировать серверы
                 </Button>

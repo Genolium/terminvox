@@ -9,13 +9,24 @@
 :root {
   --tvx-bg: #0b0c0e;
   --tvx-surface: #121418;
+  --tvx-surface-glass: rgba(18, 20, 24, 0.68);
   --tvx-elevated: #181b21;
-  --tvx-border: #23262e;
+  --tvx-subtle: rgba(244, 244, 245, 0.06);
+  --tvx-border: rgba(244, 244, 245, 0.15);
+  --tvx-border-soft: rgba(244, 244, 245, 0.07);
   --tvx-text: #f4f4f5;
+  --tvx-text-secondary: #d1d5db;
   --tvx-muted: #9ca3af;
   --tvx-accent: #38bdf8;
+  --tvx-accent-soft: rgba(56, 189, 248, 0.16);
+  --tvx-accent-border: rgba(56, 189, 248, 0.45);
   --tvx-emerald: #10b981;
   --tvx-danger: #ef4444;
+  --tvx-danger-soft: rgba(239, 68, 68, 0.15);
+  --tvx-warning: #fbbf24;
+  --tvx-toolbar-bg: rgba(11, 12, 14, 0.84);
+  --tvx-overlay: rgba(5, 6, 8, 0.58);
+  --tvx-scrollbar: rgba(244, 244, 245, 0.20);
   --tvx-sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI Variable", sans-serif;
   --tvx-mono: "Geist Mono", "Cascadia Mono", ui-monospace, monospace;
   --lg-fill: #38bdf8;
@@ -63,7 +74,7 @@ textarea:focus-visible {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #272b35;
+  background: var(--tvx-scrollbar);
   border-radius: 4px;
 }
 

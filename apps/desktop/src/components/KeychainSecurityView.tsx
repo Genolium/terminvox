@@ -130,12 +130,12 @@ export function KeychainSecurityView() {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
         <div>
           <h2 style={{ fontSize: 17, fontWeight: 600 }}>Keychain · SSH-ключи, Identities и Known Hosts</h2>
-          <p style={{ fontSize: 13, color: "#9CA3AF" }}>
+          <p style={{ fontSize: 13, color: "var(--tvx-muted)" }}>
             Генерация и импорт OpenSSH-ключей, многоразовые профили входа (Identities) и защита от MitM.
           </p>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          {feedback && <span style={{ fontSize: 12.5, color: "#34D399" }}>{feedback}</span>}
+          {feedback && <span style={{ fontSize: 12.5, color: "var(--tvx-emerald)" }}>{feedback}</span>}
           <Button size="sm" onClick={() => setImportOpen(true)}>
             Импорт .pem / ключа
           </Button>
@@ -156,7 +156,7 @@ export function KeychainSecurityView() {
       >
         <div style={{ display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap" }}>
           <div style={{ flex: 1, minWidth: 180, display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="keygen-label" style={{ fontSize: 12, color: "#9CA3AF" }}>
+            <label htmlFor="keygen-label" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
               Название ключа
             </label>
             <Input
@@ -168,7 +168,7 @@ export function KeychainSecurityView() {
             />
           </div>
           <div style={{ width: 160, display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="keygen-algo" style={{ fontSize: 12, color: "#9CA3AF" }}>
+            <label htmlFor="keygen-algo" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
               Алгоритм
             </label>
             <Select
@@ -189,7 +189,7 @@ export function KeychainSecurityView() {
           </Button>
           {activeHosts.length > 0 && (
             <div style={{ width: 200, display: "flex", flexDirection: "column", gap: 4 }}>
-              <label htmlFor="copyid-host" style={{ fontSize: 12, color: "#9CA3AF" }}>
+              <label htmlFor="copyid-host" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
                 Цель для ssh-copy-id
               </label>
               <Select
@@ -205,13 +205,13 @@ export function KeychainSecurityView() {
         </div>
 
         {activeKeys.length === 0 ? (
-          <div style={{ padding: 18, textAlign: "center", fontSize: 13, color: "#9CA3AF" }}>
+          <div style={{ padding: 18, textAlign: "center", fontSize: 13, color: "var(--tvx-muted)" }}>
             В сейфе пока нет SSH-ключей. Сгенерируйте новую пару Ed25519 или импортируйте существующий приватный ключ.
           </div>
         ) : (
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
             <thead>
-              <tr style={{ color: "#9CA3AF", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
+              <tr style={{ color: "var(--tvx-muted)", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
                 <th style={{ padding: "8px 6px", fontWeight: 500 }}>Имя</th>
                 <th style={{ padding: "8px 6px", fontWeight: 500 }}>Тип</th>
                 <th style={{ padding: "8px 6px", fontWeight: 500 }}>Отпечаток SHA256</th>
@@ -220,10 +220,10 @@ export function KeychainSecurityView() {
             </thead>
             <tbody>
               {activeKeys.map((k) => (
-                <tr key={k.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                <tr key={k.id} style={{ borderBottom: "1px solid var(--tvx-border-soft)" }}>
                   <td style={{ padding: "9px 6px", fontWeight: 600 }}>{k.label}</td>
                   <td style={{ padding: "9px 6px", fontFamily: "var(--tvx-mono)" }}>{k.algorithm}</td>
-                  <td style={{ padding: "9px 6px", fontFamily: "var(--tvx-mono)", color: "#9CA3AF" }}>
+                  <td style={{ padding: "9px 6px", fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)" }}>
                     {k.fingerprintSha256}
                   </td>
                   <td style={{ padding: "9px 6px", textAlign: "right" }}>
@@ -286,7 +286,7 @@ export function KeychainSecurityView() {
             />
           )}
           {activeIdentities.length === 0 ? (
-            <div style={{ fontSize: 12.5, color: "#9CA3AF" }}>Нет сохранённых Identities.</div>
+            <div style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Нет сохранённых Identities.</div>
           ) : (
             activeIdentities.map((ident) => (
               <div
@@ -296,12 +296,12 @@ export function KeychainSecurityView() {
                   justifyContent: "space-between",
                   alignItems: "center",
                   padding: "6px 0",
-                  borderBottom: "1px solid rgba(255,255,255,0.05)",
+                  borderBottom: "1px solid var(--tvx-border-soft)",
                   fontSize: 12.5,
                 }}
               >
                 <span>
-                  <strong>{ident.label}</strong> · <span style={{ fontFamily: "var(--tvx-mono)", color: "#9CA3AF" }}>{ident.username}</span>
+                  <strong>{ident.label}</strong> · <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)" }}>{ident.username}</span>
                 </span>
                 <Button size="sm" destructive onClick={() => void deleteIdentityRecord(ident.id)}>
                   Удалить
@@ -324,7 +324,7 @@ export function KeychainSecurityView() {
         >
           <h3 style={{ fontSize: 15, fontWeight: 600 }}>Known Hosts · Защита от MitM ({activeKnownHosts.length})</h3>
           {activeKnownHosts.length === 0 ? (
-            <div style={{ fontSize: 12.5, color: "#9CA3AF" }}>
+            <div style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>
               Доверенные отпечатки SHA256 серверов появятся здесь автоматически после первого SSH-подключения.
             </div>
           ) : (
@@ -337,7 +337,7 @@ export function KeychainSecurityView() {
                   alignItems: "center",
                   fontSize: 12,
                   padding: "4px 0",
-                  borderBottom: "1px solid rgba(255,255,255,0.05)",
+                  borderBottom: "1px solid var(--tvx-border-soft)",
                 }}
               >
                 <span style={{ fontFamily: "var(--tvx-mono)" }}>
@@ -402,8 +402,8 @@ export function KeychainSecurityView() {
               padding: 10,
               borderRadius: 10,
               border: "1px solid var(--tvx-border)",
-              background: "#0B0C0E",
-              color: "#F4F4F5",
+              background: "var(--tvx-bg)",
+              color: "var(--tvx-text)",
               fontFamily: "var(--tvx-mono)",
               fontSize: 12,
             }}

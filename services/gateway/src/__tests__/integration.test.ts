@@ -485,4 +485,28 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
     const stillAlive = await transport.health();
     expect(stillAlive.ok).toBe(true);
   });
+
+  it("returns initial cwd and non-empty initialBuffer for local shell and SSH sessions", async () => {
+    const transport = new WsBridgeTransport(`http://127.0.0.1:${gatewayPort}`);
+
+    const localSess = await transport.openLocalShell({ sessionId: "loc-init-test", shell: "auto" });
+    expect(localSess.cwd).toBeTruthy();
+    expect(localSess.initialBuffer).toContain("Начальная директория");
+    await transport.closeSession("loc-init-test");
+
+    const sshSess = await transport.openSsh({
+      sessionId: "ssh-init-test",
+      host: {
+        address: "127.0.0.1",
+        port: sshPort,
+        username: "deploy",
+        privateKeyPem: clientKeys.privateKeyPem,
+        trustOnFirstUse: true,
+      },
+    });
+    expect(sshSess.cwd).toBeTruthy();
+    expect(sshSess.initialBuffer).toContain("Начальная директория");
+    expect(sshSess.initialBuffer).toContain("welcome-to-terminvox-ssh");
+    await transport.closeSession("ssh-init-test");
+  });
 });

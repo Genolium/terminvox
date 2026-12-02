@@ -5,11 +5,13 @@ import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Button, Checkbox, Dialog, Glass, Input, Modal, Select } from "glisse";
+import { FolderOpen } from "lucide-react";
 import { TERMIUS_THEMES, getThemeById } from "@terminvox/core";
 import type { VoxPulseMetrics } from "@terminvox/transport";
 import {
   backend,
   collectLeafPanes,
+  getSessionBuffer,
   subscribeSessionData,
   useTerminvoxStore,
   type LiveSession,
@@ -22,11 +24,13 @@ function TerminalPane({
   paneId,
   activePaneId,
   session,
+  isVisible,
 }: {
   tabId: string;
   paneId: string;
   activePaneId: string;
   session: LiveSession;
+  isVisible: boolean;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -40,6 +44,7 @@ function TerminalPane({
   const reconnectSession = useTerminvoxStore((s) => s.reconnectSession);
   const submitPendingCredentials = useTerminvoxStore((s) => s.submitPendingCredentials);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
+  const openLocationInSftp = useTerminvoxStore((s) => s.openLocationInSftp);
   const toggleBroadcast = useTerminvoxStore((s) => s.toggleBroadcast);
   const broadcastEnabled = useTerminvoxStore((s) => s.broadcastEnabled);
   const setSessionTheme = useTerminvoxStore((s) => s.setSessionTheme);
@@ -158,6 +163,12 @@ function TerminalPane({
     fitRef.current = fit;
     searchRef.current = search;
 
+    // Replay captured output (banner, initial prompt, prior scrollback across split remounts)
+    const existingOutput = getSessionBuffer(session.id);
+    if (existingOutput) {
+      term.write(existingOutput);
+    }
+
     const onDomPaste = (e: ClipboardEvent) => {
       const text = e.clipboardData?.getData("text") || "";
       if (text.includes("\n") && /(rm\s+-rf|mkfs|dd\s+if=|sudo\s+rm|shutdown|reboot)/i.test(text)) {
@@ -181,6 +192,7 @@ function TerminalPane({
     });
 
     const resizeObs = new ResizeObserver(() => {
+      if (el.clientWidth === 0 || el.clientHeight === 0) return;
       try {
         fit.fit();
         backend.resizeTerminal(session.id, term.cols, term.rows);
@@ -198,6 +210,24 @@ function TerminalPane({
       term.dispose();
     };
   }, [session.id]);
+
+  // Refit & sync PTY geometry when hidden keep-alive tab/section becomes visible again
+  useEffect(() => {
+    if (!isVisible || !fitRef.current || !termRef.current || !containerRef.current) return;
+    const raf = requestAnimationFrame(() => {
+      const el = containerRef.current;
+      if (!el || el.clientWidth === 0 || el.clientHeight === 0) return;
+      try {
+        fitRef.current?.fit();
+        if (termRef.current) {
+          backend.resizeTerminal(session.id, termRef.current.cols, termRef.current.rows);
+        }
+      } catch {
+        // Ignore transient layout tick
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [isVisible, session.id]);
 
   // Live theme / font / cursor updates without resetting buffer
   useEffect(() => {
@@ -335,22 +365,49 @@ function TerminalPane({
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          borderBottom: "1px solid rgba(255, 255, 255, 0.08)",
-          background: "rgba(11, 12, 14, 0.72)",
+          borderBottom: "1px solid var(--tvx-border-soft)",
+          background: "var(--tvx-toolbar-bg)",
           fontSize: 12,
-          color: "#9CA3AF",
+          color: "var(--tvx-muted)",
           gap: 8,
           overflowX: "auto",
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
           {session.environment === "prod" && (
-            <span style={{ color: "#FCA5A5", fontWeight: 700, fontSize: 11 }}>PROD</span>
+            <span style={{ color: "var(--tvx-danger)", fontWeight: 700, fontSize: 11 }}>PROD</span>
           )}
-          <span style={{ color: "#F4F4F5", fontWeight: 600 }}>{session.title}</span>
+          <span style={{ color: "var(--tvx-text)", fontWeight: 600 }}>{session.title}</span>
           <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11 }}>{session.routeLabel}</span>
+          {session.cwd && (
+            <button
+              type="button"
+              onClick={() => openLocationInSftp(session.id)}
+              title="Открыть текущую директорию в SFTP"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                padding: "2px 8px",
+                borderRadius: 6,
+                border: "1px solid var(--tvx-accent-border)",
+                background: "var(--tvx-accent-soft)",
+                color: "var(--tvx-accent)",
+                fontFamily: "var(--tvx-mono)",
+                fontSize: 11,
+                cursor: "pointer",
+                maxWidth: 260,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              <FolderOpen size={11} strokeWidth={1.8} />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{session.cwd}</span>
+            </button>
+          )}
           {broadcastEnabled && (
-            <span style={{ color: "#38BDF8", fontWeight: 600 }}>Мультиввод</span>
+            <span style={{ color: "var(--tvx-accent)", fontWeight: 600 }}>Мультиввод</span>
           )}
         </div>
 
@@ -406,10 +463,10 @@ function TerminalPane({
         <div
           style={{
             padding: "8px 14px",
-            background: "rgba(56, 189, 248, 0.12)",
-            borderBottom: "1px solid rgba(56, 189, 248, 0.3)",
+            background: "var(--tvx-accent-soft)",
+            borderBottom: "1px solid var(--tvx-accent-border)",
             fontSize: 12.5,
-            color: "#BAE6FD",
+            color: "var(--tvx-accent)",
           }}
         >
           Установка зашифрованного соединения с {session.routeLabel}...
@@ -420,7 +477,7 @@ function TerminalPane({
         <div
           style={{
             padding: "8px 14px",
-            background: session.status === "error" ? "rgba(239, 68, 68, 0.14)" : "rgba(24, 27, 33, 0.9)",
+            background: session.status === "error" ? "var(--tvx-danger-soft)" : "var(--tvx-elevated)",
             borderBottom: "1px solid var(--tvx-border)",
             display: "flex",
             alignItems: "center",
@@ -429,7 +486,7 @@ function TerminalPane({
             fontSize: 12.5,
           }}
         >
-          <span style={{ color: session.status === "error" ? "#FCA5A5" : "#D1D5DB" }}>
+          <span style={{ color: session.status === "error" ? "var(--tvx-danger)" : "var(--tvx-text-secondary)" }}>
             {session.status === "error" ? `Ошибка: ${session.errorMessage}` : "Сессия завершена."}
           </span>
           <div style={{ display: "flex", gap: 6 }}>
@@ -453,7 +510,7 @@ function TerminalPane({
         <div
           style={{
             padding: "6px 14px",
-            background: "#14161B",
+            background: "var(--tvx-surface)",
             borderBottom: "1px solid var(--tvx-border)",
             display: "flex",
             gap: 8,
@@ -492,14 +549,14 @@ function TerminalPane({
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
-            background: "rgba(11, 12, 14, 0.84)",
+            background: "var(--tvx-overlay)",
             padding: 16,
           }}
         >
           <Glass variant="regular" style={{ width: 400, maxWidth: "100%", borderRadius: 18, padding: 20, display: "flex", flexDirection: "column", gap: 12 }}>
             <div>
               <h3 style={{ fontSize: 16, fontWeight: 600 }}>Аутентификация: {session.title}</h3>
-              <p style={{ fontSize: 12.5, color: "#9CA3AF", marginTop: 4 }}>
+              <p style={{ fontSize: 12.5, color: "var(--tvx-muted)", marginTop: 4 }}>
                 Для этого сервера не заданы учётные данные. Введите пароль или выберите SSH-ключ из Keychain.
               </p>
             </div>
@@ -523,7 +580,7 @@ function TerminalPane({
               onValueChange={setPromptPassword}
               placeholder="Пароль или passphrase..."
             />
-            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "#D1D5DB", cursor: "pointer" }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--tvx-text-secondary)", cursor: "pointer" }}>
               <Checkbox checked={saveCredentials} onCheckedChange={setSaveCredentials} />
               <span>Сохранить в зашифрованном сейфе для этого хоста</span>
             </label>
@@ -591,16 +648,16 @@ function TerminalPane({
                   justifyContent: "space-between",
                   padding: "8px 12px",
                   borderRadius: 10,
-                  background: "rgba(9, 10, 12, 0.85)",
-                  border: "1px solid rgba(255,255,255,0.12)",
+                  background: "var(--tvx-surface)",
+                  border: "1px solid var(--tvx-border)",
                   gap: 12,
                 }}
               >
                 <div>
-                  <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12.5, color: "#34D399" }}>
+                  <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12.5, color: "var(--tvx-emerald)" }}>
                     {aiResult.command}
                   </div>
-                  <div style={{ fontSize: 12, color: "#9CA3AF", marginTop: 2 }}>{aiResult.explanation}</div>
+                  <div style={{ fontSize: 12, color: "var(--tvx-muted)", marginTop: 2 }}>{aiResult.explanation}</div>
                 </div>
                 <Button
                   size="sm"
@@ -628,24 +685,24 @@ function TerminalPane({
                 Обновить
               </Button>
             </div>
-            {pulseError && <div style={{ fontSize: 12, color: "#FCA5A5" }}>{pulseError}</div>}
+            {pulseError && <div style={{ fontSize: 12, color: "var(--tvx-danger)" }}>{pulseError}</div>}
             {pulseData && (
               <div style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: 12.5 }}>
                 <div style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span style={{ color: "#9CA3AF" }}>Загрузка CPU</span>
+                  <span style={{ color: "var(--tvx-muted)" }}>Загрузка CPU</span>
                   <span style={{ fontFamily: "var(--tvx-mono)" }}>{pulseData.cpuPercent}%</span>
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span style={{ color: "#9CA3AF" }}>ОЗУ (RAM)</span>
+                  <span style={{ color: "var(--tvx-muted)" }}>ОЗУ (RAM)</span>
                   <span style={{ fontFamily: "var(--tvx-mono)" }}>
                     {pulseData.memUsedMb} / {pulseData.memTotalMb} МБ
                   </span>
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span style={{ color: "#9CA3AF" }}>Диск ({pulseData.diskMount})</span>
+                  <span style={{ color: "var(--tvx-muted)" }}>Диск ({pulseData.diskMount})</span>
                   <span style={{ fontFamily: "var(--tvx-mono)" }}>{pulseData.diskUsedPercent}%</span>
                 </div>
-                <div style={{ fontSize: 11.5, color: "#9CA3AF" }}>Uptime: {pulseData.uptimeText}</div>
+                <div style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Uptime: {pulseData.uptimeText}</div>
                 {pulseData.containers.length > 0 && (
                   <div style={{ borderTop: "1px solid rgba(255,255,255,0.12)", paddingTop: 8 }}>
                     <div style={{ fontWeight: 600, marginBottom: 4 }}>Docker ({pulseData.containers.length})</div>
@@ -727,7 +784,7 @@ function TerminalPane({
         footer={<Button onClick={() => setShareOpen(false)}>Закрыть</Button>}
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <p style={{ fontSize: 13, color: "#9CA3AF" }}>
+          <p style={{ fontSize: 13, color: "var(--tvx-muted)" }}>
             Поделитесь живым потоком терминала с коллегой в реальном времени.
           </p>
           <div style={{ display: "flex", gap: 8 }}>
@@ -747,10 +804,12 @@ function SplitTreeRenderer({
   tabId,
   activePaneId,
   node,
+  isVisible,
 }: {
   tabId: string;
   activePaneId: string;
   node: SplitNode;
+  isVisible: boolean;
 }) {
   const sessions = useTerminvoxStore((s) => s.sessions);
   const updateSplitRatio = useTerminvoxStore((s) => s.updateSplitRatio);
@@ -759,7 +818,7 @@ function SplitTreeRenderer({
   if (node.kind === "leaf") {
     const session = sessions[node.sessionId];
     if (!session) return null;
-    return <TerminalPane tabId={tabId} paneId={node.paneId} activePaneId={activePaneId} session={session} />;
+    return <TerminalPane tabId={tabId} paneId={node.paneId} activePaneId={activePaneId} session={session} isVisible={isVisible} />;
   }
 
   const startResize = (e: React.MouseEvent) => {
@@ -797,7 +856,7 @@ function SplitTreeRenderer({
       }}
     >
       <div style={{ flex: node.ratio, display: "flex", minWidth: 0, minHeight: 0 }}>
-        <SplitTreeRenderer tabId={tabId} activePaneId={activePaneId} node={node.first} />
+        <SplitTreeRenderer tabId={tabId} activePaneId={activePaneId} node={node.first} isVisible={isVisible} />
       </div>
       <div
         role="separator"
@@ -806,13 +865,13 @@ function SplitTreeRenderer({
         style={{
           width: isVertical ? 4 : "100%",
           height: isVertical ? "100%" : 4,
-          background: "#1E2028",
+          background: "var(--tvx-border)",
           cursor: isVertical ? "col-resize" : "row-resize",
           flexShrink: 0,
         }}
       />
       <div style={{ flex: 1 - node.ratio, display: "flex", minWidth: 0, minHeight: 0 }}>
-        <SplitTreeRenderer tabId={tabId} activePaneId={activePaneId} node={node.second} />
+        <SplitTreeRenderer tabId={tabId} activePaneId={activePaneId} node={node.second} isVisible={isVisible} />
       </div>
     </div>
   );
@@ -821,6 +880,7 @@ function SplitTreeRenderer({
 export function TerminalWorkspace() {
   const tabs = useTerminvoxStore((s) => s.tabs);
   const activeTabId = useTerminvoxStore((s) => s.activeTabId);
+  const section = useTerminvoxStore((s) => s.section);
   const setActiveTab = useTerminvoxStore((s) => s.setActiveTab);
   const closeTab = useTerminvoxStore((s) => s.closeTab);
   const openLocalShell = useTerminvoxStore((s) => s.openLocalShell);
@@ -846,7 +906,7 @@ export function TerminalWorkspace() {
       >
         <div style={{ textAlign: "center", maxWidth: 460 }}>
           <h2 style={{ fontSize: 18, fontWeight: 600, marginBottom: 6 }}>Нет открытых вкладок терминала</h2>
-          <p style={{ fontSize: 13.5, color: "#9CA3AF", lineHeight: 1.5 }}>
+          <p style={{ fontSize: 13.5, color: "var(--tvx-muted)", lineHeight: 1.5 }}>
             Откройте SSH-сервер из инвентаря «Хосты» (через ⌘K) или запустите чистую локальную консоль.
           </p>
         </div>
@@ -884,7 +944,7 @@ export function TerminalWorkspace() {
         style={{
           height: 36,
           padding: "0 12px",
-          background: "#0B0C0E",
+          background: "var(--tvx-toolbar-bg)",
           borderBottom: "1px solid var(--tvx-border)",
           display: "flex",
           alignItems: "center",
@@ -904,8 +964,8 @@ export function TerminalWorkspace() {
                   gap: 6,
                   padding: "4px 8px 4px 10px",
                   borderRadius: 8,
-                  background: isActive ? "rgba(56, 189, 248, 0.16)" : "rgba(255, 255, 255, 0.04)",
-                  border: isActive ? "1px solid rgba(56, 189, 248, 0.4)" : "1px solid transparent",
+                  background: isActive ? "var(--tvx-accent-soft)" : "var(--tvx-subtle)",
+                  border: isActive ? "1px solid var(--tvx-accent-border)" : "1px solid transparent",
                   fontSize: 12,
                   flexShrink: 0,
                 }}
@@ -916,7 +976,7 @@ export function TerminalWorkspace() {
                   style={{
                     border: "none",
                     background: "transparent",
-                    color: isActive ? "#FAFAFA" : "#9CA3AF",
+                    color: isActive ? "var(--tvx-text)" : "var(--tvx-muted)",
                     fontWeight: isActive ? 600 : 400,
                     cursor: "pointer",
                     whiteSpace: "nowrap",
@@ -931,7 +991,7 @@ export function TerminalWorkspace() {
                   style={{
                     border: "none",
                     background: "transparent",
-                    color: "#9CA3AF",
+                    color: "var(--tvx-muted)",
                     cursor: "pointer",
                     fontSize: 13,
                     lineHeight: 1,
@@ -962,9 +1022,30 @@ export function TerminalWorkspace() {
         )}
       </div>
 
-      {/* Active Tab Split Canvas */}
-      <div style={{ flex: 1, minHeight: 0, display: "flex" }}>
-        <SplitTreeRenderer tabId={activeTab.id} activePaneId={activeTab.activePaneId} node={activeTab.root} />
+      {/* Keep-Alive Tab Canvases (switching tabs preserves live xterm buffers & state) */}
+      <div style={{ flex: 1, minHeight: 0, position: "relative" }}>
+        {tabs.map((tab) => {
+          const isTabActive = tab.id === activeTab.id;
+          return (
+            <div
+              key={tab.id}
+              style={{
+                position: "absolute",
+                inset: 0,
+                display: isTabActive ? "flex" : "none",
+                minWidth: 0,
+                minHeight: 0,
+              }}
+            >
+              <SplitTreeRenderer
+                tabId={tab.id}
+                activePaneId={tab.activePaneId}
+                node={tab.root}
+                isVisible={section === "shell" && isTabActive}
+              />
+            </div>
+          );
+        })}
       </div>
     </div>
   );

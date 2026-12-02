@@ -813,7 +813,7 @@ const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve
 if (isMain) {
   const port = Number.parseInt(process.env.PORT ?? "47821", 10) || 47821;
   const host = process.env.HOST ?? "127.0.0.1";
-  const gw = await createGatewayServer();
+  const gw = await createGatewayServer(process.env.TERMINVOX_DATA_DIR);
   gw.server.listen(port, host, () => {
     console.log(`[terminvox-gateway] listening on http://${host}:${port}`);
   });

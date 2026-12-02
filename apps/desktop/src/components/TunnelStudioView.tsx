@@ -59,7 +59,7 @@ export function TunnelStudioView() {
     >
       <div>
         <h2 style={{ fontSize: 17, fontWeight: 600 }}>VoxTunnel · Проброс портов (-L / -R / -D SOCKS5)</h2>
-        <p style={{ fontSize: 13, color: "#9CA3AF" }}>
+        <p style={{ fontSize: 13, color: "var(--tvx-muted)" }}>
           Туннели работают в фоне через шифрованный SSH-канал без необходимости держать открытым окно терминала.
         </p>
       </div>
@@ -78,11 +78,11 @@ export function TunnelStudioView() {
         }}
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          <label htmlFor="tun-lbl" style={{ fontSize: 11.5, color: "#9CA3AF" }}>Название</label>
+          <label htmlFor="tun-lbl" style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Название</label>
           <Input id="tun-lbl" size="sm" value={label} onValueChange={setLabel} placeholder="Postgres Primary" />
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          <label htmlFor="tun-host" style={{ fontSize: 11.5, color: "#9CA3AF" }}>SSH-хост</label>
+          <label htmlFor="tun-host" style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>SSH-хост</label>
           <Select
             id="tun-host"
             aria-label="SSH-хост туннеля"
@@ -97,7 +97,7 @@ export function TunnelStudioView() {
           />
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          <label htmlFor="tun-dir" style={{ fontSize: 11.5, color: "#9CA3AF" }}>Режим</label>
+          <label htmlFor="tun-dir" style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Режим</label>
           <Select
             id="tun-dir"
             aria-label="Режим туннеля"
@@ -112,15 +112,15 @@ export function TunnelStudioView() {
           />
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          <label htmlFor="tun-lp" style={{ fontSize: 11.5, color: "#9CA3AF" }}>Лок. порт</label>
+          <label htmlFor="tun-lp" style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Лок. порт</label>
           <Input id="tun-lp" size="sm" value={localPort} onValueChange={setLocalPort} placeholder="15432" />
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          <label htmlFor="tun-th" style={{ fontSize: 11.5, color: "#9CA3AF" }}>Цель</label>
+          <label htmlFor="tun-th" style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Цель</label>
           <Input id="tun-th" size="sm" value={targetHost} onValueChange={setTargetHost} disabled={direction === "dynamic"} />
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          <label htmlFor="tun-tp" style={{ fontSize: 11.5, color: "#9CA3AF" }}>Цел. порт</label>
+          <label htmlFor="tun-tp" style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Цел. порт</label>
           <Input id="tun-tp" size="sm" value={targetPort} onValueChange={setTargetPort} disabled={direction === "dynamic"} placeholder="5432" />
         </div>
         <Button size="sm" variant="filled" onClick={() => void handleCreate()}>
@@ -128,7 +128,7 @@ export function TunnelStudioView() {
         </Button>
       </div>
 
-      {errorMsg && <div style={{ fontSize: 12.5, color: "#FCA5A5" }}>{errorMsg}</div>}
+      {errorMsg && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{errorMsg}</div>}
 
       {/* Rules Table or Empty State */}
       {rules.length === 0 ? (
@@ -139,7 +139,7 @@ export function TunnelStudioView() {
             border: "1px dashed var(--tvx-border)",
             background: "var(--tvx-surface)",
             textAlign: "center",
-            color: "#9CA3AF",
+            color: "var(--tvx-muted)",
             fontSize: 13,
             display: "flex",
             flexDirection: "column",
@@ -169,7 +169,7 @@ export function TunnelStudioView() {
         >
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
             <thead>
-              <tr style={{ color: "#9CA3AF", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
+              <tr style={{ color: "var(--tvx-muted)", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
                 <th style={{ padding: "12px 16px", fontWeight: 500 }}>Правило</th>
                 <th style={{ padding: "12px 16px", fontWeight: 500 }}>Тип</th>
                 <th style={{ padding: "12px 16px", fontWeight: 500 }}>Маршрут</th>
@@ -182,16 +182,16 @@ export function TunnelStudioView() {
                 const live = activeTunnels.find((a) => a.ruleId === rule.id);
                 const hostLabel = hosts.find((h) => h.id === rule.hostId)?.label || rule.hostId;
                 return (
-                  <tr key={rule.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                  <tr key={rule.id} style={{ borderBottom: "1px solid var(--tvx-border-soft)" }}>
                     <td style={{ padding: "12px 16px", fontWeight: 600 }}>{rule.label}</td>
-                    <td style={{ padding: "12px 16px", fontFamily: "var(--tvx-mono)", color: "#38BDF8" }}>
+                    <td style={{ padding: "12px 16px", fontFamily: "var(--tvx-mono)", color: "var(--tvx-accent)" }}>
                       {rule.direction === "local" ? "-L Local" : rule.direction === "remote" ? "-R Remote" : "-D SOCKS5"}
                     </td>
                     <td style={{ padding: "12px 16px", fontFamily: "var(--tvx-mono)", fontSize: 12.5 }}>
                       {rule.bindAddress}:{rule.localPort} ──▶ {hostLabel}
                       {rule.direction !== "dynamic" ? ` ──▶ ${rule.targetHost}:${rule.targetPort}` : " (SOCKS5)"}
                     </td>
-                    <td style={{ padding: "12px 16px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "#9CA3AF" }}>
+                    <td style={{ padding: "12px 16px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)" }}>
                       {live ? `${live.activeConnections} conn · ${live.bytesRx + live.bytesTx} Б` : "Остановлен"}
                     </td>
                     <td style={{ padding: "12px 16px", textAlign: "right" }}>

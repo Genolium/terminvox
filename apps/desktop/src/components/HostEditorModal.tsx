@@ -159,27 +159,27 @@ export function HostEditorModal() {
       {tab === "host" ? (
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="h-label" style={{ fontSize: 12, color: "#9CA3AF" }}>Название</label>
+            <label htmlFor="h-label" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Название</label>
             <Input id="h-label" value={label} onValueChange={setLabel} placeholder="prod-app-01" />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="h-addr" style={{ fontSize: 12, color: "#9CA3AF" }}>Адрес (IP / FQDN)</label>
+            <label htmlFor="h-addr" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Адрес (IP / FQDN)</label>
             <Input id="h-addr" value={address} onValueChange={setAddress} placeholder="10.24.0.10" />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="h-port" style={{ fontSize: 12, color: "#9CA3AF" }}>Порт SSH</label>
+            <label htmlFor="h-port" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Порт SSH</label>
             <Input id="h-port" value={port} onValueChange={setPort} placeholder="22" />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="h-user" style={{ fontSize: 12, color: "#9CA3AF" }}>Пользователь (или наследуется)</label>
+            <label htmlFor="h-user" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Пользователь (или наследуется)</label>
             <Input id="h-user" value={username} onValueChange={setUsername} placeholder="deploy" />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="h-pass" style={{ fontSize: 12, color: "#9CA3AF" }}>Пароль / Passphrase</label>
+            <label htmlFor="h-pass" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Пароль / Passphrase</label>
             <Input id="h-pass" type="password" value={password} onValueChange={setPassword} placeholder="Необязательно при ключе" />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="h-group" style={{ fontSize: 12, color: "#9CA3AF" }}>Группа (наследование)</label>
+            <label htmlFor="h-group" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Группа (наследование)</label>
             <Select
               id="h-group"
               aria-label="Группа"
@@ -192,7 +192,7 @@ export function HostEditorModal() {
             />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="h-ident" style={{ fontSize: 12, color: "#9CA3AF" }}>Identity (профиль входа)</label>
+            <label htmlFor="h-ident" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Identity (профиль входа)</label>
             <Select
               id="h-ident"
               aria-label="Identity"
@@ -205,7 +205,7 @@ export function HostEditorModal() {
             />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="h-key" style={{ fontSize: 12, color: "#9CA3AF" }}>SSH-ключ из Keychain</label>
+            <label htmlFor="h-key" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>SSH-ключ из Keychain</label>
             <Select
               id="h-key"
               aria-label="SSH-ключ"
@@ -218,7 +218,7 @@ export function HostEditorModal() {
             />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="h-jump" style={{ fontSize: 12, color: "#9CA3AF" }}>Jump Host (Бастион)</label>
+            <label htmlFor="h-jump" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Jump Host (Бастион)</label>
             <Select
               id="h-jump"
               aria-label="Jump Host"
@@ -233,7 +233,7 @@ export function HostEditorModal() {
             />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="h-env" style={{ fontSize: 12, color: "#9CA3AF" }}>Контур безопасности</label>
+            <label htmlFor="h-env" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Контур безопасности</label>
             <Select
               id="h-env"
               aria-label="Контур"
@@ -247,7 +247,7 @@ export function HostEditorModal() {
             />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="h-theme" style={{ fontSize: 12, color: "#9CA3AF" }}>Цветовая тема терминала</label>
+            <label htmlFor="h-theme" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Цветовая тема терминала</label>
             <Select
               id="h-theme"
               aria-label="Тема терминала"
@@ -270,7 +270,7 @@ export function HostEditorModal() {
         </div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <label htmlFor="ssh-import-area" style={{ fontSize: 12.5, color: "#9CA3AF" }}>
+          <label htmlFor="ssh-import-area" style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>
             Вставьте содержимое `~/.ssh/config` или экспорта PuTTY `.reg`:
           </label>
           <textarea
@@ -283,14 +283,14 @@ export function HostEditorModal() {
               padding: 10,
               borderRadius: 10,
               border: "1px solid var(--tvx-border)",
-              background: "#0B0C0E",
-              color: "#F4F4F5",
+              background: "var(--tvx-bg)",
+              color: "var(--tvx-text)",
               fontFamily: "var(--tvx-mono)",
               fontSize: 12,
             }}
             placeholder={"Host prod-edge\n  HostName 10.24.0.10\n  User deploy\n  Port 2222"}
           />
-          {importResult && <div style={{ fontSize: 12.5, color: "#34D399" }}>{importResult}</div>}
+          {importResult && <div style={{ fontSize: 12.5, color: "var(--tvx-emerald)" }}>{importResult}</div>}
         </div>
       )}
     </Modal>

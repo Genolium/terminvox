@@ -6,7 +6,7 @@ import { json } from "@codemirror/lang-json";
 import { yaml } from "@codemirror/lang-yaml";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { Button, Input, Modal, Progress, Select, Switch } from "glisse";
-import { toBase64 } from "@terminvox/core";
+import { getThemeById, toBase64 } from "@terminvox/core";
 import type { SftpEntry } from "@terminvox/transport";
 import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
 
@@ -17,6 +17,9 @@ export function DualPaneSftpView() {
   const openHostSession = useTerminvoxStore((s) => s.openHostSession);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
   const sftpInitialHostId = useTerminvoxStore((s) => s.sftpInitialHostId);
+  const sftpTarget = useTerminvoxStore((s) => s.sftpTarget);
+  const appTheme = getThemeById(snapshot.defaultThemeId, snapshot.customThemes);
+  const skipAutoLoadRef = useRef<{ left?: boolean; right?: boolean }>({});
 
   const sshSessions = Object.values(sessions).filter((s) => s.kind === "ssh" && s.status === "connected");
   const savedHosts = snapshot.hosts.filter((h) => !h.deleted && h.protocol === "ssh");
@@ -100,10 +103,33 @@ export function DualPaneSftpView() {
   };
 
   useEffect(() => {
+    if (!sftpTarget) return;
+    if (sftpTarget.source === "local") {
+      if (leftSource !== "local") skipAutoLoadRef.current.left = true;
+      setLeftSource("local");
+      setLeftPath(sftpTarget.path);
+      void loadPane("left", "local", sftpTarget.path);
+    } else {
+      if (rightSource !== sftpTarget.source) skipAutoLoadRef.current.right = true;
+      setRightSource(sftpTarget.source);
+      setRightPath(sftpTarget.path);
+      void loadPane("right", sftpTarget.source, sftpTarget.path);
+    }
+  }, [sftpTarget]);
+
+  useEffect(() => {
+    if (skipAutoLoadRef.current.left) {
+      skipAutoLoadRef.current.left = false;
+      return;
+    }
     void loadPane("left", leftSource, leftPath);
   }, [leftSource]);
 
   useEffect(() => {
+    if (skipAutoLoadRef.current.right) {
+      skipAutoLoadRef.current.right = false;
+      return;
+    }
     if (rightSource) void loadPane("right", rightSource, rightPath);
   }, [rightSource]);
 
@@ -118,7 +144,7 @@ export function DualPaneSftpView() {
 
     const state = EditorState.create({
       doc: editorTarget.content,
-      extensions: [basicSetup, oneDark, ...ext],
+      extensions: appTheme.isDark ? [basicSetup, oneDark, ...ext] : [basicSetup, ...ext],
     });
     const view = new EditorView({ state, parent: editorHostRef.current });
     editorViewRef.current = view;
@@ -231,7 +257,7 @@ export function DualPaneSftpView() {
           flex: 1,
           display: "flex",
           flexDirection: "column",
-          border: dragHoverSide === side ? "1.5px dashed #38BDF8" : "1px solid var(--tvx-border)",
+          border: dragHoverSide === side ? "1.5px dashed var(--tvx-accent)" : "1px solid var(--tvx-border)",
           borderRadius: 14,
           background: "var(--tvx-surface)",
           overflow: "hidden",
@@ -296,7 +322,7 @@ export function DualPaneSftpView() {
 
         <div style={{ flex: 1, overflowY: "auto", padding: "4px 8px" }}>
           {!source ? (
-            <div style={{ padding: 28, textAlign: "center", fontSize: 13, color: "#9CA3AF", display: "flex", flexDirection: "column", gap: 10, alignItems: "center" }}>
+            <div style={{ padding: 28, textAlign: "center", fontSize: 13, color: "var(--tvx-muted)", display: "flex", flexDirection: "column", gap: 10, alignItems: "center" }}>
               <span>
                 {savedHosts.length === 0
                   ? "Нет сохранённых SSH-серверов для просмотра по SFTP."
@@ -311,7 +337,7 @@ export function DualPaneSftpView() {
           ) : (
             <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
               <thead>
-                <tr style={{ color: "#9CA3AF", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
+                <tr style={{ color: "var(--tvx-muted)", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
                   <th style={{ padding: "8px 6px", fontWeight: 500 }}>Имя</th>
                   <th style={{ padding: "8px 6px", fontWeight: 500, textAlign: "right" }}>Размер</th>
                   <th style={{ padding: "8px 6px", fontWeight: 500, textAlign: "right" }}>Права</th>
@@ -320,7 +346,7 @@ export function DualPaneSftpView() {
               </thead>
               <tbody>
                 {visible.map((entry) => (
-                  <tr key={entry.path} style={{ borderBottom: "1px solid rgba(255,255,255,0.04)" }}>
+                  <tr key={entry.path} style={{ borderBottom: "1px solid var(--tvx-border-soft)" }}>
                     <td style={{ padding: "7px 6px" }}>
                       <button
                         type="button"
@@ -334,7 +360,7 @@ export function DualPaneSftpView() {
                         style={{
                           border: "none",
                           background: "transparent",
-                          color: entry.isDirectory ? "#38BDF8" : "#F4F4F5",
+                          color: entry.isDirectory ? "var(--tvx-accent)" : "var(--tvx-text)",
                           fontWeight: entry.isDirectory ? 600 : 400,
                           cursor: "pointer",
                           textAlign: "left",
@@ -343,10 +369,10 @@ export function DualPaneSftpView() {
                         {entry.isDirectory ? `${entry.name}/` : entry.name}
                       </button>
                     </td>
-                    <td style={{ padding: "7px 6px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "#9CA3AF" }}>
+                    <td style={{ padding: "7px 6px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)" }}>
                       {entry.isDirectory ? "DIR" : `${entry.size} Б`}
                     </td>
-                    <td style={{ padding: "7px 6px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "#34D399" }}>
+                    <td style={{ padding: "7px 6px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "var(--tvx-emerald)" }}>
                       {source !== "local" ? (
                         <button
                           type="button"
@@ -357,7 +383,7 @@ export function DualPaneSftpView() {
                           style={{
                             border: "none",
                             background: "transparent",
-                            color: "#34D399",
+                            color: "var(--tvx-emerald)",
                             fontFamily: "var(--tvx-mono)",
                             cursor: "pointer",
                           }}
@@ -412,13 +438,13 @@ export function DualPaneSftpView() {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <div>
           <h2 style={{ fontSize: 16, fontWeight: 600 }}>VoxTransfer · Двухпанельный SFTP</h2>
-          <p style={{ fontSize: 12.5, color: "#9CA3AF" }}>
+          <p style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>
             Local ↔ Remote, прямой стриминг Remote ↔ Remote и Drag-and-Drop загрузка с компьютера.
           </p>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-          {statusMessage && <span style={{ fontSize: 12.5, color: "#34D399" }}>{statusMessage}</span>}
-          <span style={{ fontSize: 12.5, color: "#9CA3AF" }}>Скрытые файлы</span>
+          {statusMessage && <span style={{ fontSize: 12.5, color: "var(--tvx-emerald)" }}>{statusMessage}</span>}
+          <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Скрытые файлы</span>
           <Switch aria-label="Показывать скрытые файлы" checked={showHidden} onCheckedChange={setShowHidden} />
         </div>
       </div>
@@ -444,7 +470,7 @@ export function DualPaneSftpView() {
             <div key={tx.transferId} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
                 <span>{tx.fileName}</span>
-                <span style={{ fontFamily: "var(--tvx-mono)", color: "#34D399" }}>
+                <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-emerald)" }}>
                   {tx.bytesSent} / {tx.totalBytes} Б ({tx.status})
                 </span>
               </div>
@@ -506,11 +532,11 @@ export function DualPaneSftpView() {
               overflowY: "auto",
               padding: 12,
               borderRadius: 10,
-              background: "#0B0C0E",
+              background: "var(--tvx-bg)",
               border: "1px solid var(--tvx-border)",
               fontFamily: "var(--tvx-mono)",
               fontSize: 12,
-              color: "#D1D5DB",
+              color: "var(--tvx-text-secondary)",
               whiteSpace: "pre-wrap",
             }}
           >
@@ -545,7 +571,7 @@ export function DualPaneSftpView() {
         }
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <label htmlFor="chmod-octal" style={{ fontSize: 12.5, color: "#9CA3AF" }}>
+          <label htmlFor="chmod-octal" style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>
             Восьмеричный режим (например, 0644, 0755, 0600)
           </label>
           <Input id="chmod-octal" value={octalMode} onValueChange={setOctalMode} />

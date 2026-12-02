@@ -132,7 +132,7 @@ export function AuthOnboardingFlow() {
         position: "fixed",
         inset: 0,
         zIndex: 80,
-        background: "#0B0C0E",
+        background: "var(--tvx-bg)",
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
@@ -156,21 +156,21 @@ export function AuthOnboardingFlow() {
               <svg width="24" height="14" viewBox="0 0 22 14" fill="none" aria-hidden="true">
                 <path
                   d="M1 7C3.8 1.5 6.8 1.5 9.6 7C12.4 12.5 15.4 12.5 18.2 7C19.4 4.5 20.4 4.5 21 7"
-                  stroke="#38BDF8"
+                  stroke="var(--tvx-accent)"
                   strokeWidth="1.75"
                   strokeLinecap="round"
                 />
               </svg>
               <span style={{ fontSize: 15, fontWeight: 600 }}>Terminvox</span>
             </div>
-            <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "#9CA3AF" }}>Шаг {step} из 3</span>
+            <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "var(--tvx-muted)" }}>Шаг {step} из 3</span>
           </div>
 
           {step === 1 && (
             <>
               <div>
                 <h1 style={{ fontSize: 20, fontWeight: 600, marginBottom: 6 }}>Аккаунт синхронизации или локальный старт</h1>
-                <p style={{ fontSize: 13, color: "#9CA3AF", lineHeight: 1.5 }}>
+                <p style={{ fontSize: 13, color: "var(--tvx-muted)", lineHeight: 1.5 }}>
                   Войдите в VoxSync (Cloud или Self-Hosted) для синхронизации хостов и ключей, либо работайте автономно на одном устройстве.
                 </p>
               </div>
@@ -192,7 +192,7 @@ export function AuthOnboardingFlow() {
               <form onSubmit={handleAuthSubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {authTab === "register" && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    <label htmlFor="onb-name" style={{ fontSize: 12, color: "#D1D5DB" }}>
+                    <label htmlFor="onb-name" style={{ fontSize: 12, color: "var(--tvx-text-secondary)" }}>
                       Имя (необязательно)
                     </label>
                     <Input id="onb-name" style={{ width: "100%" }} value={displayName} onValueChange={setDisplayName} placeholder="Alex Rivera" />
@@ -200,7 +200,7 @@ export function AuthOnboardingFlow() {
                 )}
 
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  <label htmlFor="onb-email" style={{ fontSize: 12, color: "#D1D5DB" }}>
+                  <label htmlFor="onb-email" style={{ fontSize: 12, color: "var(--tvx-text-secondary)" }}>
                     Email
                   </label>
                   <Input
@@ -214,7 +214,7 @@ export function AuthOnboardingFlow() {
                 </div>
 
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  <label htmlFor="onb-pass" style={{ fontSize: 12, color: "#D1D5DB" }}>
+                  <label htmlFor="onb-pass" style={{ fontSize: 12, color: "var(--tvx-text-secondary)" }}>
                     Пароль аккаунта
                   </label>
                   <Input
@@ -229,7 +229,7 @@ export function AuthOnboardingFlow() {
 
                 {showServerField ? (
                   <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    <label htmlFor="onb-srv" style={{ fontSize: 12, color: "#D1D5DB" }}>
+                    <label htmlFor="onb-srv" style={{ fontSize: 12, color: "var(--tvx-text-secondary)" }}>
                       Сервер VoxSync (Self-Hosted / Gateway)
                     </label>
                     <Input id="onb-srv" size="sm" style={{ width: "100%" }} value={syncServerUrl} onValueChange={setSyncServerUrl} />
@@ -242,7 +242,7 @@ export function AuthOnboardingFlow() {
                       alignSelf: "flex-start",
                       border: "none",
                       background: "transparent",
-                      color: "#38BDF8",
+                      color: "var(--tvx-accent)",
                       fontSize: 12,
                       cursor: "pointer",
                       padding: 0,
@@ -253,12 +253,12 @@ export function AuthOnboardingFlow() {
                 )}
 
                 {!gatewayOnline && (
-                  <div style={{ fontSize: 12, color: "#FBBF24" }}>
+                  <div style={{ fontSize: 12, color: "var(--tvx-warning)" }}>
                     Шлюз {syncServerUrl} сейчас недоступен — для работы без сервера выберите локальный режим ниже.
                   </div>
                 )}
 
-                {error && <div style={{ fontSize: 12.5, color: "#FCA5A5" }}>{error}</div>}
+                {error && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{error}</div>}
 
                 <Button type="submit" variant="filled" loading={busy} disabled={!gatewayOnline}>
                   {authTab === "register" ? "Создать аккаунт и продолжить" : "Войти и продолжить"}
@@ -267,7 +267,7 @@ export function AuthOnboardingFlow() {
 
               <div
                 style={{
-                  borderTop: "1px solid rgba(255, 255, 255, 0.1)",
+                  borderTop: "1px solid var(--tvx-border)",
                   paddingTop: 14,
                   display: "flex",
                   flexDirection: "column",
@@ -277,7 +277,7 @@ export function AuthOnboardingFlow() {
                 <Button type="button" onClick={handleLocalStart}>
                   Работать локально без аккаунта
                 </Button>
-                <p style={{ fontSize: 11.5, color: "#9CA3AF", textAlign: "center" }}>
+                <p style={{ fontSize: 11.5, color: "var(--tvx-muted)", textAlign: "center" }}>
                   Подключить аккаунт VoxSync и облачную синхронизацию можно в любой момент в Настройках.
                 </p>
               </div>
@@ -288,14 +288,14 @@ export function AuthOnboardingFlow() {
             <>
               <div>
                 <h1 style={{ fontSize: 20, fontWeight: 600, marginBottom: 6 }}>Мастер-пароль шифрования (E2EE)</h1>
-                <p style={{ fontSize: 13, color: "#9CA3AF", lineHeight: 1.5 }}>
+                <p style={{ fontSize: 13, color: "var(--tvx-muted)", lineHeight: 1.5 }}>
                   Ключ XChaCha20-Poly1305 вычисляется только на вашем устройстве. Сервер никогда не видит пароли и приватные SSH-ключи.
                 </p>
               </div>
 
               <form onSubmit={handleVaultPasswordSubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  <label htmlFor="onb-master" style={{ fontSize: 12, color: "#D1D5DB" }}>
+                  <label htmlFor="onb-master" style={{ fontSize: 12, color: "var(--tvx-text-secondary)" }}>
                     Мастер-пароль сейфа
                   </label>
                   <Input
@@ -319,18 +319,18 @@ export function AuthOnboardingFlow() {
                         background:
                           strengthScore >= lvl
                             ? strengthScore <= 1
-                              ? "#EF4444"
+                              ? "var(--tvx-danger)"
                               : strengthScore <= 2
-                                ? "#F59E0B"
-                                : "#10B981"
-                            : "#23262E",
+                                ? "var(--tvx-warning)"
+                                : "var(--tvx-emerald)"
+                            : "var(--tvx-border)",
                       }}
                     />
                   ))}
                 </div>
 
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  <label htmlFor="onb-master-confirm" style={{ fontSize: 12, color: "#D1D5DB" }}>
+                  <label htmlFor="onb-master-confirm" style={{ fontSize: 12, color: "var(--tvx-text-secondary)" }}>
                     Повторите мастер-пароль
                   </label>
                   <Input
@@ -343,7 +343,7 @@ export function AuthOnboardingFlow() {
                   />
                 </div>
 
-                {error && <div style={{ fontSize: 12.5, color: "#FCA5A5" }}>{error}</div>}
+                {error && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{error}</div>}
 
                 <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginTop: 4 }}>
                   <Button type="button" onClick={() => setStep(1)}>
@@ -375,7 +375,7 @@ export function AuthOnboardingFlow() {
             <>
               <div>
                 <h1 style={{ fontSize: 20, fontWeight: 600, marginBottom: 6 }}>Сейф готов к работе</h1>
-                <p style={{ fontSize: 13, color: "#9CA3AF", lineHeight: 1.5 }}>
+                <p style={{ fontSize: 13, color: "var(--tvx-muted)", lineHeight: 1.5 }}>
                   Откроется чистый список серверов. Вы можете сразу перенести хосты из локального конфига OpenSSH или начать с нуля.
                 </p>
               </div>
@@ -385,8 +385,8 @@ export function AuthOnboardingFlow() {
                   style={{
                     padding: 14,
                     borderRadius: 12,
-                    border: "1px solid rgba(56, 189, 248, 0.35)",
-                    background: "rgba(56, 189, 248, 0.08)",
+                    border: "1px solid var(--tvx-accent-border)",
+                    background: "var(--tvx-accent-soft)",
                     display: "flex",
                     flexDirection: "column",
                     gap: 8,
@@ -395,7 +395,7 @@ export function AuthOnboardingFlow() {
                   <div style={{ fontSize: 13.5, fontWeight: 600 }}>
                     Найден конфиг {discoveredSshPath}
                   </div>
-                  <div style={{ fontSize: 12.5, color: "#D1D5DB" }}>
+                  <div style={{ fontSize: 12.5, color: "var(--tvx-text-secondary)" }}>
                     Обнаружено серверов: {discoveredHosts.length}
                     {discoveredTunnels.length > 0 ? `, туннелей: ${discoveredTunnels.length}` : ""}.
                   </div>
@@ -412,14 +412,14 @@ export function AuthOnboardingFlow() {
                     border: "1px solid var(--tvx-border)",
                     background: "var(--tvx-surface)",
                     fontSize: 12.5,
-                    color: "#9CA3AF",
+                    color: "var(--tvx-muted)",
                   }}
                 >
                   Конфигурация `~/.ssh/config` пуста или не найдена. Добавить первый сервер или импортировать PuTTY/OpenSSH можно на экране «Хосты».
                 </div>
               )}
 
-              {error && <div style={{ fontSize: 12.5, color: "#FCA5A5" }}>{error}</div>}
+              {error && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{error}</div>}
 
               <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
                 <Button type="button" onClick={() => setStep(2)}>

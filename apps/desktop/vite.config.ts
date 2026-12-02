@@ -12,12 +12,20 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        manualChunks: {
-          xterm: ["@xterm/xterm", "@xterm/addon-fit", "@xterm/addon-search", "@xterm/addon-web-links", "@xterm/addon-webgl"],
-          codemirror_core: ["codemirror", "@codemirror/state", "@codemirror/view", "@codemirror/commands"],
-          codemirror_langs: ["@codemirror/language", "@codemirror/theme-one-dark", "@codemirror/lang-javascript", "@codemirror/lang-json", "@codemirror/lang-yaml"],
-          glisse: ["glisse"],
-          crypto_core: ["@terminvox/core", "@noble/ciphers", "@noble/curves", "@noble/hashes", "zod"],
+        manualChunks(id) {
+          const normalized = id.replace(/\\/g, "/");
+          if (normalized.includes("@xterm")) return "xterm";
+          if (normalized.includes("@lezer/")) return "lezer";
+          if (normalized.includes("@codemirror/") || normalized.includes("/codemirror/")) return "codemirror";
+          if (normalized.includes("/node_modules/glisse/")) return "glisse";
+          if (
+            normalized.includes("/packages/core/") ||
+            normalized.includes("@noble/") ||
+            normalized.includes("/node_modules/zod/")
+          ) {
+            return "crypto_core";
+          }
+          return undefined;
         },
       },
     },

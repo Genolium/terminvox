@@ -32,7 +32,7 @@ export function VaultGate() {
         position: "fixed",
         inset: 0,
         zIndex: 80,
-        background: "#0B0C0E",
+        background: "var(--tvx-bg)",
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
@@ -55,27 +55,27 @@ export function VaultGate() {
               <svg width="20" height="12" viewBox="0 0 22 14" fill="none" aria-hidden="true">
                 <path
                   d="M1 7C3.8 1.5 6.8 1.5 9.6 7C12.4 12.5 15.4 12.5 18.2 7C19.4 4.5 20.4 4.5 21 7"
-                  stroke="#38BDF8"
+                  stroke="var(--tvx-accent)"
                   strokeWidth="1.75"
                   strokeLinecap="round"
                 />
               </svg>
               <span style={{ fontSize: 13.5, fontWeight: 600 }}>Terminvox</span>
             </div>
-            <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "#9CA3AF" }}>
+            <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-muted)" }}>
               {authUser ? authUser.email : "Локальный сейф"}
             </span>
           </div>
 
           <div>
             <h1 style={{ fontSize: 20, fontWeight: 600, marginBottom: 6 }}>Сейф заблокирован</h1>
-            <p style={{ fontSize: 13, color: "#9CA3AF", lineHeight: 1.5 }}>
+            <p style={{ fontSize: 13, color: "var(--tvx-muted)", lineHeight: 1.5 }}>
               Введите мастер-пароль для расшифровки хостов, ключей и паролей (Scrypt + XChaCha20-Poly1305).
             </p>
           </div>
 
           <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <label htmlFor="vault-master-pw" style={{ fontSize: 12.5, color: "#D1D5DB" }}>
+            <label htmlFor="vault-master-pw" style={{ fontSize: 12.5, color: "var(--tvx-text-secondary)" }}>
               Мастер-пароль
             </label>
             <Input
@@ -86,7 +86,7 @@ export function VaultGate() {
               onValueChange={setPassword}
               placeholder="Введите мастер-пароль..."
             />
-            {error && <div style={{ fontSize: 12.5, color: "#FCA5A5" }}>{error}</div>}
+            {error && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{error}</div>}
             <div style={{ display: "flex", gap: 8, justifyContent: "space-between", marginTop: 4 }}>
               <Button type="button" destructive onClick={() => setConfirmResetOpen(true)}>
                 Сбросить / Выйти

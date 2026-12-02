@@ -62,6 +62,8 @@ export interface LiveSession {
   themeId: string;
   status: "connecting" | "connected" | "awaiting-credentials" | "closed" | "error";
   rttMs?: number;
+  cwd?: string;
+  osHint?: string;
   routeLabel: string;
   fingerprintSha256?: string;
   errorMessage?: string;
@@ -117,7 +119,60 @@ export function createEmptySnapshot(): VaultSnapshot {
 
 export const backend = createTransportBackend();
 
+const MAX_SESSION_BUFFER_CHARS = 256_000;
 const dataListeners = new Map<string, Set<(chunk: string) => void>>();
+const sessionBuffers = new Map<string, string>();
+
+export function getSessionBuffer(sessionId: string): string {
+  return sessionBuffers.get(sessionId) ?? "";
+}
+
+function appendSessionBuffer(sessionId: string, chunk: string): void {
+  if (!chunk) return;
+  const prev = sessionBuffers.get(sessionId) ?? "";
+  let next = prev + chunk;
+  if (next.length > MAX_SESSION_BUFFER_CHARS) {
+    next = next.slice(next.length - MAX_SESSION_BUFFER_CHARS);
+  }
+  sessionBuffers.set(sessionId, next);
+}
+
+function clearSessionBuffer(sessionId: string): void {
+  sessionBuffers.delete(sessionId);
+}
+
+function emitBufferedChunkToListeners(sessionId: string, chunk: string): void {
+  appendSessionBuffer(sessionId, chunk);
+  const subs = dataListeners.get(sessionId);
+  if (subs) {
+    for (const cb of subs) cb(chunk);
+  }
+}
+
+export function extractCwdFromTerminalData(chunk: string): string | null {
+  let latest: string | null = null;
+  const osc7 = /\x1b\]7;file:\/\/[^/\x07\x1b]*\/([^\x07\x1b]+)(?:\x07|\x1b\\)/g;
+  for (const m of chunk.matchAll(osc7)) {
+    const raw = m[1];
+    try {
+      const decoded = decodeURIComponent(raw);
+      if (/^[A-Za-z]:/.test(decoded)) {
+        latest = decoded.replace(/\//g, "\\");
+      } else {
+        latest = decoded.startsWith("/") ? decoded : `/${decoded}`;
+      }
+    } catch {
+      latest = raw.startsWith("/") ? raw : `/${raw}`;
+    }
+  }
+  if (latest) return latest;
+
+  const oscTitle = /\x1b\][02];[^:\x07\x1b]+:\s*(~[^\x07\x1b]*|\/[^\x07\x1b]*)(?:\x07|\x1b\\)/g;
+  for (const m of chunk.matchAll(oscTitle)) {
+    if (m[1]?.trim()) latest = m[1].trim();
+  }
+  return latest;
+}
 
 export function subscribeSessionData(sessionId: string, cb: (chunk: string) => void): () => void {
   const set = dataListeners.get(sessionId) ?? new Set();
@@ -244,6 +299,7 @@ export interface TerminvoxState {
   settingsOpen: boolean;
   settingsTab: SettingsTab;
   sftpInitialHostId: string | null;
+  sftpTarget: { source: string; path: string; nonce: number } | null;
 
   hasEncryptedVaultOnDisk: boolean;
   masterKey: Uint8Array | null;
@@ -278,6 +334,7 @@ export interface TerminvoxState {
   openSettings: (tab?: SettingsTab) => void;
   closeSettings: () => void;
   openHostInSftp: (hostId: string) => Promise<void>;
+  openLocationInSftp: (sessionId: string) => void;
 
   registerAccount: (email: string, password: string, displayName?: string) => Promise<void>;
   loginAccount: (email: string, password: string) => Promise<void>;
@@ -368,6 +425,20 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     eventUnsubscribed = true;
     backend.onEvent((ev: TerminalServerEvent) => {
       if (ev.type === "data") {
+        appendSessionBuffer(ev.sessionId, ev.data);
+        const nextCwd = extractCwdFromTerminalData(ev.data);
+        if (nextCwd) {
+          set((s) => {
+            const cur = s.sessions[ev.sessionId];
+            if (!cur || cur.cwd === nextCwd) return s;
+            return {
+              sessions: {
+                ...s.sessions,
+                [ev.sessionId]: { ...cur, cwd: nextCwd },
+              },
+            };
+          });
+        }
         const subs = dataListeners.get(ev.sessionId);
         if (subs) {
           for (const cb of subs) cb(ev.data);
@@ -540,6 +611,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     settingsOpen: false,
     settingsTab: "account",
     sftpInitialHostId: null,
+    sftpTarget: null,
 
     hasEncryptedVaultOnDisk: false,
     masterKey: null,
@@ -674,6 +746,17 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
 
     openHostInSftp: async (hostId) => {
       set({ sftpInitialHostId: hostId, section: "sftp" });
+    },
+
+    openLocationInSftp: (sessionId) => {
+      const sess = get().sessions[sessionId];
+      if (!sess) return;
+      const source = sess.kind === "local" ? "local" : sess.id;
+      const targetPath = sess.cwd && sess.cwd !== "~" ? sess.cwd : sess.kind === "local" ? "" : ".";
+      set({
+        sftpTarget: { source, path: targetPath, nonce: Date.now() },
+        section: "sftp",
+      });
     },
 
     registerAccount: async (email, password, displayName) => {
@@ -862,6 +945,9 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const key = get().masterKey;
       if (!key) return;
       zeroizeBytes(key);
+      for (const sid of Object.keys(get().sessions)) {
+        clearSessionBuffer(sid);
+      }
       set({
         masterKey: null,
         snapshot: createEmptySnapshot(),
@@ -873,6 +959,9 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
 
     resetLocalVault: async () => {
       zeroizeBytes(get().masterKey);
+      for (const sid of Object.keys(get().sessions)) {
+        clearSessionBuffer(sid);
+      }
       try {
         await backend.deleteEncryptedVault();
       } catch {
@@ -1106,6 +1195,16 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
 
     setDefaultTheme: async (themeId) => {
       const snap = get().snapshot;
+      set((s) => {
+        const nextSessions: Record<string, LiveSession> = {};
+        for (const [sid, sess] of Object.entries(s.sessions)) {
+          nextSessions[sid] = { ...sess, themeId };
+        }
+        return {
+          snapshot: { ...snap, defaultThemeId: themeId },
+          sessions: nextSessions,
+        };
+      });
       await get().persistSnapshot({ ...snap, defaultThemeId: themeId });
     },
 
@@ -1123,6 +1222,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         themeId: defaultThemeId,
         status: "connecting",
         rttMs: 0,
+        cwd: "",
         routeLabel: "Локальный хост (PTY / Shell)",
       };
 
@@ -1132,11 +1232,19 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       });
 
       try {
-        await backend.openLocalShell({ sessionId, shell });
+        const info = await backend.openLocalShell({ sessionId, shell });
+        if ((sessionBuffers.get(sessionId)?.length ?? 0) === 0 && info.initialBuffer) {
+          emitBufferedChunkToListeners(sessionId, info.initialBuffer);
+        }
         set((s) => ({
           sessions: {
             ...s.sessions,
-            [sessionId]: { ...s.sessions[sessionId], status: "connected" },
+            [sessionId]: {
+              ...s.sessions[sessionId],
+              status: "connected",
+              cwd: info.cwd || s.sessions[sessionId]?.cwd,
+              osHint: info.osHint,
+            },
           },
         }));
       } catch (err) {
@@ -1178,6 +1286,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         environment: host.environment,
         themeId: eff.themeId,
         status: hasAnyAuth ? "connecting" : "awaiting-credentials",
+        cwd: "~",
         routeLabel: jumpLabel
           ? `Локальный ПК -> ${jumpLabel} -> ${host.address}:${host.port}`
           : `${host.address}:${host.port}`,
@@ -1202,6 +1311,9 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           passphrase: effectivePassphrase,
         });
         const info = await backend.openSsh({ sessionId, host: sshHost, cols: 120, rows: 34 });
+        if ((sessionBuffers.get(sessionId)?.length ?? 0) === 0 && info.initialBuffer) {
+          emitBufferedChunkToListeners(sessionId, info.initialBuffer);
+        }
 
         if (info.fingerprintSha256 && (!known || opts?.trustCurrentKey)) {
           const now = Date.now();
@@ -1238,6 +1350,8 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
               ...s.sessions[sessionId],
               status: "connected",
               rttMs: info.rttMs,
+              cwd: info.cwd ?? s.sessions[sessionId]?.cwd,
+              osHint: info.osHint,
               fingerprintSha256: info.fingerprintSha256,
             },
           },
@@ -1304,6 +1418,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       if (!oldSession) return;
 
       await backend.closeSession(oldSession.id).catch(() => {});
+      clearSessionBuffer(oldSession.id);
       if (oldSession.kind === "local") {
         await get().openLocalShell(oldSession.shellProfile ?? "auto", { targetPaneId: paneId });
       } else if (oldSession.hostConfig) {
@@ -1356,6 +1471,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const leaves = collectLeafPanes(tab.root);
       for (const leaf of leaves) {
         await backend.closeSession(leaf.sessionId).catch(() => {});
+        clearSessionBuffer(leaf.sessionId);
       }
       set((s) => {
         const nextTabs = s.tabs.filter((t) => t.id !== tabId);
@@ -1392,6 +1508,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const target = leaves.find((p) => p.paneId === paneId);
       if (target) {
         await backend.closeSession(target.sessionId).catch(() => {});
+        clearSessionBuffer(target.sessionId);
       }
 
       const nextRoot = removeTreePane(tab.root, paneId);
@@ -1455,14 +1572,16 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       }
     },
 
-    setSessionTheme: (sessionId, themeId) =>
+    setSessionTheme: (sessionId, themeId) => {
       set((s) => {
         const cur = s.sessions[sessionId];
         if (!cur) return s;
         return {
           sessions: { ...s.sessions, [sessionId]: { ...cur, themeId } },
         };
-      }),
+      });
+      void get().setDefaultTheme(themeId);
+    },
 
     toggleTunnel: async (rule) => {
       const active = get().activeTunnels.find((t) => t.ruleId === rule.id);

@@ -1,11 +1,13 @@
-import { lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { getThemeById } from "@terminvox/core";
 import { AuthOnboardingFlow } from "./components/AuthOnboardingFlow";
 import { CommandPalette } from "./components/CommandPalette";
 import { DynamicVoxCapsule } from "./components/DynamicVoxCapsule";
 import { HostEditorModal } from "./components/HostEditorModal";
 import { HostsVaultView } from "./components/HostsVaultView";
 import { VaultGate } from "./components/VaultGate";
-import { useTerminvoxStore } from "./store/useTerminvoxStore";
+import { collectLeafPanes, useTerminvoxStore, type AppSection } from "./store/useTerminvoxStore";
+import { applyAppTheme } from "./styles/themeEngine";
 
 const DualPaneSftpView = lazy(() => import("./components/DualPaneSftpView").then((m) => ({ default: m.DualPaneSftpView })));
 const KeychainSecurityView = lazy(() =>
@@ -36,7 +38,7 @@ function ViewFallback() {
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
-        color: "#9CA3AF",
+        color: "var(--tvx-muted)",
         fontSize: 13,
       }}
     >
@@ -53,10 +55,43 @@ export function App() {
   const autoLockMinutes = useTerminvoxStore((s) => s.autoLockMinutes);
   const masterKey = useTerminvoxStore((s) => s.masterKey);
   const lockVault = useTerminvoxStore((s) => s.lockVault);
+  const defaultThemeId = useTerminvoxStore((s) => s.snapshot.defaultThemeId);
+  const customThemes = useTerminvoxStore((s) => s.snapshot.customThemes);
+  const tabs = useTerminvoxStore((s) => s.tabs);
+  const activeTabId = useTerminvoxStore((s) => s.activeTabId);
+  const sessions = useTerminvoxStore((s) => s.sessions);
+
+  const [mountedSections, setMountedSections] = useState<Set<AppSection>>(() => new Set(["hosts"]));
 
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  // Keep previously opened sections & terminal workspace mounted across navigation switches
+  useEffect(() => {
+    setMountedSections((prev) => {
+      const needShell = tabs.length > 0 && !prev.has("shell");
+      const needCur = !prev.has(section);
+      if (!needShell && !needCur) return prev;
+      const next = new Set(prev);
+      next.add(section);
+      if (tabs.length > 0) next.add("shell");
+      return next;
+    });
+  }, [section, tabs.length]);
+
+  // Apply selected terminal/default theme globally across the entire app shell
+  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
+  const focusedLeaf = activeTab
+    ? collectLeafPanes(activeTab.root).find((l) => l.paneId === activeTab.activePaneId) ??
+      collectLeafPanes(activeTab.root)[0]
+    : undefined;
+  const activeSessionThemeId = focusedLeaf ? sessions[focusedLeaf.sessionId]?.themeId : undefined;
+  const resolvedThemeId = section === "shell" && activeSessionThemeId ? activeSessionThemeId : defaultThemeId;
+
+  useEffect(() => {
+    applyAppTheme(getThemeById(resolvedThemeId, customThemes));
+  }, [resolvedThemeId, customThemes]);
 
   // Idle auto-lock timer when encrypted vault is unlocked
   useEffect(() => {
@@ -96,14 +131,14 @@ export function App() {
           alignItems: "center",
           justifyContent: "center",
           gap: 10,
-          color: "#9CA3AF",
+          color: "var(--tvx-muted)",
           fontSize: 13.5,
         }}
       >
         <svg width="24" height="14" viewBox="0 0 22 14" fill="none" aria-hidden="true">
           <path
             d="M1 7C3.8 1.5 6.8 1.5 9.6 7C12.4 12.5 15.4 12.5 18.2 7C19.4 4.5 20.4 4.5 21 7"
-            stroke="#38BDF8"
+            stroke="var(--tvx-accent)"
             strokeWidth="1.75"
             strokeLinecap="round"
           />
@@ -118,15 +153,47 @@ export function App() {
       {lifecycle === "ready" && (
         <>
           <DynamicVoxCapsule />
-          <main data-glisse-backdrop="" style={{ width: "100%", height: "100%" }}>
-            <Suspense fallback={<ViewFallback />}>
-              {section === "hosts" && <HostsVaultView />}
-              {section === "shell" && <TerminalWorkspace />}
-              {section === "sftp" && <DualPaneSftpView />}
-              {section === "tunnels" && <TunnelStudioView />}
-              {section === "keychain" && <KeychainSecurityView />}
-              {section === "snippets" && <SnippetsMultiExecView />}
-            </Suspense>
+          <main data-glisse-backdrop="" style={{ position: "relative", width: "100%", height: "100%" }}>
+            {mountedSections.has("hosts") && (
+              <div style={{ width: "100%", height: "100%", display: section === "hosts" ? "block" : "none" }}>
+                <HostsVaultView />
+              </div>
+            )}
+            {mountedSections.has("shell") && (
+              <div style={{ width: "100%", height: "100%", display: section === "shell" ? "block" : "none" }}>
+                <Suspense fallback={<ViewFallback />}>
+                  <TerminalWorkspace />
+                </Suspense>
+              </div>
+            )}
+            {mountedSections.has("sftp") && (
+              <div style={{ width: "100%", height: "100%", display: section === "sftp" ? "block" : "none" }}>
+                <Suspense fallback={<ViewFallback />}>
+                  <DualPaneSftpView />
+                </Suspense>
+              </div>
+            )}
+            {mountedSections.has("tunnels") && (
+              <div style={{ width: "100%", height: "100%", display: section === "tunnels" ? "block" : "none" }}>
+                <Suspense fallback={<ViewFallback />}>
+                  <TunnelStudioView />
+                </Suspense>
+              </div>
+            )}
+            {mountedSections.has("keychain") && (
+              <div style={{ width: "100%", height: "100%", display: section === "keychain" ? "block" : "none" }}>
+                <Suspense fallback={<ViewFallback />}>
+                  <KeychainSecurityView />
+                </Suspense>
+              </div>
+            )}
+            {mountedSections.has("snippets") && (
+              <div style={{ width: "100%", height: "100%", display: section === "snippets" ? "block" : "none" }}>
+                <Suspense fallback={<ViewFallback />}>
+                  <SnippetsMultiExecView />
+                </Suspense>
+              </div>
+            )}
           </main>
           <CommandPalette />
           <HostEditorModal />
