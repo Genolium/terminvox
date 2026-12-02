@@ -1,0 +1,579 @@
+import { useMemo, useState } from "react";
+import { Button, Input, Modal, SearchField, SegmentedControl, Select, Switch } from "glisse";
+import { parseItermColorsXml, TERMIUS_THEMES, type HostConfig, type TerminalTheme } from "@terminvox/core";
+import { useTerminvoxStore, type SettingsTab } from "../store/useTerminvoxStore";
+
+export function SettingsAccountModal() {
+  const settingsOpen = useTerminvoxStore((s) => s.settingsOpen);
+  const settingsTab = useTerminvoxStore((s) => s.settingsTab);
+  const openSettings = useTerminvoxStore((s) => s.openSettings);
+  const closeSettings = useTerminvoxStore((s) => s.closeSettings);
+
+  const authUser = useTerminvoxStore((s) => s.authUser);
+  const authDevices = useTerminvoxStore((s) => s.authDevices);
+  const auditLogs = useTerminvoxStore((s) => s.auditLogs);
+  const refreshAuditLogs = useTerminvoxStore((s) => s.refreshAuditLogs);
+  const registerAccount = useTerminvoxStore((s) => s.registerAccount);
+  const loginAccount = useTerminvoxStore((s) => s.loginAccount);
+  const logoutAccount = useTerminvoxStore((s) => s.logoutAccount);
+
+  const syncServerUrl = useTerminvoxStore((s) => s.syncServerUrl);
+  const setSyncServerUrl = useTerminvoxStore((s) => s.setSyncServerUrl);
+  const syncNow = useTerminvoxStore((s) => s.syncNow);
+  const syncStatus = useTerminvoxStore((s) => s.syncStatus);
+  const gatewayOnline = useTerminvoxStore((s) => s.gatewayOnline);
+
+  const masterKey = useTerminvoxStore((s) => s.masterKey);
+  const initializeVaultWithPassword = useTerminvoxStore((s) => s.initializeVaultWithPassword);
+  const resetLocalVault = useTerminvoxStore((s) => s.resetLocalVault);
+  const autoLockMinutes = useTerminvoxStore((s) => s.autoLockMinutes);
+  const setAutoLockMinutes = useTerminvoxStore((s) => s.setAutoLockMinutes);
+
+  const snapshot = useTerminvoxStore((s) => s.snapshot);
+  const persistSnapshot = useTerminvoxStore((s) => s.persistSnapshot);
+  const setDefaultTheme = useTerminvoxStore((s) => s.setDefaultTheme);
+  const addCustomTheme = useTerminvoxStore((s) => s.addCustomTheme);
+  const terminalFontSize = useTerminvoxStore((s) => s.terminalFontSize);
+  const setTerminalFontSize = useTerminvoxStore((s) => s.setTerminalFontSize);
+  const cursorBlink = useTerminvoxStore((s) => s.cursorBlink);
+  const setCursorBlink = useTerminvoxStore((s) => s.setCursorBlink);
+
+  const voxAiConfig = useTerminvoxStore((s) => s.voxAiConfig);
+  const setVoxAiConfig = useTerminvoxStore((s) => s.setVoxAiConfig);
+
+  // Account auth sub-form when local
+  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const [email, setEmail] = useState("");
+  const [pass, setPass] = useState("");
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  // Security password form
+  const [newMasterPw, setNewMasterPw] = useState("");
+  const [confirmReset, setConfirmReset] = useState(false);
+
+  // Theme search + iTerm2 import
+  const [themeQuery, setThemeQuery] = useState("");
+  const [itermName, setItermName] = useState("");
+  const [itermXml, setItermXml] = useState("");
+
+  // Cloud JSON import
+  const [cloudJson, setCloudJson] = useState("");
+  const [cloudMsg, setCloudMsg] = useState<string | null>(null);
+
+  const allThemes: TerminalTheme[] = useMemo(
+    () => [...snapshot.customThemes, ...TERMIUS_THEMES],
+    [snapshot.customThemes]
+  );
+
+  const filteredThemes = useMemo(() => {
+    const q = themeQuery.trim().toLowerCase();
+    if (!q) return allThemes;
+    return allThemes.filter((t) => t.name.toLowerCase().includes(q) || t.category.includes(q));
+  }, [allThemes, themeQuery]);
+
+  const handleAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    setBusy(true);
+    try {
+      if (authMode === "register") {
+        await registerAccount(email.trim(), pass);
+        setFeedback("Аккаунт создан и подключён.");
+      } else {
+        await loginAccount(email.trim(), pass);
+        setFeedback("Вход выполнен.");
+      }
+      setPass("");
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "Ошибка входа");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportBackup = () => {
+    const data = JSON.stringify(snapshot, null, 2);
+    const blob = new Blob([data], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `terminvox-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportCloudInventory = async () => {
+    setCloudMsg(null);
+    if (!cloudJson.trim()) return;
+    try {
+      const parsed = JSON.parse(cloudJson) as Record<string, unknown>;
+      const now = Date.now();
+      const imported: HostConfig[] = [];
+
+      // Tailscale `tailscale status --json` format
+      if (parsed.Peer && typeof parsed.Peer === "object") {
+        for (const peer of Object.values(parsed.Peer as Record<string, Record<string, unknown>>)) {
+          const ips = Array.isArray(peer.TailscaleIPs) ? (peer.TailscaleIPs as string[]) : [];
+          const dns = typeof peer.DNSName === "string" ? peer.DNSName.replace(/\.$/, "") : "";
+          const hostName = typeof peer.HostName === "string" ? peer.HostName : dns;
+          if (ips[0] || dns) {
+            imported.push({
+              id: `host_${crypto.randomUUID().slice(0, 8)}`,
+              vaultId: snapshot.vaults[0].id,
+              groupId: null,
+              label: hostName || ips[0],
+              address: ips[0] || dns,
+              port: 22,
+              protocol: "ssh",
+              environment: "dev",
+              osHint: typeof peer.OS === "string" ? peer.OS : undefined,
+              tags: ["tailscale"],
+              notes: dns ? `Tailscale: ${dns}` : "",
+              legacyKex: false,
+              agentForwarding: false,
+              keepAliveSec: 15,
+              updatedAt: now,
+              hlc: `${now}:0:desktop`,
+            });
+          }
+        }
+      }
+
+      // Generic array (AWS / DigitalOcean / Hetzner instances)
+      const list = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed.servers)
+          ? parsed.servers
+          : Array.isArray(parsed.droplets)
+            ? parsed.droplets
+            : Array.isArray(parsed.Reservations)
+              ? (parsed.Reservations as Array<{ Instances?: unknown[] }>).flatMap((r) => r.Instances ?? [])
+              : [];
+
+      for (const rawItem of list as Array<Record<string, unknown>>) {
+        const ip =
+          (typeof rawItem.PublicIpAddress === "string" && rawItem.PublicIpAddress) ||
+          (typeof rawItem.PrivateIpAddress === "string" && rawItem.PrivateIpAddress) ||
+          (typeof rawItem.ip === "string" && rawItem.ip) ||
+          (typeof rawItem.address === "string" && rawItem.address) ||
+          "";
+        const label =
+          (typeof rawItem.name === "string" && rawItem.name) ||
+          (typeof rawItem.InstanceId === "string" && rawItem.InstanceId) ||
+          ip;
+        if (ip) {
+          imported.push({
+            id: `host_${crypto.randomUUID().slice(0, 8)}`,
+            vaultId: snapshot.vaults[0].id,
+            groupId: null,
+            label: String(label),
+            address: ip,
+            port: 22,
+            protocol: "ssh",
+            environment: "prod",
+            tags: ["cloud-import"],
+            notes: "",
+            legacyKex: false,
+            agentForwarding: false,
+            keepAliveSec: 15,
+            updatedAt: now,
+            hlc: `${now}:0:desktop`,
+          });
+        }
+      }
+
+      if (imported.length === 0) {
+        setCloudMsg("Не найдено хостов в JSON (поддерживается Tailscale status --json, AWS EC2, Hetzner, DigitalOcean).");
+        return;
+      }
+
+      await persistSnapshot({ ...snapshot, hosts: [...imported, ...snapshot.hosts] });
+      setCloudMsg(`Импортировано облачных хостов: ${imported.length}`);
+      setCloudJson("");
+    } catch {
+      setCloudMsg("Некорректный JSON.");
+    }
+  };
+
+  return (
+    <Modal
+      open={settingsOpen}
+      onOpenChange={(o) => {
+        if (!o) closeSettings();
+      }}
+      title="Профиль, VoxSync и Настройки"
+      size="lg"
+      style={{ width: 680, maxWidth: "calc(100vw - 32px)" }}
+      footer={<Button onClick={closeSettings}>Готово</Button>}
+    >
+      <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+        <SegmentedControl
+          aria-label="Разделы настроек"
+          size="sm"
+          value={settingsTab}
+          onValueChange={(v) => openSettings(v as SettingsTab)}
+          items={[
+            { value: "account", label: "Аккаунт" },
+            { value: "security", label: "Безопасность" },
+            { value: "themes", label: `Темы (${allThemes.length})` },
+            { value: "ai", label: "VoxAI" },
+          ]}
+        />
+
+        {feedback && <div style={{ fontSize: 12.5, color: "#34D399" }}>{feedback}</div>}
+
+        {settingsTab === "account" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <label htmlFor="set-sync-url" style={{ fontSize: 12, color: "#9CA3AF" }}>
+                URL сервера VoxSync (Cloud или Self-Hosted Docker)
+              </label>
+              <Input id="set-sync-url" size="sm" value={syncServerUrl} onValueChange={setSyncServerUrl} />
+            </div>
+
+            {authUser ? (
+              <div
+                style={{
+                  padding: 14,
+                  borderRadius: 12,
+                  border: "1px solid var(--tvx-border)",
+                  background: "var(--tvx-surface)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 14 }}>{authUser.displayName}</div>
+                    <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "#9CA3AF" }}>{authUser.email}</div>
+                  </div>
+                  <Button size="sm" onClick={() => void logoutAccount()}>
+                    Выйти
+                  </Button>
+                </div>
+
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12.5 }}>
+                  <span style={{ color: "#9CA3AF" }}>{syncStatus}</span>
+                  <Button size="sm" variant="filled" onClick={() => void syncNow()}>
+                    Синхронизировать E2EE
+                  </Button>
+                </div>
+
+                {authDevices.length > 0 && (
+                  <div style={{ borderTop: "1px solid var(--tvx-border)", paddingTop: 8 }}>
+                    <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Активные устройства ({authDevices.length})</div>
+                    {authDevices.slice(0, 4).map((d) => (
+                      <div key={d.tokenPrefix} style={{ fontSize: 12, color: "#D1D5DB", display: "flex", justifyContent: "space-between" }}>
+                        <span>{d.deviceName}{d.current ? " (текущее)" : ""}</span>
+                        <span style={{ fontFamily: "var(--tvx-mono)", color: "#9CA3AF" }}>{d.tokenPrefix}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <form
+                onSubmit={handleAuth}
+                style={{
+                  padding: 14,
+                  borderRadius: 12,
+                  border: "1px solid var(--tvx-border)",
+                  background: "var(--tvx-surface)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <span style={{ fontSize: 13.5, fontWeight: 600 }}>Подключить аккаунт VoxSync</span>
+                  <SegmentedControl
+                    aria-label="Вход или регистрация"
+                    size="sm"
+                    value={authMode}
+                    onValueChange={(v) => setAuthMode(v as "login" | "register")}
+                    items={[
+                      { value: "login", label: "Вход" },
+                      { value: "register", label: "Регистрация" },
+                    ]}
+                  />
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto", gap: 8, alignItems: "end" }}>
+                  <Input
+                    aria-label="Email"
+                    size="sm"
+                    type="email"
+                    value={email}
+                    onValueChange={setEmail}
+                    placeholder="email@company.io"
+                  />
+                  <Input
+                    aria-label="Пароль"
+                    size="sm"
+                    type="password"
+                    value={pass}
+                    onValueChange={setPass}
+                    placeholder="Пароль"
+                  />
+                  <Button type="submit" size="sm" variant="filled" loading={busy} disabled={!gatewayOnline}>
+                    {authMode === "register" ? "Создать" : "Войти"}
+                  </Button>
+                </div>
+              </form>
+            )}
+
+            <div style={{ borderTop: "1px solid var(--tvx-border)", paddingTop: 10 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                <span style={{ fontSize: 13, fontWeight: 600 }}>Журнал аудита подключений ({auditLogs.length})</span>
+                <Button size="sm" onClick={() => void refreshAuditLogs()}>
+                  Обновить
+                </Button>
+              </div>
+              {auditLogs.slice(0, 5).map((log) => (
+                <div
+                  key={log.id}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    fontSize: 12,
+                    padding: "3px 0",
+                    color: "#D1D5DB",
+                  }}
+                >
+                  <span>
+                    {log.action} · <span style={{ fontFamily: "var(--tvx-mono)", color: "#38BDF8" }}>{log.target}</span>
+                  </span>
+                  <span style={{ fontFamily: "var(--tvx-mono)", color: "#9CA3AF" }}>
+                    {new Date(log.timestamp).toLocaleTimeString()}
+                  </span>
+                </div>
+              ))}
+              {auditLogs.length === 0 && <div style={{ fontSize: 12, color: "#9CA3AF" }}>Событий пока нет.</div>}
+            </div>
+          </div>
+        )}
+
+        {settingsTab === "security" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", gap: 8, alignItems: "end" }}>
+              <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 4 }}>
+                <label htmlFor="sec-master-pw" style={{ fontSize: 12, color: "#9CA3AF" }}>
+                  {masterKey ? "Задать новый мастер-пароль E2EE" : "Установить мастер-пароль E2EE (Scrypt + XChaCha20)"}
+                </label>
+                <Input
+                  id="sec-master-pw"
+                  type="password"
+                  size="sm"
+                  value={newMasterPw}
+                  onValueChange={setNewMasterPw}
+                  placeholder="Минимум 6 символов"
+                />
+              </div>
+              <Button
+                size="sm"
+                variant="filled"
+                onClick={async () => {
+                  if (newMasterPw.length < 6) {
+                    setFeedback("Мастер-пароль должен содержать минимум 6 символов.");
+                    return;
+                  }
+                  await initializeVaultWithPassword(newMasterPw);
+                  setNewMasterPw("");
+                  setFeedback("Сейф перешифрован новым мастер-паролем.");
+                }}
+              >
+                Применить пароль
+              </Button>
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span style={{ fontSize: 13 }}>Автоблокировка сейфа при простое</span>
+              <Select
+                aria-label="Автоблокировка"
+                size="sm"
+                value={String(autoLockMinutes)}
+                onValueChange={(v) => setAutoLockMinutes(Number.parseInt(v, 10) || 0)}
+                items={[
+                  { value: "0", label: "Отключена" },
+                  { value: "5", label: "5 минут" },
+                  { value: "15", label: "15 минут" },
+                  { value: "60", label: "60 минут" },
+                ]}
+              />
+            </div>
+
+            <div style={{ display: "flex", gap: 8, borderTop: "1px solid var(--tvx-border)", paddingTop: 12 }}>
+              <Button size="sm" onClick={handleExportBackup}>
+                Экспорт резервной копии (.json)
+              </Button>
+              {confirmReset ? (
+                <>
+                  <Button size="sm" destructive onClick={() => void resetLocalVault()}>
+                    Подтвердить полный сброс сейфа
+                  </Button>
+                  <Button size="sm" onClick={() => setConfirmReset(false)}>
+                    Отмена
+                  </Button>
+                </>
+              ) : (
+                <Button size="sm" destructive onClick={() => setConfirmReset(true)}>
+                  Сбросить локальный сейф
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {settingsTab === "themes" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span style={{ fontSize: 12.5, color: "#9CA3AF" }}>Шрифт терминала: {terminalFontSize}px</span>
+                <Button size="sm" onClick={() => setTerminalFontSize(terminalFontSize - 1)}>
+                  A-
+                </Button>
+                <Button size="sm" onClick={() => setTerminalFontSize(terminalFontSize + 1)}>
+                  A+
+                </Button>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span style={{ fontSize: 12.5, color: "#9CA3AF" }}>Мигающий курсор</span>
+                <Switch aria-label="Мигающий курсор" checked={cursorBlink} onCheckedChange={setCursorBlink} />
+              </div>
+              <div style={{ width: 220 }}>
+                <SearchField aria-label="Поиск темы" size="sm" value={themeQuery} onValueChange={setThemeQuery} placeholder="Dracula, Nord..." />
+              </div>
+            </div>
+
+            <div
+              style={{
+                maxHeight: 280,
+                overflowY: "auto",
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fill, minmax(195px, 1fr))",
+                gap: 8,
+              }}
+            >
+              {filteredThemes.map((th) => {
+                const isCurrent = snapshot.defaultThemeId === th.id;
+                return (
+                  <button
+                    key={th.id}
+                    type="button"
+                    onClick={() => void setDefaultTheme(th.id)}
+                    style={{
+                      textAlign: "left",
+                      padding: 10,
+                      borderRadius: 10,
+                      border: isCurrent ? "1.5px solid #38BDF8" : "1px solid var(--tvx-border)",
+                      background: th.background,
+                      color: th.foreground,
+                      cursor: "pointer",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, fontWeight: 600 }}>
+                      <span>{th.name}</span>
+                      {isCurrent && <span style={{ color: "#38BDF8" }}>●</span>}
+                    </div>
+                    <div style={{ display: "flex", gap: 3 }}>
+                      {[th.red, th.green, th.yellow, th.blue, th.magenta, th.cyan].map((hex, i) => (
+                        <span key={i} style={{ flex: 1, height: 4, background: hex }} />
+                      ))}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <Input aria-label="Имя .itermcolors темы" size="sm" value={itermName} onValueChange={setItermName} placeholder="Имя темы" />
+              <div style={{ flex: 1 }}>
+                <Input aria-label="XML .itermcolors" size="sm" value={itermXml} onValueChange={setItermXml} placeholder="XML из .itermcolors..." />
+              </div>
+              <Button
+                size="sm"
+                onClick={async () => {
+                  if (!itermXml.trim()) return;
+                  const theme = parseItermColorsXml(itermXml, itermName.trim() || "Custom iTerm2");
+                  await addCustomTheme(theme);
+                  await setDefaultTheme(theme.id);
+                  setItermXml("");
+                  setFeedback(`Тема "${theme.name}" добавлена.`);
+                }}
+              >
+                Импорт
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {settingsTab === "ai" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <label htmlFor="ai-prov" style={{ fontSize: 12, color: "#9CA3AF" }}>Провайдер VoxAI (Ctrl+I)</label>
+                <Select
+                  id="ai-prov"
+                  aria-label="Провайдер ИИ"
+                  size="sm"
+                  value={voxAiConfig.provider}
+                  onValueChange={(v) => setVoxAiConfig({ provider: v as "gemini" | "openai" | "ollama" })}
+                  items={[
+                    { value: "ollama", label: "Ollama (Локально)" },
+                    { value: "gemini", label: "Google Gemini" },
+                    { value: "openai", label: "OpenAI / Compatible" },
+                  ]}
+                />
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <label htmlFor="ai-mod" style={{ fontSize: 12, color: "#9CA3AF" }}>Модель</label>
+                <Input id="ai-mod" size="sm" value={voxAiConfig.model} onValueChange={(model) => setVoxAiConfig({ model })} placeholder="qwen2.5-coder:7b" />
+              </div>
+            </div>
+            <Input
+              aria-label="API ключ VoxAI"
+              size="sm"
+              type="password"
+              value={voxAiConfig.apiKey}
+              onValueChange={(apiKey) => setVoxAiConfig({ apiKey })}
+              placeholder="API ключ Gemini / OpenAI (не требуется для Ollama)"
+            />
+
+            <div style={{ borderTop: "1px solid var(--tvx-border)", paddingTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+              <label htmlFor="cloud-inv-json" style={{ fontSize: 12.5, fontWeight: 600 }}>
+                Импорт инвентаря из облаков (Tailscale / AWS EC2 / DigitalOcean / Hetzner JSON)
+              </label>
+              <textarea
+                id="cloud-inv-json"
+                rows={4}
+                value={cloudJson}
+                onChange={(e) => setCloudJson(e.target.value)}
+                placeholder="Вставьте вывод `tailscale status --json` или JSON-ответ AWS/Hetzner/DO..."
+                style={{
+                  width: "100%",
+                  padding: 10,
+                  borderRadius: 10,
+                  border: "1px solid var(--tvx-border)",
+                  background: "#0B0C0E",
+                  color: "#F4F4F5",
+                  fontFamily: "var(--tvx-mono)",
+                  fontSize: 12,
+                }}
+              />
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontSize: 12, color: "#34D399" }}>{cloudMsg || ""}</span>
+                <Button size="sm" variant="filled" onClick={() => void handleImportCloudInventory()}>
+                  Импортировать серверы
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}

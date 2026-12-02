@@ -1,0 +1,10 @@
+{
+  "name": "Terminvox — SSH & SFTP Command Center",
+  "short_name": "Terminvox",
+  "description": "Zero-Knowledge E2EE Cross-platform SSH/SFTP Client & Terminal",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0B0C0E",
+  "theme_color": "#0B0C0E",
+  "icons": []
+}

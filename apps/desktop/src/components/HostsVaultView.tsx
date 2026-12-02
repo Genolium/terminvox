@@ -1,0 +1,488 @@
+import { useMemo, useState } from "react";
+import { Button, Input, Modal, SearchField, Select } from "glisse";
+import { resolveEffectiveHostConfig, TERMIUS_THEMES, type EnvironmentKind, type HostGroup } from "@terminvox/core";
+import { useTerminvoxStore } from "../store/useTerminvoxStore";
+
+export function HostsVaultView() {
+  const snapshot = useTerminvoxStore((s) => s.snapshot);
+  const tabs = useTerminvoxStore((s) => s.tabs);
+  const openHostModal = useTerminvoxStore((s) => s.openHostModal);
+  const openHostSession = useTerminvoxStore((s) => s.openHostSession);
+  const openHostInSftp = useTerminvoxStore((s) => s.openHostInSftp);
+  const openLocalShell = useTerminvoxStore((s) => s.openLocalShell);
+  const upsertGroup = useTerminvoxStore((s) => s.upsertGroup);
+  const deleteGroup = useTerminvoxStore((s) => s.deleteGroup);
+  const launchWorkspacePreset = useTerminvoxStore((s) => s.launchWorkspacePreset);
+  const deleteWorkspacePreset = useTerminvoxStore((s) => s.deleteWorkspacePreset);
+
+  const [query, setQuery] = useState("");
+  const [envFilter, setEnvFilter] = useState<"all" | EnvironmentKind>("all");
+  const [selectedGroupId, setSelectedGroupId] = useState<string>("all");
+
+  // Group editor modal state
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [editingGroup, setEditingGroup] = useState<HostGroup | null>(null);
+  const [grpName, setGrpName] = useState("");
+  const [grpUser, setGrpUser] = useState("");
+  const [grpKeyId, setGrpKeyId] = useState("");
+  const [grpJumpId, setGrpJumpId] = useState("");
+  const [grpThemeId, setGrpThemeId] = useState("");
+
+  const activeGroups = useMemo(() => snapshot.groups.filter((g) => !g.deleted), [snapshot.groups]);
+  const activeHosts = useMemo(() => snapshot.hosts.filter((h) => !h.deleted), [snapshot.hosts]);
+  const activeWorkspaces = useMemo(() => snapshot.workspaces.filter((w) => !w.deleted), [snapshot.workspaces]);
+
+  const groupsMap = useMemo(() => new Map(activeGroups.map((g) => [g.id, g])), [activeGroups]);
+  const idsMap = useMemo(() => new Map(snapshot.identities.filter((i) => !i.deleted).map((i) => [i.id, i])), [snapshot.identities]);
+  const keysMap = useMemo(() => new Map(snapshot.keys.filter((k) => !k.deleted).map((k) => [k.id, k])), [snapshot.keys]);
+
+  const filteredHosts = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return activeHosts.filter((h) => {
+      if (envFilter !== "all" && h.environment !== envFilter) return false;
+      if (selectedGroupId === "ungrouped" && h.groupId) return false;
+      if (selectedGroupId !== "all" && selectedGroupId !== "ungrouped" && h.groupId !== selectedGroupId) return false;
+      if (!q) return true;
+      return (
+        h.label.toLowerCase().includes(q) ||
+        h.address.toLowerCase().includes(q) ||
+        h.tags.some((t) => t.toLowerCase().includes(q)) ||
+        (h.osHint && h.osHint.toLowerCase().includes(q))
+      );
+    });
+  }, [activeHosts, envFilter, selectedGroupId, query]);
+
+  const openGroupEditor = (grp: HostGroup | null) => {
+    setEditingGroup(grp);
+    setGrpName(grp?.name ?? "");
+    setGrpUser(grp?.username ?? "");
+    setGrpKeyId(grp?.keyId ?? "");
+    setGrpJumpId(grp?.jumpHostId ?? "");
+    setGrpThemeId(grp?.themeId ?? "");
+    setGroupModalOpen(true);
+  };
+
+  const handleSaveGroup = async () => {
+    if (!grpName.trim()) return;
+    await upsertGroup({
+      id: editingGroup?.id,
+      name: grpName.trim(),
+      username: grpUser.trim() || undefined,
+      keyId: grpKeyId || undefined,
+      jumpHostId: grpJumpId || undefined,
+      themeId: grpThemeId || undefined,
+    });
+    setGroupModalOpen(false);
+  };
+
+  const showSidebar = activeGroups.length > 0 || activeWorkspaces.length > 0;
+
+  return (
+    <div
+      style={{
+        height: "100%",
+        padding: "70px 24px 24px",
+        display: "flex",
+        flexDirection: "column",
+        gap: 16,
+        overflow: "hidden",
+      }}
+    >
+      {/* Top Bar */}
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <div>
+          <h1 style={{ fontSize: 18, fontWeight: 600 }}>Хосты и инфраструктура</h1>
+          <p style={{ fontSize: 12.5, color: "#9CA3AF" }}>
+            {activeHosts.length > 0
+              ? `Серверов: ${activeHosts.length} · Групп: ${activeGroups.length}. Клик открывает новую вкладку терминала.`
+              : "Сейф чист. Добавьте первый SSH-сервер или запустите локальный терминал."}
+          </p>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ width: 250 }}>
+            <SearchField
+              aria-label="Поиск хостов"
+              size="sm"
+              value={query}
+              onValueChange={setQuery}
+              placeholder="Имя, IP, тег..."
+            />
+          </div>
+          <Button size="sm" onClick={() => openGroupEditor(null)}>
+            + Группа
+          </Button>
+          <Button size="sm" onClick={() => void openLocalShell("auto")}>
+            Локальный шелл
+          </Button>
+          <Button size="sm" variant="filled" onClick={() => openHostModal(null)}>
+            + Новый хост
+          </Button>
+        </div>
+      </div>
+
+      {/* Environment Filter Row */}
+      {activeHosts.length > 0 && (
+        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+          {(
+            [
+              { id: "all", label: "Все контуры" },
+              { id: "prod", label: "PROD" },
+              { id: "staging", label: "Staging" },
+              { id: "dev", label: "Development" },
+            ] as const
+          ).map((item) => (
+            <Button
+              key={item.id}
+              size="sm"
+              variant={envFilter === item.id ? "filled" : "glass"}
+              onClick={() => setEnvFilter(item.id)}
+            >
+              {item.label}
+            </Button>
+          ))}
+        </div>
+      )}
+
+      {/* Main Content */}
+      {activeHosts.length === 0 ? (
+        <div
+          style={{
+            flex: 1,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 16,
+            borderRadius: 16,
+            border: "1px dashed var(--tvx-border)",
+            background: "rgba(18, 20, 24, 0.5)",
+            padding: 32,
+          }}
+        >
+          <div style={{ textAlign: "center", maxWidth: 480 }}>
+            <h2 style={{ fontSize: 17, fontWeight: 600, marginBottom: 6 }}>Пока нет добавленных серверов</h2>
+            <p style={{ fontSize: 13, color: "#9CA3AF", lineHeight: 1.5 }}>
+              Храните SSH-серверы, бастионы, наследование групп и SFTP-подключения в зашифрованном сейфе VoxVault.
+            </p>
+          </div>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", justifyContent: "center" }}>
+            <Button variant="filled" onClick={() => openHostModal(null)}>
+              + Добавить SSH-сервер
+            </Button>
+            <Button onClick={() => openHostModal(null)}>Импорт ~/.ssh/config / PuTTY</Button>
+            <Button onClick={() => void openLocalShell("auto")}>Открыть локальный терминал</Button>
+          </div>
+        </div>
+      ) : (
+        <div style={{ flex: 1, display: "flex", gap: 16, minHeight: 0 }}>
+          {showSidebar && (
+            <aside
+              style={{
+                width: 240,
+                display: "flex",
+                flexDirection: "column",
+                gap: 12,
+                overflowY: "auto",
+                paddingRight: 4,
+              }}
+            >
+              <div
+                style={{
+                  borderRadius: 14,
+                  border: "1px solid var(--tvx-border)",
+                  background: "var(--tvx-surface)",
+                  padding: 10,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                }}
+              >
+                <div style={{ fontSize: 11.5, fontWeight: 600, color: "#9CA3AF", padding: "4px 8px" }}>
+                  ГРУППЫ И НАСЛЕДОВАНИЕ
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedGroupId("all")}
+                  style={{
+                    textAlign: "left",
+                    padding: "7px 10px",
+                    borderRadius: 8,
+                    border: "none",
+                    background: selectedGroupId === "all" ? "rgba(56, 189, 248, 0.14)" : "transparent",
+                    color: "#F4F4F5",
+                    fontSize: 13,
+                    cursor: "pointer",
+                  }}
+                >
+                  Все хосты ({activeHosts.length})
+                </button>
+                {activeGroups.map((g) => (
+                  <div key={g.id} style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedGroupId(g.id)}
+                      style={{
+                        flex: 1,
+                        textAlign: "left",
+                        padding: "7px 10px",
+                        borderRadius: 8,
+                        border: "none",
+                        background: selectedGroupId === g.id ? "rgba(56, 189, 248, 0.14)" : "transparent",
+                        color: "#F4F4F5",
+                        fontSize: 13,
+                        cursor: "pointer",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {g.name}
+                    </button>
+                    <Button size="sm" onClick={() => openGroupEditor(g)}>
+                      Изм.
+                    </Button>
+                  </div>
+                ))}
+              </div>
+
+              {activeWorkspaces.length > 0 && (
+                <div
+                  style={{
+                    borderRadius: 14,
+                    border: "1px solid var(--tvx-border)",
+                    background: "var(--tvx-surface)",
+                    padding: 10,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ fontSize: 11.5, fontWeight: 600, color: "#9CA3AF", padding: "4px 8px" }}>
+                    WORKSPACES (СПЛИТЫ)
+                  </div>
+                  {activeWorkspaces.map((ws) => (
+                    <div key={ws.id} style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                      <Button
+                        size="sm"
+                        style={{ flex: 1, justifyContent: "flex-start" }}
+                        onClick={() => void launchWorkspacePreset(ws)}
+                      >
+                        {ws.name}
+                      </Button>
+                      <Button size="sm" destructive onClick={() => void deleteWorkspacePreset(ws.id)}>
+                        ×
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </aside>
+          )}
+
+          {/* Inventory Table */}
+          <div
+            style={{
+              flex: 1,
+              borderRadius: 14,
+              border: "1px solid var(--tvx-border)",
+              background: "var(--tvx-surface)",
+              overflowY: "auto",
+            }}
+          >
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+              <thead>
+                <tr style={{ color: "#9CA3AF", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
+                  <th style={{ padding: "12px 16px", fontWeight: 500 }}>Хост</th>
+                  <th style={{ padding: "12px 16px", fontWeight: 500 }}>Адрес и маршрут</th>
+                  <th style={{ padding: "12px 16px", fontWeight: 500 }}>Контур / Теги</th>
+                  <th style={{ padding: "12px 16px", fontWeight: 500, textAlign: "right" }}>Действия</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredHosts.map((host) => {
+                  const eff = resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
+                  const inheritedUser =
+                    eff.inheritedFrom.username && eff.inheritedFrom.username !== "host"
+                      ? eff.inheritedFrom.username
+                      : undefined;
+
+                  return (
+                    <tr key={host.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                      <td style={{ padding: "12px 16px" }}>
+                        <div style={{ fontWeight: 600 }}>{host.label}</div>
+                        <div style={{ fontSize: 11.5, color: "#9CA3AF" }}>
+                          {host.protocol.toUpperCase()}
+                          {host.groupId && groupsMap.get(host.groupId) ? ` · ${groupsMap.get(host.groupId)?.name}` : ""}
+                        </div>
+                      </td>
+                      <td style={{ padding: "12px 16px", fontFamily: "var(--tvx-mono)", fontSize: 12.5 }}>
+                        <div>
+                          {eff.username}@{host.address}:{host.port}
+                        </div>
+                        {inheritedUser && (
+                          <div style={{ fontSize: 11, color: "#9CA3AF" }}>наследует: {inheritedUser}</div>
+                        )}
+                      </td>
+                      <td style={{ padding: "12px 16px" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span
+                            style={{
+                              fontSize: 11,
+                              fontWeight: 600,
+                              color:
+                                host.environment === "prod"
+                                  ? "#FCA5A5"
+                                  : host.environment === "staging"
+                                    ? "#FCD34D"
+                                    : "#9CA3AF",
+                            }}
+                          >
+                            {host.environment.toUpperCase()}
+                          </span>
+                          {host.tags.map((t) => (
+                            <span
+                              key={t}
+                              style={{
+                                fontSize: 11,
+                                color: "#D1D5DB",
+                                background: "rgba(255,255,255,0.06)",
+                                padding: "2px 6px",
+                                borderRadius: 6,
+                              }}
+                            >
+                              {t}
+                            </span>
+                          ))}
+                        </div>
+                      </td>
+                      <td style={{ padding: "12px 16px", textAlign: "right" }}>
+                        <div style={{ display: "inline-flex", gap: 6 }}>
+                          <Button size="sm" variant="filled" onClick={() => void openHostSession(host)}>
+                            Подключиться
+                          </Button>
+                          {tabs.length > 0 && (
+                            <Button
+                              size="sm"
+                              onClick={() => void openHostSession(host, { inSplit: "vertical" })}
+                            >
+                              В сплите
+                            </Button>
+                          )}
+                          <Button size="sm" onClick={() => void openHostInSftp(host.id)}>
+                            SFTP
+                          </Button>
+                          <Button size="sm" onClick={() => openHostModal(host.id)}>
+                            Изм.
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {filteredHosts.length === 0 && (
+                  <tr>
+                    <td colSpan={4} style={{ padding: 28, textAlign: "center", color: "#9CA3AF" }}>
+                      По фильтру ничего не найдено.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Group Editor Modal */}
+      <Modal
+        open={groupModalOpen}
+        onOpenChange={setGroupModalOpen}
+        title={editingGroup ? `Группа: ${editingGroup.name}` : "Новая группа хостов"}
+        size="sm"
+        footer={
+          <div style={{ display: "flex", justifyContent: "space-between", width: "100%" }}>
+            {editingGroup ? (
+              <Button
+                destructive
+                onClick={async () => {
+                  await deleteGroup(editingGroup.id);
+                  setGroupModalOpen(false);
+                }}
+              >
+                Удалить
+              </Button>
+            ) : (
+              <span />
+            )}
+            <div style={{ display: "flex", gap: 8 }}>
+              <Button onClick={() => setGroupModalOpen(false)}>Отмена</Button>
+              <Button variant="filled" onClick={() => void handleSaveGroup()}>
+                Сохранить
+              </Button>
+            </div>
+          </div>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <label htmlFor="grp-name" style={{ fontSize: 12, color: "#9CA3AF" }}>
+              Название группы
+            </label>
+            <Input id="grp-name" value={grpName} onValueChange={setGrpName} placeholder="Production · EU" />
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <label htmlFor="grp-user" style={{ fontSize: 12, color: "#9CA3AF" }}>
+              Имя пользователя по умолчанию (наследуется хостами)
+            </label>
+            <Input id="grp-user" value={grpUser} onValueChange={setGrpUser} placeholder="ubuntu" />
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <label htmlFor="grp-key" style={{ fontSize: 12, color: "#9CA3AF" }}>
+              SSH-ключ группы
+            </label>
+            <Select
+              id="grp-key"
+              aria-label="Ключ группы"
+              value={grpKeyId}
+              onValueChange={setGrpKeyId}
+              items={[
+                { value: "", label: "Не задан" },
+                ...snapshot.keys.filter((k) => !k.deleted).map((k) => ({ value: k.id, label: k.label })),
+              ]}
+            />
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <label htmlFor="grp-jump" style={{ fontSize: 12, color: "#9CA3AF" }}>
+              Jump Host (Бастион) для всей группы
+            </label>
+            <Select
+              id="grp-jump"
+              aria-label="Jump Host группы"
+              value={grpJumpId}
+              onValueChange={setGrpJumpId}
+              items={[
+                { value: "", label: "Прямое подключение" },
+                ...activeHosts.map((h) => ({ value: h.id, label: h.label })),
+              ]}
+            />
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <label htmlFor="grp-theme" style={{ fontSize: 12, color: "#9CA3AF" }}>
+              Цветовая тема группы
+            </label>
+            <Select
+              id="grp-theme"
+              aria-label="Тема группы"
+              value={grpThemeId}
+              onValueChange={setGrpThemeId}
+              items={[
+                { value: "", label: "Глобальная тема" },
+                ...TERMIUS_THEMES.map((t) => ({ value: t.id, label: t.name })),
+              ]}
+            />
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+}

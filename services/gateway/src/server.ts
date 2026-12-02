@@ -11,6 +11,7 @@ import type {
   StoredVaultPayload,
   TerminalServerEvent,
 } from "@terminvox/transport";
+import { AuthError, AuthManager } from "./authManager.js";
 import { generateOpenSshKeypair } from "./keygen.js";
 import { LocalShellManager } from "./localShellManager.js";
 import { SftpManager } from "./sftpManager.js";
@@ -39,7 +40,8 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
 
 export async function createGatewayServer(dataDir?: string) {
   const syncStore = new SyncStore(dataDir);
-  await syncStore.init();
+  const authManager = new AuthManager(dataDir);
+  await Promise.all([syncStore.init(), authManager.init()]);
 
   const clients = new Set<WebSocket>();
   const roomSubscribers = new Map<string, Set<WebSocket>>();
@@ -52,14 +54,13 @@ export async function createGatewayServer(dataDir?: string) {
       }
     }
     if (ev.type === "data") {
-      // Forward to any multiplayer room watching this session
-      for (const [roomId, subs] of roomSubscribers.entries()) {
-        const room = syncStore.getRoom(roomId);
-        if (room && room.sessionId === ev.sessionId) {
-          const mpRaw = JSON.stringify({ type: "multiplayer-data", roomId, data: ev.data });
-          for (const ws of subs) {
-            if (ws.readyState === WebSocket.OPEN) ws.send(mpRaw);
-          }
+      const matchingRooms = syncStore.recordRoomOutput(ev.sessionId, ev.data);
+      for (const room of matchingRooms) {
+        const subs = roomSubscribers.get(room.roomId);
+        if (!subs) continue;
+        const mpRaw = JSON.stringify({ type: "multiplayer-data", roomId: room.roomId, data: ev.data });
+        for (const ws of subs) {
+          if (ws.readyState === WebSocket.OPEN) ws.send(mpRaw);
         }
       }
     }
@@ -78,15 +79,82 @@ export async function createGatewayServer(dataDir?: string) {
 
     const url = new URL(req.url || "/", "http://127.0.0.1");
     const pathname = url.pathname;
+    const authCtx = authManager.authenticate(req.headers.authorization);
+    const scopeKey = authCtx ? authCtx.user.id : "local";
 
     try {
       if (req.method === "GET" && pathname === "/api/health") {
         sendJson(res, 200, {
           ok: true,
-          version: "1.0.0",
+          version: "2.0.0",
           platform: process.platform,
           cwd: os.homedir(),
         });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/auth/register") {
+        const b = await readJsonBody<{ email: string; password: string; displayName?: string; deviceName?: string }>(req);
+        const session = await authManager.register(b);
+        await syncStore.appendAudit(session.user.id, {
+          actorEmail: session.user.email,
+          action: "auth.register",
+          target: b.deviceName || "desktop",
+        });
+        sendJson(res, 200, session);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/auth/login") {
+        const b = await readJsonBody<{ email: string; password: string; deviceName?: string }>(req);
+        const session = await authManager.login(b);
+        await syncStore.appendAudit(session.user.id, {
+          actorEmail: session.user.email,
+          action: "auth.login",
+          target: b.deviceName || "desktop",
+        });
+        sendJson(res, 200, session);
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/auth/me") {
+        if (!authCtx) {
+          sendJson(res, 401, { error: "Необходима авторизация" });
+          return;
+        }
+        sendJson(res, 200, {
+          user: authCtx.user,
+          devices: authManager.listUserDevices(authCtx.user.id, authCtx.token),
+        });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/auth/logout") {
+        if (authCtx) {
+          await syncStore.appendAudit(authCtx.user.id, {
+            actorEmail: authCtx.user.email,
+            action: "auth.logout",
+            target: "session",
+          });
+          await authManager.logout(authCtx.token);
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/audit") {
+        sendJson(res, 200, { logs: syncStore.listAudits(scopeKey) });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/audit") {
+        const b = await readJsonBody<{ action: string; target: string }>(req);
+        await syncStore.appendAudit(scopeKey, {
+          actorEmail: authCtx?.user.email ?? "local-device",
+          action: b.action,
+          target: b.target,
+        });
+        sendJson(res, 200, { ok: true });
         return;
       }
 
@@ -228,20 +296,25 @@ export async function createGatewayServer(dataDir?: string) {
       }
 
       if (req.method === "GET" && pathname === "/api/vault") {
-        sendJson(res, 200, { vault: await syncStore.loadVault() });
+        sendJson(res, 200, { vault: await syncStore.loadVault(scopeKey) });
         return;
       }
       if (req.method === "PUT" && pathname === "/api/vault") {
         const body = await readJsonBody<StoredVaultPayload>(req);
-        await syncStore.saveVault(body);
+        await syncStore.saveVault(body, scopeKey);
         sendJson(res, 200, { ok: true });
+        return;
+      }
+      if (req.method === "DELETE" && pathname === "/api/vault") {
+        await syncStore.deleteVault(scopeKey);
+        sendJson(res, 200, { deleted: true });
         return;
       }
 
       if (req.method === "POST" && /^\/api\/sync\/([^/]+)\/push$/.test(pathname)) {
         const vaultId = decodeURIComponent(pathname.split("/")[3]);
         const env = await readJsonBody<SyncEnvelope>(req);
-        const revision = await syncStore.pushEnvelope(vaultId, env);
+        const revision = await syncStore.pushEnvelope(vaultId, env, scopeKey);
         broadcastEvent({ type: "sync-update", vaultId, revision });
         sendJson(res, 200, { revision });
         return;
@@ -249,7 +322,7 @@ export async function createGatewayServer(dataDir?: string) {
       if (req.method === "GET" && /^\/api\/sync\/([^/]+)\/pull$/.test(pathname)) {
         const vaultId = decodeURIComponent(pathname.split("/")[3]);
         const since = Number.parseInt(url.searchParams.get("since") ?? "0", 10) || 0;
-        sendJson(res, 200, syncStore.pullEnvelopes(vaultId, since));
+        sendJson(res, 200, syncStore.pullEnvelopes(vaultId, since, scopeKey));
         return;
       }
 
@@ -277,6 +350,10 @@ export async function createGatewayServer(dataDir?: string) {
 
       sendJson(res, 404, { error: "Not found" });
     } catch (err) {
+      if (err instanceof AuthError) {
+        sendJson(res, err.status, { error: err.message });
+        return;
+      }
       if (err instanceof SshHostKeyError) {
         sendJson(res, 409, {
           error: err.message,
@@ -311,6 +388,19 @@ export async function createGatewayServer(dataDir?: string) {
           const set = roomSubscribers.get(msg.roomId) ?? new Set<WebSocket>();
           set.add(ws);
           roomSubscribers.set(msg.roomId, set);
+          const room = syncStore.getRoom(msg.roomId);
+          if (room && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "multiplayer-meta", roomId: room.roomId, mode: room.mode }));
+            if (room.tailChunks.length > 0) {
+              ws.send(
+                JSON.stringify({
+                  type: "multiplayer-data",
+                  roomId: room.roomId,
+                  data: room.tailChunks.join(""),
+                })
+              );
+            }
+          }
         } else if (msg.type === "multiplayer-stdin") {
           const room = syncStore.getRoom(msg.roomId);
           if (room && room.mode === "read-write") {

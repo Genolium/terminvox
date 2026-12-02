@@ -1,34 +1,46 @@
 import { useState } from "react";
-import { Button, Input, Select } from "glisse";
+import { Button, Input, Modal, Select } from "glisse";
 import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
 
 export function KeychainSecurityView() {
   const snapshot = useTerminvoxStore((s) => s.snapshot);
   const addKeyRecord = useTerminvoxStore((s) => s.addKeyRecord);
+  const deleteKeyRecord = useTerminvoxStore((s) => s.deleteKeyRecord);
+  const addIdentityRecord = useTerminvoxStore((s) => s.addIdentityRecord);
+  const deleteIdentityRecord = useTerminvoxStore((s) => s.deleteIdentityRecord);
   const persistSnapshot = useTerminvoxStore((s) => s.persistSnapshot);
-  const initializeVaultWithPassword = useTerminvoxStore((s) => s.initializeVaultWithPassword);
-  const masterKey = useTerminvoxStore((s) => s.masterKey);
-  const syncServerUrl = useTerminvoxStore((s) => s.syncServerUrl);
-  const setSyncServerUrl = useTerminvoxStore((s) => s.setSyncServerUrl);
-  const syncNow = useTerminvoxStore((s) => s.syncNow);
-  const syncStatus = useTerminvoxStore((s) => s.syncStatus);
-  const voxAiConfig = useTerminvoxStore((s) => s.voxAiConfig);
-  const setVoxAiConfig = useTerminvoxStore((s) => s.setVoxAiConfig);
 
-  const [keyLabel, setKeyLabel] = useState("prod-ed25519");
+  const activeHosts = snapshot.hosts.filter((h) => !h.deleted);
+  const activeKeys = snapshot.keys.filter((k) => !k.deleted);
+  const activeIdentities = snapshot.identities.filter((i) => !i.deleted);
+  const activeKnownHosts = snapshot.knownHosts.filter((k) => !k.deleted);
+
+  const [keyLabel, setKeyLabel] = useState("");
   const [algo, setAlgo] = useState<"ed25519" | "rsa" | "ecdsa">("ed25519");
-  const [copyTargetHostId, setCopyTargetHostId] = useState(snapshot.hosts[0]?.id ?? "");
-  const [newPassword, setNewPassword] = useState("");
+  const [copyTargetHostId, setCopyTargetHostId] = useState(activeHosts[0]?.id ?? "");
   const [feedback, setFeedback] = useState<string | null>(null);
+
+  // Import existing key modal
+  const [importOpen, setImportOpen] = useState(false);
+  const [importLabel, setImportLabel] = useState("");
+  const [importPublic, setImportPublic] = useState("");
+  const [importPrivate, setImportPrivate] = useState("");
+
+  // New identity form
+  const [idLabel, setIdLabel] = useState("");
+  const [idUser, setIdUser] = useState("");
+  const [idPass, setIdPass] = useState("");
+  const [idKeyId, setIdKeyId] = useState("");
 
   const handleGenerateKey = async () => {
     setFeedback(null);
-    const res = await backend.generateSshKey(algo, keyLabel.trim() || "terminvox");
+    const label = keyLabel.trim() || `${algo}-${new Date().toISOString().slice(0, 10)}`;
+    const res = await backend.generateSshKey(algo, label);
     const now = Date.now();
     await addKeyRecord({
       id: `key_${crypto.randomUUID().slice(0, 8)}`,
       vaultId: snapshot.vaults[0].id,
-      label: keyLabel.trim() || `${algo}-key`,
+      label,
       algorithm: res.algorithm,
       fingerprintSha256: res.fingerprintSha256,
       publicKey: res.publicKey,
@@ -36,12 +48,37 @@ export function KeychainSecurityView() {
       updatedAt: now,
       hlc: `${now}:0:desktop`,
     });
-    setFeedback(`Ключ ${keyLabel} создан (${res.fingerprintSha256})`);
+    setKeyLabel("");
+    setFeedback(`Ключ ${label} создан (${res.fingerprintSha256})`);
+  };
+
+  const handleImportKey = async () => {
+    if (!importLabel.trim() || !importPrivate.trim()) return;
+    const now = Date.now();
+    await addKeyRecord({
+      id: `key_${crypto.randomUUID().slice(0, 8)}`,
+      vaultId: snapshot.vaults[0].id,
+      label: importLabel.trim(),
+      algorithm: importPublic.includes("ssh-rsa") ? "rsa" : "ed25519",
+      fingerprintSha256: `SHA256:imported_${now.toString(36)}`,
+      publicKey: importPublic.trim() || "(imported private key)",
+      privateKeyPem: importPrivate.trim(),
+      updatedAt: now,
+      hlc: `${now}:0:desktop`,
+    });
+    setImportLabel("");
+    setImportPublic("");
+    setImportPrivate("");
+    setImportOpen(false);
+    setFeedback("Приватный ключ сохранён в зашифрованном Keychain.");
   };
 
   const handleCopyId = async (publicKey: string) => {
-    const host = snapshot.hosts.find((h) => h.id === copyTargetHostId);
-    if (!host) return;
+    const host = activeHosts.find((h) => h.id === copyTargetHostId);
+    if (!host) {
+      setFeedback("Сначала выберите целевой хост для ssh-copy-id.");
+      return;
+    }
     setFeedback(null);
     try {
       await backend.exportPublicKeyToHost(
@@ -60,6 +97,25 @@ export function KeychainSecurityView() {
     }
   };
 
+  const handleAddIdentity = async () => {
+    if (!idLabel.trim() || !idUser.trim()) return;
+    const now = Date.now();
+    await addIdentityRecord({
+      id: `ident_${crypto.randomUUID().slice(0, 8)}`,
+      vaultId: snapshot.vaults[0].id,
+      label: idLabel.trim(),
+      username: idUser.trim(),
+      password: idPass || undefined,
+      keyId: idKeyId || undefined,
+      updatedAt: now,
+      hlc: `${now}:0:desktop`,
+    });
+    setIdLabel("");
+    setIdUser("");
+    setIdPass("");
+    setIdKeyId("");
+  };
+
   return (
     <div
       style={{
@@ -71,14 +127,19 @@ export function KeychainSecurityView() {
         overflowY: "auto",
       }}
     >
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
         <div>
-          <h2 style={{ fontSize: 17, fontWeight: 600 }}>Keychain, Known Hosts и Zero-Knowledge E2EE Синхронизация</h2>
+          <h2 style={{ fontSize: 17, fontWeight: 600 }}>Keychain · SSH-ключи, Identities и Known Hosts</h2>
           <p style={{ fontSize: 13, color: "#9CA3AF" }}>
-            Генератор OpenSSH-ключей, экспорт ssh-copy-id в 1 клик, защита от MitM и Self-Hosted VoxSync.
+            Генерация и импорт OpenSSH-ключей, многоразовые профили входа (Identities) и защита от MitM.
           </p>
         </div>
-        {feedback && <span style={{ fontSize: 12.5, color: "#34D399" }}>{feedback}</span>}
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          {feedback && <span style={{ fontSize: 12.5, color: "#34D399" }}>{feedback}</span>}
+          <Button size="sm" onClick={() => setImportOpen(true)}>
+            Импорт .pem / ключа
+          </Button>
+        </div>
       </div>
 
       {/* Key Generator + Keys Table */}
@@ -93,13 +154,23 @@ export function KeychainSecurityView() {
           gap: 12,
         }}
       >
-        <div style={{ display: "flex", gap: 10, alignItems: "end" }}>
-          <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="keygen-label" style={{ fontSize: 12, color: "#9CA3AF" }}>Название ключа</label>
-            <Input id="keygen-label" size="sm" value={keyLabel} onValueChange={setKeyLabel} />
+        <div style={{ display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap" }}>
+          <div style={{ flex: 1, minWidth: 180, display: "flex", flexDirection: "column", gap: 4 }}>
+            <label htmlFor="keygen-label" style={{ fontSize: 12, color: "#9CA3AF" }}>
+              Название ключа
+            </label>
+            <Input
+              id="keygen-label"
+              size="sm"
+              value={keyLabel}
+              onValueChange={setKeyLabel}
+              placeholder="work-ed25519"
+            />
           </div>
           <div style={{ width: 160, display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="keygen-algo" style={{ fontSize: 12, color: "#9CA3AF" }}>Алгоритм</label>
+            <label htmlFor="keygen-algo" style={{ fontSize: 12, color: "#9CA3AF" }}>
+              Алгоритм
+            </label>
             <Select
               id="keygen-algo"
               aria-label="Алгоритм ключа"
@@ -116,32 +187,39 @@ export function KeychainSecurityView() {
           <Button size="sm" variant="filled" onClick={() => void handleGenerateKey()}>
             Сгенерировать SSH-ключ
           </Button>
-          <div style={{ width: 200, display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="copyid-host" style={{ fontSize: 12, color: "#9CA3AF" }}>Цель для ssh-copy-id</label>
-            <Select
-              id="copyid-host"
-              aria-label="Хост для ssh-copy-id"
-              size="sm"
-              value={copyTargetHostId}
-              onValueChange={setCopyTargetHostId}
-              items={snapshot.hosts.filter((h) => !h.deleted).map((h) => ({ value: h.id, label: h.label }))}
-            />
-          </div>
+          {activeHosts.length > 0 && (
+            <div style={{ width: 200, display: "flex", flexDirection: "column", gap: 4 }}>
+              <label htmlFor="copyid-host" style={{ fontSize: 12, color: "#9CA3AF" }}>
+                Цель для ssh-copy-id
+              </label>
+              <Select
+                id="copyid-host"
+                aria-label="Хост для ssh-copy-id"
+                size="sm"
+                value={copyTargetHostId}
+                onValueChange={setCopyTargetHostId}
+                items={activeHosts.map((h) => ({ value: h.id, label: h.label }))}
+              />
+            </div>
+          )}
         </div>
 
-        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
-          <thead>
-            <tr style={{ color: "#9CA3AF", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
-              <th style={{ padding: "8px 6px", fontWeight: 500 }}>Имя</th>
-              <th style={{ padding: "8px 6px", fontWeight: 500 }}>Тип</th>
-              <th style={{ padding: "8px 6px", fontWeight: 500 }}>Отпечаток SHA256</th>
-              <th style={{ padding: "8px 6px", fontWeight: 500, textAlign: "right" }}>Действия</th>
-            </tr>
-          </thead>
-          <tbody>
-            {snapshot.keys
-              .filter((k) => !k.deleted)
-              .map((k) => (
+        {activeKeys.length === 0 ? (
+          <div style={{ padding: 18, textAlign: "center", fontSize: 13, color: "#9CA3AF" }}>
+            В сейфе пока нет SSH-ключей. Сгенерируйте новую пару Ed25519 или импортируйте существующий приватный ключ.
+          </div>
+        ) : (
+          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+            <thead>
+              <tr style={{ color: "#9CA3AF", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
+                <th style={{ padding: "8px 6px", fontWeight: 500 }}>Имя</th>
+                <th style={{ padding: "8px 6px", fontWeight: 500 }}>Тип</th>
+                <th style={{ padding: "8px 6px", fontWeight: 500 }}>Отпечаток SHA256</th>
+                <th style={{ padding: "8px 6px", fontWeight: 500, textAlign: "right" }}>Действия</th>
+              </tr>
+            </thead>
+            <tbody>
+              {activeKeys.map((k) => (
                 <tr key={k.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
                   <td style={{ padding: "9px 6px", fontWeight: 600 }}>{k.label}</td>
                   <td style={{ padding: "9px 6px", fontFamily: "var(--tvx-mono)" }}>{k.algorithm}</td>
@@ -159,18 +237,24 @@ export function KeychainSecurityView() {
                       >
                         Копировать .pub
                       </Button>
-                      <Button size="sm" onClick={() => void handleCopyId(k.publicKey)}>
-                        ssh-copy-id
+                      {activeHosts.length > 0 && (
+                        <Button size="sm" onClick={() => void handleCopyId(k.publicKey)}>
+                          ssh-copy-id
+                        </Button>
+                      )}
+                      <Button size="sm" destructive onClick={() => void deleteKeyRecord(k.id)}>
+                        ×
                       </Button>
                     </div>
                   </td>
                 </tr>
               ))}
-          </tbody>
-        </table>
+            </tbody>
+          </table>
+        )}
       </div>
 
-      {/* E2EE Master Password + Self-Hosted VoxSync + VoxAI Settings */}
+      {/* Bottom 2 Columns: Identities + Known Hosts */}
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
         <div
           style={{
@@ -183,47 +267,50 @@ export function KeychainSecurityView() {
             gap: 12,
           }}
         >
-          <h3 style={{ fontSize: 15, fontWeight: 600 }}>VoxSync · Облако или Self-Hosted Docker</h3>
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="sync-url" style={{ fontSize: 12, color: "#9CA3AF" }}>URL сервера синхронизации (E2EE)</label>
-            <Input id="sync-url" size="sm" value={syncServerUrl} onValueChange={setSyncServerUrl} />
-          </div>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <span style={{ fontSize: 12.5, color: "#9CA3AF" }}>{syncStatus}</span>
-            <Button size="sm" variant="filled" onClick={() => void syncNow()}>
-              Синхронизировать сейчас
+          <h3 style={{ fontSize: 15, fontWeight: 600 }}>Identities (связки логин + ключ/пароль)</h3>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr auto", gap: 8, alignItems: "end" }}>
+            <Input aria-label="Название профиля" size="sm" value={idLabel} onValueChange={setIdLabel} placeholder="DevOps" />
+            <Input aria-label="Логин" size="sm" value={idUser} onValueChange={setIdUser} placeholder="ubuntu" />
+            <Input aria-label="Пароль" size="sm" type="password" value={idPass} onValueChange={setIdPass} placeholder="Пароль (опц.)" />
+            <Button size="sm" variant="filled" onClick={() => void handleAddIdentity()}>
+              + Добавить
             </Button>
           </div>
-
-          <div style={{ borderTop: "1px solid var(--tvx-border)", paddingTop: 12, display: "flex", gap: 8, alignItems: "end" }}>
-            <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 4 }}>
-              <label htmlFor="new-master-pw" style={{ fontSize: 12, color: "#9CA3AF" }}>
-                {masterKey ? "Сменить мастер-пароль сейфа" : "Установить мастер-пароль E2EE"}
-              </label>
-              <Input
-                id="new-master-pw"
-                type="password"
-                size="sm"
-                value={newPassword}
-                onValueChange={setNewPassword}
-                placeholder="Минимум 8 символов..."
-              />
-            </div>
-            <Button
+          {activeKeys.length > 0 && (
+            <Select
+              aria-label="Привязанный SSH-ключ"
               size="sm"
-              onClick={async () => {
-                if (newPassword.length < 4) return;
-                await initializeVaultWithPassword(newPassword);
-                setNewPassword("");
-                setFeedback("Сейф зашифрован ключом Scrypt + XChaCha20-Poly1305");
-              }}
-            >
-              Сохранить пароль
-            </Button>
-          </div>
+              value={idKeyId}
+              onValueChange={setIdKeyId}
+              items={[{ value: "", label: "Без привязанного ключа" }, ...activeKeys.map((k) => ({ value: k.id, label: k.label }))]}
+            />
+          )}
+          {activeIdentities.length === 0 ? (
+            <div style={{ fontSize: 12.5, color: "#9CA3AF" }}>Нет сохранённых Identities.</div>
+          ) : (
+            activeIdentities.map((ident) => (
+              <div
+                key={ident.id}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  padding: "6px 0",
+                  borderBottom: "1px solid rgba(255,255,255,0.05)",
+                  fontSize: 12.5,
+                }}
+              >
+                <span>
+                  <strong>{ident.label}</strong> · <span style={{ fontFamily: "var(--tvx-mono)", color: "#9CA3AF" }}>{ident.username}</span>
+                </span>
+                <Button size="sm" destructive onClick={() => void deleteIdentityRecord(ident.id)}>
+                  Удалить
+                </Button>
+              </div>
+            ))
+          )}
         </div>
 
-        {/* Known Hosts + VoxAI BYOK */}
         <div
           style={{
             padding: 16,
@@ -235,74 +322,94 @@ export function KeychainSecurityView() {
             gap: 12,
           }}
         >
-          <h3 style={{ fontSize: 15, fontWeight: 600 }}>VoxAI Провайдер (BYOK / Локальный Ollama)</h3>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-            <Select
-              aria-label="Провайдер ИИ"
-              size="sm"
-              value={voxAiConfig.provider}
-              onValueChange={(v) => setVoxAiConfig({ provider: v as "gemini" | "openai" | "ollama" })}
-              items={[
-                { value: "ollama", label: "Ollama (Локально)" },
-                { value: "gemini", label: "Google Gemini" },
-                { value: "openai", label: "OpenAI / Compatible" },
-              ]}
-            />
-            <Input
-              aria-label="Модель ИИ"
-              size="sm"
-              value={voxAiConfig.model}
-              onValueChange={(model) => setVoxAiConfig({ model })}
-              placeholder="gemini-2.5-flash"
-            />
-          </div>
-          <Input
-            aria-label="API Ключ или Endpoint"
-            size="sm"
-            type="password"
-            value={voxAiConfig.apiKey}
-            onValueChange={(apiKey) => setVoxAiConfig({ apiKey })}
-            placeholder="API ключ (для Gemini/OpenAI) или пусто для Ollama"
-          />
-
-          <div style={{ borderTop: "1px solid var(--tvx-border)", paddingTop: 10 }}>
-            <h4 style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 6 }}>
-              Known Hosts ({snapshot.knownHosts.filter((k) => !k.deleted).length})
-            </h4>
-            {snapshot.knownHosts
-              .filter((k) => !k.deleted)
-              .slice(0, 4)
-              .map((kh) => (
-                <div
-                  key={kh.id}
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    fontSize: 12,
-                    padding: "4px 0",
-                  }}
+          <h3 style={{ fontSize: 15, fontWeight: 600 }}>Known Hosts · Защита от MitM ({activeKnownHosts.length})</h3>
+          {activeKnownHosts.length === 0 ? (
+            <div style={{ fontSize: 12.5, color: "#9CA3AF" }}>
+              Доверенные отпечатки SHA256 серверов появятся здесь автоматически после первого SSH-подключения.
+            </div>
+          ) : (
+            activeKnownHosts.map((kh) => (
+              <div
+                key={kh.id}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  fontSize: 12,
+                  padding: "4px 0",
+                  borderBottom: "1px solid rgba(255,255,255,0.05)",
+                }}
+              >
+                <span style={{ fontFamily: "var(--tvx-mono)" }}>
+                  {kh.host}:{kh.port} — {kh.fingerprintSha256.slice(0, 28)}...
+                </span>
+                <Button
+                  size="sm"
+                  destructive
+                  onClick={() =>
+                    void persistSnapshot({
+                      ...snapshot,
+                      knownHosts: snapshot.knownHosts.filter((x) => x.id !== kh.id),
+                    })
+                  }
                 >
-                  <span style={{ fontFamily: "var(--tvx-mono)" }}>
-                    {kh.host}:{kh.port} — {kh.fingerprintSha256.slice(0, 26)}...
-                  </span>
-                  <Button
-                    size="sm"
-                    destructive
-                    onClick={() =>
-                      void persistSnapshot({
-                        ...snapshot,
-                        knownHosts: snapshot.knownHosts.filter((x) => x.id !== kh.id),
-                      })
-                    }
-                  >
-                    Удалить
-                  </Button>
-                </div>
-              ))}
-          </div>
+                  Отозвать
+                </Button>
+              </div>
+            ))
+          )}
         </div>
       </div>
+
+      {/* Import Key Modal */}
+      <Modal
+        open={importOpen}
+        onOpenChange={setImportOpen}
+        title="Импортировать существующий SSH-ключ"
+        size="sm"
+        footer={
+          <div style={{ display: "flex", gap: 8 }}>
+            <Button onClick={() => setImportOpen(false)}>Отмена</Button>
+            <Button variant="filled" onClick={() => void handleImportKey()}>
+              Сохранить в Keychain
+            </Button>
+          </div>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <Input
+            aria-label="Название импортируемого ключа"
+            size="sm"
+            value={importLabel}
+            onValueChange={setImportLabel}
+            placeholder="Название ключа (например: legacy-prod)"
+          />
+          <Input
+            aria-label="Публичный ключ (.pub)"
+            size="sm"
+            value={importPublic}
+            onValueChange={setImportPublic}
+            placeholder="ssh-ed25519 AAAA... (необязательно)"
+          />
+          <textarea
+            aria-label="Приватный ключ PEM / OpenSSH"
+            rows={6}
+            value={importPrivate}
+            onChange={(e) => setImportPrivate(e.target.value)}
+            placeholder={"-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----"}
+            style={{
+              width: "100%",
+              padding: 10,
+              borderRadius: 10,
+              border: "1px solid var(--tvx-border)",
+              background: "#0B0C0E",
+              color: "#F4F4F5",
+              fontFamily: "var(--tvx-mono)",
+              fontSize: 12,
+            }}
+          />
+        </div>
+      </Modal>
     </div>
   );
 }

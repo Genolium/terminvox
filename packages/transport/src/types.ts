@@ -104,12 +104,41 @@ export interface VoxPulseMetrics {
   collectedAt: number;
 }
 
+export interface AuthUser {
+  id: string;
+  email: string;
+  displayName: string;
+  createdAt: number;
+}
+
+export interface DeviceSessionInfo {
+  tokenPrefix: string;
+  deviceName: string;
+  createdAt: number;
+  lastSeenAt: number;
+  current: boolean;
+}
+
+export interface AuthSessionResponse {
+  token: string;
+  user: AuthUser;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: number;
+  actorEmail: string;
+  action: string;
+  target: string;
+}
+
 export type TerminalServerEvent =
   | { type: "data"; sessionId: string; data: string }
   | { type: "exit"; sessionId: string; code: number | null }
   | { type: "error"; sessionId: string; message: string; code?: string; fingerprintSha256?: string }
   | { type: "transfer"; transferId: string; fileName: string; bytesSent: number; totalBytes: number; status: "running" | "done" | "error" }
   | { type: "sync-update"; vaultId: string; revision: number }
+  | { type: "multiplayer-meta"; roomId: string; mode: "read-only" | "read-write" }
   | { type: "multiplayer-data"; roomId: string; data: string };
 
 export interface StoredVaultPayload {
@@ -121,7 +150,21 @@ export interface StoredVaultPayload {
 export interface TerminvoxBackend {
   getBaseUrl(): string;
   setBaseUrl(url: string): void;
+  getAuthToken(): string | null;
+  setAuthToken(token: string | null): void;
   health(): Promise<{ ok: boolean; version: string; platform: string; cwd: string }>;
+
+  authRegister(params: {
+    email: string;
+    password: string;
+    displayName?: string;
+    deviceName?: string;
+  }): Promise<AuthSessionResponse>;
+  authLogin(params: { email: string; password: string; deviceName?: string }): Promise<AuthSessionResponse>;
+  authMe(): Promise<{ user: AuthUser; devices: DeviceSessionInfo[] }>;
+  authLogout(): Promise<void>;
+  listAuditLogs(): Promise<{ logs: AuditLogEntry[] }>;
+  appendAuditLog(action: string, target: string): Promise<void>;
 
   openSsh(req: SshConnectRequest): Promise<SshSessionInfo>;
   openLocalShell(req: LocalShellRequest): Promise<SshSessionInfo>;
@@ -163,6 +206,7 @@ export interface TerminvoxBackend {
 
   loadEncryptedVault(): Promise<StoredVaultPayload | null>;
   saveEncryptedVault(payload: StoredVaultPayload): Promise<void>;
+  deleteEncryptedVault(): Promise<void>;
 
   syncPush(vaultId: string, envelope: SyncEnvelope): Promise<{ revision: number }>;
   syncPull(vaultId: string, sinceRevision: number): Promise<{ envelopes: SyncEnvelope[]; latestRevision: number }>;

@@ -21,6 +21,7 @@ export function HostEditorModal() {
   const [port, setPort] = useState("22");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [identityId, setIdentityId] = useState<string>("");
   const [groupId, setGroupId] = useState<string>("");
   const [keyId, setKeyId] = useState<string>("");
   const [jumpHostId, setJumpHostId] = useState<string>("");
@@ -41,6 +42,7 @@ export function HostEditorModal() {
       setPort(String(existing.port));
       setUsername(existing.username ?? "");
       setPassword(existing.password ?? "");
+      setIdentityId(existing.identityId ?? "");
       setGroupId(existing.groupId ?? "");
       setKeyId(existing.keyId ?? "");
       setJumpHostId(existing.jumpHostId ?? "");
@@ -54,6 +56,7 @@ export function HostEditorModal() {
       setPort("22");
       setUsername("");
       setPassword("");
+      setIdentityId("");
       setGroupId("");
       setKeyId("");
       setJumpHostId("");
@@ -73,6 +76,7 @@ export function HostEditorModal() {
       port: Number.parseInt(port, 10) || 22,
       username: username.trim() || undefined,
       password: password || undefined,
+      identityId: identityId || undefined,
       groupId: groupId || null,
       keyId: keyId || undefined,
       jumpHostId: jumpHostId || undefined,
@@ -184,6 +188,19 @@ export function HostEditorModal() {
               items={[
                 { value: "", label: "Без группы" },
                 ...snapshot.groups.filter((g) => !g.deleted).map((g) => ({ value: g.id, label: g.name })),
+              ]}
+            />
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <label htmlFor="h-ident" style={{ fontSize: 12, color: "#9CA3AF" }}>Identity (профиль входа)</label>
+            <Select
+              id="h-ident"
+              aria-label="Identity"
+              value={identityId}
+              onValueChange={setIdentityId}
+              items={[
+                { value: "", label: "Не выбрано / Из группы" },
+                ...snapshot.identities.filter((i) => !i.deleted).map((i) => ({ value: i.id, label: `${i.label} (${i.username})` })),
               ]}
             />
           </div>

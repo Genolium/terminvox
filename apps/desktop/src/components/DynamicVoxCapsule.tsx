@@ -1,37 +1,41 @@
 import { Button, Glass, SegmentedControl } from "glisse";
-import { Lock } from "lucide-react";
-import { useTerminvoxStore, type AppSection } from "../store/useTerminvoxStore";
+import { Lock, Settings } from "lucide-react";
+import { collectLeafPanes, useTerminvoxStore, type AppSection } from "../store/useTerminvoxStore";
 
 export function DynamicVoxCapsule() {
   const section = useTerminvoxStore((s) => s.section);
   const setSection = useTerminvoxStore((s) => s.setSection);
   const setPaletteOpen = useTerminvoxStore((s) => s.setPaletteOpen);
   const paletteOpen = useTerminvoxStore((s) => s.paletteOpen);
-  const activePaneId = useTerminvoxStore((s) => s.activePaneId);
-  const splitRoot = useTerminvoxStore((s) => s.splitRoot);
+  const openSettings = useTerminvoxStore((s) => s.openSettings);
+  const tabs = useTerminvoxStore((s) => s.tabs);
+  const activeTabId = useTerminvoxStore((s) => s.activeTabId);
   const sessions = useTerminvoxStore((s) => s.sessions);
   const activeTunnels = useTerminvoxStore((s) => s.activeTunnels);
   const lockVault = useTerminvoxStore((s) => s.lockVault);
   const masterKey = useTerminvoxStore((s) => s.masterKey);
+  const authUser = useTerminvoxStore((s) => s.authUser);
+  const gatewayOnline = useTerminvoxStore((s) => s.gatewayOnline);
+  const refreshGatewayHealth = useTerminvoxStore((s) => s.refreshGatewayHealth);
 
-  // Resolve active session from splitRoot/activePaneId
-  let activeSessionTitle = "Terminvox";
-  let activeRtt = "";
+  let activeContextTitle = "Terminvox";
+  let activeMeta = gatewayOnline ? "Готов" : "Offline";
   let isProd = false;
 
-  if (splitRoot && activePaneId) {
-    const findSession = (node: typeof splitRoot): string | null => {
-      if (node.kind === "leaf") return node.paneId === activePaneId ? node.sessionId : null;
-      return findSession(node.first) || findSession(node.second);
-    };
-    const sid = findSession(splitRoot);
-    const sess = sid ? sessions[sid] : undefined;
+  const activeTab = tabs.find((t) => t.id === activeTabId);
+  if (section === "shell" && activeTab) {
+    const leaf = collectLeafPanes(activeTab.root).find((l) => l.paneId === activeTab.activePaneId);
+    const sess = leaf ? sessions[leaf.sessionId] : undefined;
     if (sess) {
-      activeSessionTitle = sess.title;
-      activeRtt = typeof sess.rttMs === "number" ? `${sess.rttMs} мс` : sess.kind === "local" ? "ConPTY" : "";
+      activeContextTitle = sess.title;
+      activeMeta = typeof sess.rttMs === "number" ? `${sess.rttMs} мс` : sess.kind === "local" ? "PTY" : "";
       isProd = sess.environment === "prod";
     }
+  } else if (authUser) {
+    activeMeta = authUser.displayName;
   }
+
+  const profileLabel = authUser ? authUser.email.split("@")[0] : "Локально";
 
   return (
     <div
@@ -46,29 +50,50 @@ export function DynamicVoxCapsule() {
     >
       <Glass
         variant="regular"
+        className="tvx-no-scrollbar"
         style={{
           borderRadius: 999,
           padding: "5px 10px 5px 16px",
           display: "flex",
           alignItems: "center",
-          gap: 14,
+          gap: 12,
+          overflowX: "auto",
         }}
       >
-        {/* Theremin Resonant Wave + Active Host */}
-        <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+        {/* Theremin Resonant Wave + Context */}
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
           <svg width="22" height="14" viewBox="0 0 22 14" fill="none" aria-hidden="true">
             <path
               d="M1 7C3.8 1.5 6.8 1.5 9.6 7C12.4 12.5 15.4 12.5 18.2 7C19.4 4.5 20.4 4.5 21 7"
-              stroke={isProd ? "#FCA5A5" : "#FAFAFA"}
+              stroke={isProd ? "#FCA5A5" : gatewayOnline ? "#FAFAFA" : "#F59E0B"}
               strokeWidth="1.65"
               strokeLinecap="round"
             />
           </svg>
-          <span style={{ fontSize: 13, fontWeight: 600, whiteSpace: "nowrap" }}>{activeSessionTitle}</span>
-          {activeRtt && (
-            <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "#A1A1AA", whiteSpace: "nowrap" }}>
-              {activeRtt}
-            </span>
+          <span style={{ fontSize: 13, fontWeight: 600, whiteSpace: "nowrap" }}>{activeContextTitle}</span>
+          {!gatewayOnline ? (
+            <button
+              type="button"
+              onClick={() => void refreshGatewayHealth()}
+              title="Шлюз недоступен. Нажмите для повтора"
+              style={{
+                border: "none",
+                background: "transparent",
+                fontFamily: "var(--tvx-mono)",
+                fontSize: 11.5,
+                color: "#FBBF24",
+                cursor: "pointer",
+                whiteSpace: "nowrap",
+              }}
+            >
+              Offline ↻
+            </button>
+          ) : (
+            activeMeta && (
+              <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "#A1A1AA", whiteSpace: "nowrap" }}>
+                {activeMeta}
+              </span>
+            )
           )}
         </div>
 
@@ -78,7 +103,8 @@ export function DynamicVoxCapsule() {
           value={section}
           onValueChange={(v) => setSection(v as AppSection)}
           items={[
-            { value: "shell", label: "Шелл" },
+            { value: "hosts", label: "Хосты" },
+            { value: "shell", label: tabs.length > 0 ? `Терминал (${tabs.length})` : "Терминал" },
             { value: "sftp", label: "SFTP" },
             {
               value: "tunnels",
@@ -86,13 +112,20 @@ export function DynamicVoxCapsule() {
             },
             { value: "keychain", label: "Ключи" },
             { value: "snippets", label: "Сниппеты" },
-            { value: "themes", label: "Темы" },
           ]}
         />
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
           <Button size="sm" style={{ whiteSpace: "nowrap" }} onClick={() => setPaletteOpen(!paletteOpen)}>
-            ⌘K Хосты
+            ⌘K
+          </Button>
+          <Button
+            size="sm"
+            style={{ whiteSpace: "nowrap" }}
+            icon={<Settings size={13} strokeWidth={1.65} />}
+            onClick={() => openSettings("account")}
+          >
+            {profileLabel}
           </Button>
           {masterKey && (
             <Button

@@ -19,29 +19,45 @@ import {
   type SshKeyRecord,
   type TerminalTheme,
   type VaultSnapshot,
+  type WorkspacePreset,
 } from "@terminvox/core";
 import {
   createTransportBackend,
   type ActiveTunnelInfo,
+  type AuditLogEntry,
+  type AuthUser,
+  type DeviceSessionInfo,
   type SshConnectRequest,
   type StoredVaultPayload,
   type TerminalServerEvent,
 } from "@terminvox/transport";
 
-export type AppSection = "shell" | "sftp" | "tunnels" | "keychain" | "snippets" | "themes";
+export type AppSection = "hosts" | "shell" | "sftp" | "tunnels" | "keychain" | "snippets";
+export type AppLifecycle = "booting" | "onboarding" | "locked" | "ready";
+export type AccountMode = "unconfigured" | "local" | "cloud";
+export type SettingsTab = "account" | "security" | "themes" | "ai";
 
 export type SplitNode =
   | { kind: "leaf"; paneId: string; sessionId: string }
   | { kind: "split"; id: string; direction: "vertical" | "horizontal"; ratio: number; first: SplitNode; second: SplitNode };
 
+export interface WorkspaceTab {
+  id: string;
+  title: string;
+  root: SplitNode;
+  activePaneId: string;
+}
+
 export interface LiveSession {
   id: string;
   title: string;
   hostId?: string;
+  hostConfig?: HostConfig;
   kind: "ssh" | "local";
+  shellProfile?: "auto" | "pwsh" | "cmd" | "wsl" | "bash" | "zsh";
   environment: "prod" | "staging" | "dev" | "local";
   themeId: string;
-  status: "connecting" | "connected" | "closed" | "error";
+  status: "connecting" | "connected" | "awaiting-credentials" | "closed" | "error";
   rttMs?: number;
   routeLabel: string;
   fingerprintSha256?: string;
@@ -51,6 +67,7 @@ export interface LiveSession {
     fingerprintSha256: string;
     isMismatch: boolean;
   };
+  pendingAuthHost?: HostConfig;
 }
 
 export interface TransferProgressItem {
@@ -68,171 +85,28 @@ export interface VoxAiConfig {
   model: string;
 }
 
-function createInitialSnapshot(): VaultSnapshot {
+const ONBOARDING_DONE_KEY = "terminvox_onboarding_done";
+const ACCOUNT_MODE_KEY = "terminvox_account_mode";
+const PLAIN_VAULT_KEY = "terminvox_plain_local_vault";
+const FONT_SIZE_KEY = "terminvox_font_size";
+const CURSOR_BLINK_KEY = "terminvox_cursor_blink";
+const AUTOLOCK_KEY = "terminvox_autolock_minutes";
+const VOXAI_STORAGE_KEY = "terminvox_voxai_config";
+
+export function createEmptySnapshot(): VaultSnapshot {
   const now = Date.now();
   const hlc = `${now}:0:desktop`;
   return {
     version: 1,
-    vaults: [
-      { id: "vault_personal", name: "Personal Vault", kind: "personal", role: "owner", updatedAt: now, hlc },
-      { id: "vault_team", name: "Platform SRE Team", kind: "team", role: "admin", updatedAt: now, hlc },
-    ],
-    groups: [
-      {
-        id: "grp_prod",
-        vaultId: "vault_personal",
-        parentId: null,
-        name: "Production · EU",
-        username: "deploy",
-        themeId: "tokyo-night",
-        envVars: { ENV: "production" },
-        updatedAt: now,
-        hlc,
-      },
-      {
-        id: "grp_stage",
-        vaultId: "vault_personal",
-        parentId: null,
-        name: "Staging & Edge",
-        username: "ops",
-        themeId: "nord-dark",
-        updatedAt: now,
-        hlc,
-      },
-    ],
-    hosts: [
-      {
-        id: "host_k8s_prod",
-        vaultId: "vault_personal",
-        groupId: "grp_prod",
-        label: "k8s-ctrl-01",
-        address: "10.24.0.10",
-        port: 22,
-        protocol: "ssh",
-        environment: "prod",
-        osHint: "Ubuntu 24.04",
-        tags: ["k8s", "eu-central"],
-        notes: "Primary control-plane node",
-        legacyKex: false,
-        agentForwarding: true,
-        keepAliveSec: 15,
-        updatedAt: now,
-        hlc,
-      },
-      {
-        id: "host_pg_prod",
-        vaultId: "vault_personal",
-        groupId: "grp_prod",
-        label: "pg-primary-eu",
-        address: "10.24.2.5",
-        port: 22,
-        protocol: "ssh",
-        environment: "prod",
-        osHint: "Debian 12",
-        tags: ["postgres", "db"],
-        notes: "PostgreSQL 16 primary",
-        username: "postgres",
-        themeId: "dracula",
-        legacyKex: false,
-        agentForwarding: false,
-        keepAliveSec: 15,
-        updatedAt: now,
-        hlc,
-      },
-      {
-        id: "host_edge_stage",
-        vaultId: "vault_personal",
-        groupId: "grp_stage",
-        label: "edge-nginx-02",
-        address: "172.16.8.22",
-        port: 22,
-        protocol: "ssh",
-        environment: "staging",
-        osHint: "Alpine 3.20",
-        tags: ["nginx", "edge"],
-        notes: "",
-        legacyKex: false,
-        agentForwarding: false,
-        keepAliveSec: 15,
-        updatedAt: now,
-        hlc,
-      },
-    ],
+    vaults: [{ id: "vault_personal", name: "Личный сейф", kind: "personal", role: "owner", updatedAt: now, hlc }],
+    groups: [],
+    hosts: [],
     identities: [],
     keys: [],
     knownHosts: [],
-    tunnels: [
-      {
-        id: "tun_pg_15432",
-        vaultId: "vault_personal",
-        label: "Postgres Primary (-L :15432)",
-        hostId: "host_pg_prod",
-        direction: "local",
-        bindAddress: "127.0.0.1",
-        localPort: 15432,
-        targetHost: "127.0.0.1",
-        targetPort: 5432,
-        autoStart: false,
-        updatedAt: now,
-        hlc,
-      },
-      {
-        id: "tun_socks_1080",
-        vaultId: "vault_personal",
-        label: "SOCKS5 Proxy (-D :1080)",
-        hostId: "host_k8s_prod",
-        direction: "dynamic",
-        bindAddress: "127.0.0.1",
-        localPort: 1080,
-        targetHost: "127.0.0.1",
-        targetPort: 0,
-        autoStart: false,
-        updatedAt: now,
-        hlc,
-      },
-    ],
-    snippets: [
-      {
-        id: "snip_k8s_pods",
-        vaultId: "vault_personal",
-        packageName: "Kubernetes",
-        name: "Pods & Events",
-        script: "kubectl get pods -n {{namespace=production}} -o wide",
-        tags: ["k8s"],
-        updatedAt: now,
-        hlc,
-      },
-      {
-        id: "snip_journal",
-        vaultId: "vault_personal",
-        packageName: "Systemd",
-        name: "Tail Service Logs",
-        script: "journalctl -u {{service=nginx}} -n {{lines=100}} --no-pager",
-        tags: ["logs"],
-        updatedAt: now,
-        hlc,
-      },
-      {
-        id: "snip_ports",
-        vaultId: "vault_personal",
-        packageName: "Network",
-        name: "Listening TCP Ports",
-        script: "ss -lptn | head -n 30",
-        tags: ["net"],
-        updatedAt: now,
-        hlc,
-      },
-    ],
-    workspaces: [
-      {
-        id: "ws_incident",
-        name: "Incident Split (K8s + Postgres)",
-        hostIds: ["host_k8s_prod", "host_pg_prod"],
-        layout: "split-v",
-        updatedAt: now,
-        hlc,
-      },
-    ],
+    tunnels: [],
+    snippets: [],
+    workspaces: [],
     customThemes: [],
     defaultThemeId: "terminvox-aether",
   };
@@ -251,8 +125,12 @@ export function subscribeSessionData(sessionId: string, cb: (chunk: string) => v
   };
 }
 
-function appendTreeNode(root: SplitNode | null, targetPaneId: string, dir: "vertical" | "horizontal", newLeaf: SplitNode): SplitNode {
-  if (!root) return newLeaf;
+function appendTreeNode(
+  root: SplitNode,
+  targetPaneId: string,
+  dir: "vertical" | "horizontal",
+  newLeaf: SplitNode
+): SplitNode {
   if (root.kind === "leaf") {
     if (root.paneId === targetPaneId) {
       return {
@@ -285,15 +163,27 @@ function removeTreePane(root: SplitNode | null, paneId: string): SplitNode | nul
   return { ...root, first, second };
 }
 
-function replaceLeafSession(root: SplitNode | null, paneId: string, sessionId: string): SplitNode | null {
-  if (!root) return { kind: "leaf", paneId, sessionId };
+function replaceLeafSession(root: SplitNode, paneId: string, sessionId: string): SplitNode {
   if (root.kind === "leaf") {
     return root.paneId === paneId ? { ...root, sessionId } : root;
   }
   return {
     ...root,
-    first: replaceLeafSession(root.first, paneId, sessionId)!,
-    second: replaceLeafSession(root.second, paneId, sessionId)!,
+    first: replaceLeafSession(root.first, paneId, sessionId),
+    second: replaceLeafSession(root.second, paneId, sessionId),
+  };
+}
+
+function updateSplitNodeRatio(root: SplitNode, splitId: string, ratio: number): SplitNode {
+  if (root.kind === "leaf") return root;
+  const clamped = Math.max(0.2, Math.min(0.8, ratio));
+  if (root.id === splitId) {
+    return { ...root, ratio: clamped };
+  }
+  return {
+    ...root,
+    first: updateSplitNodeRatio(root.first, splitId, clamped),
+    second: updateSplitNodeRatio(root.second, splitId, clamped),
   };
 }
 
@@ -303,22 +193,62 @@ export function collectLeafPanes(node: SplitNode | null): Array<{ paneId: string
   return [...collectLeafPanes(node.first), ...collectLeafPanes(node.second)];
 }
 
+export function getActiveTabSessionId(tabs: WorkspaceTab[], activeTabId: string | null): string | null {
+  const tab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
+  if (!tab) return null;
+  const leaves = collectLeafPanes(tab.root);
+  return leaves.find((l) => l.paneId === tab.activePaneId)?.sessionId ?? leaves[0]?.sessionId ?? null;
+}
+
+function loadSavedAiConfig(): VoxAiConfig {
+  try {
+    const raw = localStorage.getItem(VOXAI_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<VoxAiConfig>;
+      return {
+        provider: parsed.provider || "ollama",
+        apiKey: parsed.apiKey || "",
+        endpoint: parsed.endpoint || "http://127.0.0.1:11434",
+        model: parsed.model || "qwen2.5-coder:7b",
+      };
+    }
+  } catch {
+    // Fallback to defaults
+  }
+  return {
+    provider: "ollama",
+    apiKey: "",
+    endpoint: "http://127.0.0.1:11434",
+    model: "qwen2.5-coder:7b",
+  };
+}
+
+let bootstrapInFlight: Promise<void> | null = null;
+
 export interface TerminvoxState {
+  lifecycle: AppLifecycle;
+  accountMode: AccountMode;
+  authUser: AuthUser | null;
+  authDevices: DeviceSessionInfo[];
+  auditLogs: AuditLogEntry[];
   gatewayOnline: boolean;
   gatewayPlatform: string;
+
   section: AppSection;
   paletteOpen: boolean;
   hostModalOpen: boolean;
   editingHostId: string | null;
+  settingsOpen: boolean;
+  settingsTab: SettingsTab;
+  sftpInitialHostId: string | null;
 
   hasEncryptedVaultOnDisk: boolean;
-  isVaultLocked: boolean;
   masterKey: Uint8Array | null;
   vaultSaltB64: string | null;
   snapshot: VaultSnapshot;
 
-  splitRoot: SplitNode | null;
-  activePaneId: string | null;
+  tabs: WorkspaceTab[];
+  activeTabId: string | null;
   sessions: Record<string, LiveSession>;
   broadcastEnabled: boolean;
   broadcastSessionIds: string[];
@@ -330,34 +260,86 @@ export interface TerminvoxState {
   syncRevision: number;
   voxAiConfig: VoxAiConfig;
 
+  terminalFontSize: number;
+  cursorBlink: boolean;
+  autoLockMinutes: number;
+  touchBarForced: boolean;
+  activeMultiplayerRoomId: string | null;
+
   bootstrap: () => Promise<void>;
+  refreshGatewayHealth: () => Promise<void>;
   setSection: (sec: AppSection) => void;
   setPaletteOpen: (open: boolean) => void;
   openHostModal: (hostId?: string | null) => void;
   closeHostModal: () => void;
+  openSettings: (tab?: SettingsTab) => void;
+  closeSettings: () => void;
+  openHostInSftp: (hostId: string) => Promise<void>;
+
+  registerAccount: (email: string, password: string, displayName?: string) => Promise<void>;
+  loginAccount: (email: string, password: string) => Promise<void>;
+  chooseLocalMode: () => void;
+  completeOnboarding: (opts: {
+    masterPassword?: string;
+    importedHosts?: HostConfig[];
+    importedTunnels?: PortForwardRule[];
+  }) => Promise<void>;
+  logoutAccount: () => Promise<void>;
+  refreshAuditLogs: () => Promise<void>;
 
   unlockVault: (password: string) => Promise<void>;
   initializeVaultWithPassword: (password: string) => Promise<void>;
-  bypassLockForDemo: () => void;
   lockVault: () => void;
+  resetLocalVault: () => Promise<void>;
   persistSnapshot: (next: VaultSnapshot) => Promise<void>;
 
   upsertHost: (host: Partial<HostConfig> & { label: string; address: string }) => Promise<HostConfig>;
   deleteHost: (hostId: string) => Promise<void>;
   upsertGroup: (grp: Partial<HostGroup> & { name: string }) => Promise<HostGroup>;
+  deleteGroup: (groupId: string) => Promise<void>;
   addKeyRecord: (key: SshKeyRecord) => Promise<void>;
+  deleteKeyRecord: (keyId: string) => Promise<void>;
   addIdentityRecord: (ident: IdentityRecord) => Promise<void>;
+  deleteIdentityRecord: (identityId: string) => Promise<void>;
   addTunnelRule: (rule: Omit<PortForwardRule, "id" | "updatedAt" | "hlc">) => Promise<PortForwardRule>;
+  deleteTunnelRule: (ruleId: string) => Promise<void>;
   addSnippet: (snip: Omit<SnippetRecord, "id" | "updatedAt" | "hlc">) => Promise<void>;
+  deleteSnippet: (snippetId: string) => Promise<void>;
+  saveWorkspacePreset: (name: string) => Promise<void>;
+  deleteWorkspacePreset: (presetId: string) => Promise<void>;
   addCustomTheme: (theme: TerminalTheme) => Promise<void>;
   setDefaultTheme: (themeId: string) => Promise<void>;
 
-  openLocalShell: (shell?: "auto" | "pwsh" | "cmd" | "wsl" | "bash" | "zsh", targetPaneId?: string) => Promise<string>;
-  openHostSession: (host: HostConfig, opts?: { trustCurrentKey?: boolean; splitDirection?: "vertical" | "horizontal" }) => Promise<string>;
+  openLocalShell: (
+    shell?: "auto" | "pwsh" | "cmd" | "wsl" | "bash" | "zsh",
+    opts?: { inSplit?: "vertical" | "horizontal"; targetPaneId?: string }
+  ) => Promise<string>;
+  openHostSession: (
+    host: HostConfig,
+    opts?: {
+      trustCurrentKey?: boolean;
+      inSplit?: "vertical" | "horizontal";
+      targetPaneId?: string;
+      switchToShell?: boolean;
+      oneTimePassword?: string;
+      oneTimePassphrase?: string;
+      saveCredentials?: boolean;
+    }
+  ) => Promise<string>;
   openQuickConnect: (input: string) => Promise<void>;
+  reconnectSession: (paneId: string) => Promise<void>;
+  submitPendingCredentials: (
+    paneId: string,
+    creds: { password?: string; keyId?: string; saveToHost: boolean }
+  ) => Promise<void>;
+  launchWorkspacePreset: (preset: WorkspacePreset) => Promise<void>;
+
+  setActiveTab: (tabId: string) => void;
+  closeTab: (tabId: string) => Promise<void>;
   splitPane: (paneId: string, dir: "vertical" | "horizontal") => Promise<void>;
   closePane: (paneId: string) => Promise<void>;
   setActivePane: (paneId: string) => void;
+  updateSplitRatio: (tabId: string, splitId: string, ratio: number) => void;
   toggleBroadcast: () => void;
   sendTerminalInput: (sessionId: string, data: string) => void;
   setSessionTheme: (sessionId: string, themeId: string) => void;
@@ -368,6 +350,11 @@ export interface TerminvoxState {
   setSyncServerUrl: (url: string) => void;
   syncNow: () => Promise<void>;
   setVoxAiConfig: (cfg: Partial<VoxAiConfig>) => void;
+  setTerminalFontSize: (size: number) => void;
+  setCursorBlink: (blink: boolean) => void;
+  setAutoLockMinutes: (mins: number) => void;
+  setTouchBarForced: (forced: boolean) => void;
+  leaveMultiplayerRoom: () => void;
 }
 
 export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
@@ -423,7 +410,11 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     });
   };
 
-  const buildSshHostPayload = (host: HostConfig, trustOnFirstUse: boolean): SshConnectRequest["host"] => {
+  const buildSshHostPayload = (
+    host: HostConfig,
+    trustOnFirstUse: boolean,
+    overrides?: { password?: string; passphrase?: string }
+  ): SshConnectRequest["host"] => {
     const snap = get().snapshot;
     const groupsMap = new Map(snap.groups.map((g) => [g.id, g]));
     const idsMap = new Map(snap.identities.map((i) => [i.id, i]));
@@ -454,9 +445,9 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       address: host.address,
       port: host.port,
       username: eff.username,
-      password: eff.password,
+      password: overrides?.password ?? eff.password,
       privateKeyPem: eff.privateKeyPem,
-      passphrase: eff.passphrase,
+      passphrase: overrides?.passphrase ?? eff.passphrase,
       legacyKex: host.legacyKex,
       agentForwarding: host.agentForwarding,
       keepAliveSec: host.keepAliveSec,
@@ -466,22 +457,94 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     };
   };
 
+  const placeSessionInWorkspace = (
+    session: LiveSession,
+    tabTitle: string,
+    opts?: { inSplit?: "vertical" | "horizontal"; targetPaneId?: string; switchToShell?: boolean }
+  ): { tabId: string; paneId: string } => {
+    const paneId = opts?.targetPaneId || `pane_${crypto.randomUUID().slice(0, 8)}`;
+    const switchToShell = opts?.switchToShell !== false;
+
+    let resultingTabId = "";
+    set((s) => {
+      const activeTab = s.tabs.find((t) => t.id === s.activeTabId) ?? s.tabs[0];
+
+      // Replace existing leaf pane (used by reconnect / submitting credentials)
+      if (opts?.targetPaneId && activeTab) {
+        const updatedRoot = replaceLeafSession(activeTab.root, opts.targetPaneId, session.id);
+        resultingTabId = activeTab.id;
+        return {
+          section: switchToShell ? "shell" : s.section,
+          paletteOpen: false,
+          tabs: s.tabs.map((t) => (t.id === activeTab.id ? { ...t, root: updatedRoot, activePaneId: paneId } : t)),
+          sessions: { ...s.sessions, [session.id]: session },
+        };
+      }
+
+      // Split explicitly requested inside current active tab
+      if (opts?.inSplit && activeTab) {
+        const nextRoot = appendTreeNode(activeTab.root, activeTab.activePaneId, opts.inSplit, {
+          kind: "leaf",
+          paneId,
+          sessionId: session.id,
+        });
+        resultingTabId = activeTab.id;
+        return {
+          section: switchToShell ? "shell" : s.section,
+          paletteOpen: false,
+          tabs: s.tabs.map((t) =>
+            t.id === activeTab.id ? { ...t, title: `${t.title} + ${tabTitle}`, root: nextRoot, activePaneId: paneId } : t
+          ),
+          sessions: { ...s.sessions, [session.id]: session },
+        };
+      }
+
+      // Default: always open a clean single-pane tab
+      const newTabId = `tab_${crypto.randomUUID().slice(0, 8)}`;
+      resultingTabId = newTabId;
+      const newTab: WorkspaceTab = {
+        id: newTabId,
+        title: tabTitle,
+        root: { kind: "leaf", paneId, sessionId: session.id },
+        activePaneId: paneId,
+      };
+
+      return {
+        section: switchToShell ? "shell" : s.section,
+        paletteOpen: false,
+        activeTabId: newTabId,
+        tabs: [...s.tabs, newTab],
+        sessions: { ...s.sessions, [session.id]: session },
+      };
+    });
+
+    return { tabId: resultingTabId, paneId };
+  };
+
   return {
+    lifecycle: "booting",
+    accountMode: (localStorage.getItem(ACCOUNT_MODE_KEY) as AccountMode) || "unconfigured",
+    authUser: null,
+    authDevices: [],
+    auditLogs: [],
     gatewayOnline: false,
     gatewayPlatform: "windows",
-    section: "shell",
+
+    section: "hosts",
     paletteOpen: false,
     hostModalOpen: false,
     editingHostId: null,
+    settingsOpen: false,
+    settingsTab: "account",
+    sftpInitialHostId: null,
 
     hasEncryptedVaultOnDisk: false,
-    isVaultLocked: false,
     masterKey: null,
     vaultSaltB64: null,
-    snapshot: createInitialSnapshot(),
+    snapshot: createEmptySnapshot(),
 
-    splitRoot: null,
-    activePaneId: null,
+    tabs: [],
+    activeTabId: null,
     sessions: {},
     broadcastEnabled: false,
     broadcastSessionIds: [],
@@ -489,32 +552,111 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     activeTunnels: [],
     transfers: [],
     syncServerUrl: localStorage.getItem("terminvox_gateway_url") || "http://127.0.0.1:47821",
-    syncStatus: "Локальный режим",
+    syncStatus: "Локальное хранилище",
     syncRevision: 0,
-    voxAiConfig: {
-      provider: "ollama",
-      apiKey: "",
-      endpoint: "http://127.0.0.1:11434",
-      model: "qwen2.5-coder:7b",
+    voxAiConfig: loadSavedAiConfig(),
+
+    terminalFontSize: Number.parseFloat(localStorage.getItem(FONT_SIZE_KEY) || "13.5") || 13.5,
+    cursorBlink: localStorage.getItem(CURSOR_BLINK_KEY) !== "0",
+    autoLockMinutes: Number.parseInt(localStorage.getItem(AUTOLOCK_KEY) || "15", 10) || 15,
+    touchBarForced: false,
+    activeMultiplayerRoomId: null,
+
+    bootstrap: () => {
+      if (bootstrapInFlight) return bootstrapInFlight;
+      bootstrapInFlight = (async () => {
+        ensureEventSubscription();
+        const urlParams = new URLSearchParams(window.location.search);
+        const roomParam = urlParams.get("room");
+        if (roomParam) {
+          set({ activeMultiplayerRoomId: roomParam, lifecycle: "ready" });
+        }
+
+        try {
+          const health = await backend.health();
+          set({ gatewayOnline: health.ok, gatewayPlatform: health.platform });
+
+          let loggedUser: AuthUser | null = null;
+          let devices: DeviceSessionInfo[] = [];
+          if (backend.getAuthToken()) {
+            try {
+              const me = await backend.authMe();
+              loggedUser = me.user;
+              devices = me.devices;
+              localStorage.setItem(ACCOUNT_MODE_KEY, "cloud");
+              set({
+                authUser: loggedUser,
+                authDevices: devices,
+                accountMode: "cloud",
+                syncStatus: `Подключён ${loggedUser.email}`,
+              });
+            } catch {
+              backend.setAuthToken(null);
+            }
+          }
+
+          const stored = await backend.loadEncryptedVault();
+          if (stored) {
+            set({
+              hasEncryptedVaultOnDisk: true,
+              vaultSaltB64: stored.saltB64,
+              lifecycle: roomParam ? "ready" : "locked",
+              section: "hosts",
+            });
+          } else {
+            const done = localStorage.getItem(ONBOARDING_DONE_KEY) === "1";
+            if (done) {
+              let nextSnap = createEmptySnapshot();
+              const plainRaw = localStorage.getItem(PLAIN_VAULT_KEY);
+              if (plainRaw) {
+                try {
+                  nextSnap = JSON.parse(plainRaw) as VaultSnapshot;
+                } catch {
+                  // Corrupted local cache falls back to empty vault
+                }
+              }
+              set({
+                snapshot: nextSnap,
+                accountMode: loggedUser ? "cloud" : "local",
+                lifecycle: "ready",
+                section: "hosts",
+              });
+            } else {
+              set({
+                lifecycle: roomParam ? "ready" : "onboarding",
+                section: "hosts",
+              });
+            }
+          }
+
+          await get().refreshTunnels();
+          await get().refreshAuditLogs();
+        } catch {
+          const done = localStorage.getItem(ONBOARDING_DONE_KEY) === "1";
+          let nextSnap = createEmptySnapshot();
+          const plainRaw = localStorage.getItem(PLAIN_VAULT_KEY);
+          if (plainRaw) {
+            try {
+              nextSnap = JSON.parse(plainRaw) as VaultSnapshot;
+            } catch {
+              // Ignore
+            }
+          }
+          set({
+            gatewayOnline: false,
+            snapshot: nextSnap,
+            lifecycle: done ? "ready" : "onboarding",
+            section: "hosts",
+          });
+        }
+      })();
+      return bootstrapInFlight;
     },
 
-    bootstrap: async () => {
-      ensureEventSubscription();
+    refreshGatewayHealth: async () => {
       try {
         const health = await backend.health();
         set({ gatewayOnline: health.ok, gatewayPlatform: health.platform });
-        const stored = await backend.loadEncryptedVault();
-        if (stored) {
-          set({
-            hasEncryptedVaultOnDisk: true,
-            isVaultLocked: true,
-            vaultSaltB64: stored.saltB64,
-          });
-        } else {
-          // Zero-friction first start: open local terminal immediately
-          await get().openLocalShell("auto");
-        }
-        await get().refreshTunnels();
       } catch {
         set({ gatewayOnline: false });
       }
@@ -524,22 +666,167 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
     openHostModal: (hostId = null) => set({ hostModalOpen: true, editingHostId: hostId }),
     closeHostModal: () => set({ hostModalOpen: false, editingHostId: null }),
+    openSettings: (tab = "account") => set({ settingsOpen: true, settingsTab: tab }),
+    closeSettings: () => set({ settingsOpen: false }),
+
+    openHostInSftp: async (hostId) => {
+      set({ sftpInitialHostId: hostId, section: "sftp" });
+    },
+
+    registerAccount: async (email, password, displayName) => {
+      const res = await backend.authRegister({
+        email,
+        password,
+        displayName,
+        deviceName: `${get().gatewayPlatform} client`,
+      });
+      localStorage.setItem(ACCOUNT_MODE_KEY, "cloud");
+      set({
+        authUser: res.user,
+        accountMode: "cloud",
+        syncStatus: `Аккаунт ${res.user.email} подключён`,
+      });
+      const stored = await backend.loadEncryptedVault();
+      if (stored && get().masterKey) {
+        try {
+          const remoteSnap = decryptPayload<VaultSnapshot>(get().masterKey!, stored.blob, "terminvox-vault:v1");
+          const merged = mergeVaultSnapshots(get().snapshot, remoteSnap);
+          await get().persistSnapshot(merged);
+        } catch {
+          // Different vault epoch on server; keep current or unlock separately
+        }
+      } else if (get().masterKey) {
+        await get().persistSnapshot(get().snapshot);
+      }
+      await get().refreshAuditLogs();
+    },
+
+    loginAccount: async (email, password) => {
+      const res = await backend.authLogin({
+        email,
+        password,
+        deviceName: `${get().gatewayPlatform} client`,
+      });
+      localStorage.setItem(ACCOUNT_MODE_KEY, "cloud");
+      set({
+        authUser: res.user,
+        accountMode: "cloud",
+        syncStatus: `Вход выполнен: ${res.user.email}`,
+      });
+      const me = await backend.authMe().catch(() => null);
+      if (me) set({ authDevices: me.devices });
+
+      const stored = await backend.loadEncryptedVault();
+      if (stored) {
+        if (get().masterKey) {
+          try {
+            const remoteSnap = decryptPayload<VaultSnapshot>(get().masterKey!, stored.blob, "terminvox-vault:v1");
+            const merged = mergeVaultSnapshots(get().snapshot, remoteSnap);
+            await get().persistSnapshot(merged);
+            set({ hasEncryptedVaultOnDisk: true, vaultSaltB64: stored.saltB64 });
+            return;
+          } catch {
+            // Account vault uses another master password -> lock cleanly for unlock
+          }
+        }
+        set({
+          hasEncryptedVaultOnDisk: true,
+          vaultSaltB64: stored.saltB64,
+          masterKey: null,
+          lifecycle: "locked",
+        });
+      }
+      await get().refreshAuditLogs();
+    },
+
+    chooseLocalMode: () => {
+      localStorage.setItem(ACCOUNT_MODE_KEY, "local");
+      set({
+        accountMode: "local",
+        authUser: null,
+        syncStatus: "Локальное хранилище (без облака)",
+      });
+    },
+
+    completeOnboarding: async ({ masterPassword, importedHosts, importedTunnels }) => {
+      let nextSnap = get().snapshot;
+      if ((importedHosts && importedHosts.length > 0) || (importedTunnels && importedTunnels.length > 0)) {
+        nextSnap = {
+          ...nextSnap,
+          hosts: [...(importedHosts ?? []), ...nextSnap.hosts],
+          tunnels: [...(importedTunnels ?? []), ...nextSnap.tunnels],
+        };
+      }
+
+      if (masterPassword && masterPassword.trim().length > 0) {
+        const salt = generateSalt(16);
+        const saltB64 = toBase64(salt);
+        const key = deriveMasterKey(masterPassword, salt, 16384);
+        const blob = encryptPayload(key, nextSnap, "terminvox-vault:v1");
+        const payload: StoredVaultPayload = { saltB64, blob, updatedAt: Date.now() };
+        try {
+          await backend.saveEncryptedVault(payload);
+        } catch {
+          localStorage.setItem(PLAIN_VAULT_KEY, JSON.stringify(nextSnap));
+        }
+        localStorage.removeItem(PLAIN_VAULT_KEY);
+        localStorage.setItem(ONBOARDING_DONE_KEY, "1");
+        set({
+          masterKey: key,
+          vaultSaltB64: saltB64,
+          hasEncryptedVaultOnDisk: true,
+          snapshot: nextSnap,
+          lifecycle: "ready",
+          section: "hosts",
+        });
+      } else {
+        localStorage.setItem(PLAIN_VAULT_KEY, JSON.stringify(nextSnap));
+        localStorage.setItem(ONBOARDING_DONE_KEY, "1");
+        set({
+          snapshot: nextSnap,
+          lifecycle: "ready",
+          section: "hosts",
+        });
+      }
+    },
+
+    logoutAccount: async () => {
+      try {
+        await backend.authLogout();
+      } catch {
+        backend.setAuthToken(null);
+      }
+      localStorage.setItem(ACCOUNT_MODE_KEY, "local");
+      set({
+        authUser: null,
+        authDevices: [],
+        accountMode: "local",
+        syncStatus: "Выход выполнен (Локальный режим)",
+      });
+    },
+
+    refreshAuditLogs: async () => {
+      try {
+        const res = await backend.listAuditLogs();
+        set({ auditLogs: res.logs });
+      } catch {
+        // Offline or unreachable
+      }
+    },
 
     unlockVault: async (password) => {
       const stored = await backend.loadEncryptedVault();
-      if (!stored) return;
+      if (!stored) throw new Error("Зашифрованный сейф не найден");
       const key = deriveMasterKey(password, fromBase64(stored.saltB64), 16384);
       const snap = decryptPayload<VaultSnapshot>(key, stored.blob, "terminvox-vault:v1");
+      localStorage.setItem(ONBOARDING_DONE_KEY, "1");
       set({
         masterKey: key,
         vaultSaltB64: stored.saltB64,
         snapshot: snap,
-        isVaultLocked: false,
         hasEncryptedVaultOnDisk: true,
+        lifecycle: "ready",
       });
-      if (!get().splitRoot) {
-        await get().openLocalShell("auto");
-      }
     },
 
     initializeVaultWithPassword: async (password) => {
@@ -550,23 +837,55 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const blob = encryptPayload(key, snap, "terminvox-vault:v1");
       const payload: StoredVaultPayload = { saltB64, blob, updatedAt: Date.now() };
       await backend.saveEncryptedVault(payload);
+      localStorage.removeItem(PLAIN_VAULT_KEY);
+      localStorage.setItem(ONBOARDING_DONE_KEY, "1");
       set({
         masterKey: key,
         vaultSaltB64: saltB64,
-        isVaultLocked: false,
         hasEncryptedVaultOnDisk: true,
+        lifecycle: "ready",
       });
     },
 
-    bypassLockForDemo: () => {
-      set({ isVaultLocked: false });
-      if (!get().splitRoot && get().gatewayOnline) {
-        void get().openLocalShell("auto");
-      }
+    lockVault: () => {
+      if (!get().masterKey) return;
+      set({
+        masterKey: null,
+        lifecycle: "locked",
+        paletteOpen: false,
+        settingsOpen: false,
+      });
     },
 
-    lockVault: () => {
-      set({ masterKey: null, isVaultLocked: true });
+    resetLocalVault: async () => {
+      try {
+        await backend.deleteEncryptedVault();
+      } catch {
+        // Ignore if gateway offline
+      }
+      try {
+        await backend.authLogout();
+      } catch {
+        backend.setAuthToken(null);
+      }
+      localStorage.removeItem(ONBOARDING_DONE_KEY);
+      localStorage.removeItem(PLAIN_VAULT_KEY);
+      localStorage.setItem(ACCOUNT_MODE_KEY, "unconfigured");
+      set({
+        lifecycle: "onboarding",
+        accountMode: "unconfigured",
+        authUser: null,
+        authDevices: [],
+        hasEncryptedVaultOnDisk: false,
+        masterKey: null,
+        vaultSaltB64: null,
+        snapshot: createEmptySnapshot(),
+        tabs: [],
+        activeTabId: null,
+        sessions: {},
+        section: "hosts",
+        settingsOpen: false,
+      });
     },
 
     persistSnapshot: async (next) => {
@@ -575,6 +894,8 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       if (masterKey && vaultSaltB64) {
         const blob = encryptPayload(masterKey, next, "terminvox-vault:v1");
         await backend.saveEncryptedVault({ saltB64: vaultSaltB64, blob, updatedAt: Date.now() });
+      } else {
+        localStorage.setItem(PLAIN_VAULT_KEY, JSON.stringify(next));
       }
     },
 
@@ -594,15 +915,17 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         osHint: partial.osHint ?? existing?.osHint,
         tags: partial.tags ?? existing?.tags ?? [],
         notes: partial.notes ?? existing?.notes ?? "",
-        username: partial.username ?? existing?.username,
-        password: partial.password ?? existing?.password,
-        identityId: partial.identityId ?? existing?.identityId,
-        keyId: partial.keyId ?? existing?.keyId,
-        jumpHostId: partial.jumpHostId ?? existing?.jumpHostId,
-        themeId: partial.themeId ?? existing?.themeId,
+        username: partial.username !== undefined ? partial.username : existing?.username,
+        password: partial.password !== undefined ? partial.password : existing?.password,
+        identityId: partial.identityId !== undefined ? partial.identityId : existing?.identityId,
+        keyId: partial.keyId !== undefined ? partial.keyId : existing?.keyId,
+        jumpHostId: partial.jumpHostId !== undefined ? partial.jumpHostId : existing?.jumpHostId,
+        themeId: partial.themeId !== undefined ? partial.themeId : existing?.themeId,
         legacyKex: partial.legacyKex ?? existing?.legacyKex ?? false,
         agentForwarding: partial.agentForwarding ?? existing?.agentForwarding ?? false,
         keepAliveSec: partial.keepAliveSec ?? existing?.keepAliveSec ?? 15,
+        serial: partial.serial ?? existing?.serial,
+        lastConnectedAt: partial.lastConnectedAt ?? existing?.lastConnectedAt,
         updatedAt: now,
         hlc: tickHlc(existing?.hlc ?? `${now}:0:desktop`, now, "desktop"),
       };
@@ -641,14 +964,42 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       return grp;
     },
 
+    deleteGroup: async (groupId) => {
+      const now = Date.now();
+      const snap = get().snapshot;
+      const groups = snap.groups.map((g) =>
+        g.id === groupId ? { ...g, deleted: true, updatedAt: now, hlc: tickHlc(g.hlc, now, "desktop") } : g
+      );
+      const hosts = snap.hosts.map((h) => (h.groupId === groupId ? { ...h, groupId: null, updatedAt: now } : h));
+      await get().persistSnapshot({ ...snap, groups, hosts });
+    },
+
     addKeyRecord: async (key) => {
       const snap = get().snapshot;
       await get().persistSnapshot({ ...snap, keys: [key, ...snap.keys] });
     },
 
+    deleteKeyRecord: async (keyId) => {
+      const now = Date.now();
+      const snap = get().snapshot;
+      const keys = snap.keys.map((k) =>
+        k.id === keyId ? { ...k, deleted: true, updatedAt: now, hlc: tickHlc(k.hlc, now, "desktop") } : k
+      );
+      await get().persistSnapshot({ ...snap, keys });
+    },
+
     addIdentityRecord: async (ident) => {
       const snap = get().snapshot;
       await get().persistSnapshot({ ...snap, identities: [ident, ...snap.identities] });
+    },
+
+    deleteIdentityRecord: async (identityId) => {
+      const now = Date.now();
+      const snap = get().snapshot;
+      const identities = snap.identities.map((i) =>
+        i.id === identityId ? { ...i, deleted: true, updatedAt: now, hlc: tickHlc(i.hlc, now, "desktop") } : i
+      );
+      await get().persistSnapshot({ ...snap, identities });
     },
 
     addTunnelRule: async (partial) => {
@@ -664,6 +1015,20 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       return rule;
     },
 
+    deleteTunnelRule: async (ruleId) => {
+      const now = Date.now();
+      const snap = get().snapshot;
+      const active = get().activeTunnels.find((t) => t.ruleId === ruleId);
+      if (active) {
+        await backend.stopTunnel(ruleId).catch(() => {});
+      }
+      const tunnels = snap.tunnels.map((t) =>
+        t.id === ruleId ? { ...t, deleted: true, updatedAt: now, hlc: tickHlc(t.hlc, now, "desktop") } : t
+      );
+      await get().persistSnapshot({ ...snap, tunnels });
+      await get().refreshTunnels();
+    },
+
     addSnippet: async (partial) => {
       const now = Date.now();
       const snap = get().snapshot;
@@ -674,6 +1039,46 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         hlc: `${now}:0:desktop`,
       };
       await get().persistSnapshot({ ...snap, snippets: [snip, ...snap.snippets] });
+    },
+
+    deleteSnippet: async (snippetId) => {
+      const now = Date.now();
+      const snap = get().snapshot;
+      const snippets = snap.snippets.map((s) =>
+        s.id === snippetId ? { ...s, deleted: true, updatedAt: now, hlc: tickHlc(s.hlc, now, "desktop") } : s
+      );
+      await get().persistSnapshot({ ...snap, snippets });
+    },
+
+    saveWorkspacePreset: async (name) => {
+      const { tabs, activeTabId, sessions, snapshot } = get();
+      const tab = tabs.find((t) => t.id === activeTabId);
+      if (!tab) return;
+      const leaves = collectLeafPanes(tab.root);
+      const hostIds = leaves
+        .map((l) => sessions[l.sessionId]?.hostId)
+        .filter((id): id is string => Boolean(id));
+      if (hostIds.length === 0) return;
+
+      const now = Date.now();
+      const preset: WorkspacePreset = {
+        id: `ws_${crypto.randomUUID().slice(0, 8)}`,
+        name: name.trim() || tab.title,
+        hostIds,
+        layout: leaves.length > 1 ? "split-v" : "single",
+        updatedAt: now,
+        hlc: `${now}:0:desktop`,
+      };
+      await get().persistSnapshot({ ...snapshot, workspaces: [preset, ...snapshot.workspaces] });
+    },
+
+    deleteWorkspacePreset: async (presetId) => {
+      const now = Date.now();
+      const snap = get().snapshot;
+      const workspaces = snap.workspaces.map((w) =>
+        w.id === presetId ? { ...w, deleted: true, updatedAt: now, hlc: tickHlc(w.hlc, now, "desktop") } : w
+      );
+      await get().persistSnapshot({ ...snap, workspaces });
     },
 
     addCustomTheme: async (theme) => {
@@ -689,37 +1094,27 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       await get().persistSnapshot({ ...snap, defaultThemeId: themeId });
     },
 
-    openLocalShell: async (shell = "auto", targetPaneId) => {
+    openLocalShell: async (shell = "auto", opts) => {
       const sessionId = `sess_${crypto.randomUUID().slice(0, 8)}`;
-      const paneId = targetPaneId || `pane_${crypto.randomUUID().slice(0, 8)}`;
       const defaultThemeId = get().snapshot.defaultThemeId;
+      const title = shell === "auto" ? "Local Shell" : `Local (${shell})`;
 
-      set((s) => ({
-        section: "shell",
-        activePaneId: paneId,
-        splitRoot: targetPaneId
-          ? replaceLeafSession(s.splitRoot, targetPaneId, sessionId)
-          : s.splitRoot
-            ? appendTreeNode(s.splitRoot, s.activePaneId || collectLeafPanes(s.splitRoot)[0]?.paneId || paneId, "vertical", {
-                kind: "leaf",
-                paneId,
-                sessionId,
-              })
-            : { kind: "leaf", paneId, sessionId },
-        sessions: {
-          ...s.sessions,
-          [sessionId]: {
-            id: sessionId,
-            title: shell === "auto" ? "Local Shell" : `Local (${shell})`,
-            kind: "local",
-            environment: "local",
-            themeId: defaultThemeId,
-            status: "connecting",
-            rttMs: 0,
-            routeLabel: "Локальный хост (ConPTY / PTY)",
-          },
-        },
-      }));
+      const newSession: LiveSession = {
+        id: sessionId,
+        title,
+        kind: "local",
+        shellProfile: shell,
+        environment: "local",
+        themeId: defaultThemeId,
+        status: "connecting",
+        rttMs: 0,
+        routeLabel: "Локальный хост (PTY / Shell)",
+      };
+
+      placeSessionInWorkspace(newSession, title, {
+        inSplit: opts?.inSplit,
+        targetPaneId: opts?.targetPaneId,
+      });
 
       try {
         await backend.openLocalShell({ sessionId, shell });
@@ -752,45 +1147,47 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const eff = resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snap.defaultThemeId);
 
       const sessionId = `sess_${crypto.randomUUID().slice(0, 8)}`;
-      const paneId = `pane_${crypto.randomUUID().slice(0, 8)}`;
       const jumpLabel = eff.jumpHostId ? snap.hosts.find((h) => h.id === eff.jumpHostId)?.label : undefined;
 
-      set((s) => ({
-        section: "shell",
-        paletteOpen: false,
-        activePaneId: paneId,
-        splitRoot: s.splitRoot
-          ? appendTreeNode(
-              s.splitRoot,
-              s.activePaneId || collectLeafPanes(s.splitRoot)[0]?.paneId || paneId,
-              opts?.splitDirection ?? "vertical",
-              { kind: "leaf", paneId, sessionId }
-            )
-          : { kind: "leaf", paneId, sessionId },
-        sessions: {
-          ...s.sessions,
-          [sessionId]: {
-            id: sessionId,
-            title: `${eff.username}@${host.label}`,
-            hostId: host.id,
-            kind: "ssh",
-            environment: host.environment,
-            themeId: eff.themeId,
-            status: "connecting",
-            routeLabel: jumpLabel
-              ? `Локальный ПК -> ${jumpLabel} -> ${host.address}:${host.port}`
-              : `${host.address}:${host.port}`,
-          },
-        },
-      }));
+      const effectivePassword = opts?.oneTimePassword ?? eff.password;
+      const effectivePassphrase = opts?.oneTimePassphrase ?? eff.passphrase;
+      const hasAnyAuth = Boolean(effectivePassword || eff.privateKeyPem);
+
+      const sessionTitle = `${eff.username}@${host.label}`;
+      const newSession: LiveSession = {
+        id: sessionId,
+        title: sessionTitle,
+        hostId: host.id,
+        hostConfig: host,
+        kind: "ssh",
+        environment: host.environment,
+        themeId: eff.themeId,
+        status: hasAnyAuth ? "connecting" : "awaiting-credentials",
+        routeLabel: jumpLabel
+          ? `Локальный ПК -> ${jumpLabel} -> ${host.address}:${host.port}`
+          : `${host.address}:${host.port}`,
+        pendingAuthHost: hasAnyAuth ? undefined : host,
+      };
+
+      placeSessionInWorkspace(newSession, host.label, {
+        inSplit: opts?.inSplit,
+        targetPaneId: opts?.targetPaneId,
+        switchToShell: opts?.switchToShell,
+      });
+
+      if (!hasAnyAuth) {
+        return sessionId;
+      }
 
       try {
         const known = snap.knownHosts.find((k) => !k.deleted && k.host === host.address && k.port === host.port);
         const trustOnFirstUse = opts?.trustCurrentKey ?? !known;
-        const sshHost = buildSshHostPayload(host, trustOnFirstUse);
+        const sshHost = buildSshHostPayload(host, trustOnFirstUse, {
+          password: effectivePassword,
+          passphrase: effectivePassphrase,
+        });
         const info = await backend.openSsh({ sessionId, host: sshHost, cols: 120, rows: 34 });
 
-        // Persist TOFU or updated host key to Known Hosts
         if (info.fingerprintSha256 && (!known || opts?.trustCurrentKey)) {
           const now = Date.now();
           const nextKnown: KnownHostRecord = {
@@ -808,6 +1205,16 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           const filtered = snap.knownHosts.filter((k) => k.id !== nextKnown.id);
           await get().persistSnapshot({ ...get().snapshot, knownHosts: [nextKnown, ...filtered] });
         }
+
+        // Update lastConnectedAt on saved hosts
+        if (snap.hosts.some((h) => h.id === host.id)) {
+          const updatedHosts = get().snapshot.hosts.map((h) =>
+            h.id === host.id ? { ...h, lastConnectedAt: Date.now() } : h
+          );
+          void get().persistSnapshot({ ...get().snapshot, hosts: updatedHosts });
+        }
+
+        void backend.appendAuditLog("ssh.connect", `${eff.username}@${host.address}:${host.port}`).catch(() => {});
 
         set((s) => ({
           sessions: {
@@ -874,54 +1281,157 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       await get().openHostSession(draft);
     },
 
-    splitPane: async (_paneId, dir) => {
-      await get().openLocalShell("auto");
-      // openLocalShell appends relative to activePaneId with default vertical;
-      // adjust split direction if horizontal was requested
-      if (dir === "horizontal") {
-        set((s) => {
-          if (s.splitRoot?.kind === "split") {
-            return { splitRoot: { ...s.splitRoot, direction: "horizontal" } };
-          }
-          return s;
+    reconnectSession: async (paneId) => {
+      const { tabs, activeTabId, sessions } = get();
+      const tab = tabs.find((t) => t.id === activeTabId);
+      const leaf = tab ? collectLeafPanes(tab.root).find((l) => l.paneId === paneId) : undefined;
+      const oldSession = leaf ? sessions[leaf.sessionId] : undefined;
+      if (!oldSession) return;
+
+      await backend.closeSession(oldSession.id).catch(() => {});
+      if (oldSession.kind === "local") {
+        await get().openLocalShell(oldSession.shellProfile ?? "auto", { targetPaneId: paneId });
+      } else if (oldSession.hostConfig) {
+        await get().openHostSession(oldSession.hostConfig, { targetPaneId: paneId });
+      }
+    },
+
+    submitPendingCredentials: async (paneId, creds) => {
+      const { tabs, activeTabId, sessions, snapshot } = get();
+      const tab = tabs.find((t) => t.id === activeTabId);
+      const leaf = tab ? collectLeafPanes(tab.root).find((l) => l.paneId === paneId) : undefined;
+      const oldSession = leaf ? sessions[leaf.sessionId] : undefined;
+      const host = oldSession?.pendingAuthHost ?? oldSession?.hostConfig;
+      if (!host) return;
+
+      let targetHost: HostConfig = {
+        ...host,
+        keyId: creds.keyId ?? host.keyId,
+        password: creds.password ?? host.password,
+      };
+
+      if (creds.saveToHost && snapshot.hosts.some((h) => h.id === host.id)) {
+        targetHost = await get().upsertHost(targetHost);
+      }
+
+      await get().openHostSession(targetHost, {
+        targetPaneId: paneId,
+        oneTimePassword: creds.password,
+      });
+    },
+
+    launchWorkspacePreset: async (preset) => {
+      const hostsMap = new Map(get().snapshot.hosts.map((h) => [h.id, h]));
+      const targets = preset.hostIds.map((id) => hostsMap.get(id)).filter((h): h is HostConfig => Boolean(h && !h.deleted));
+      if (targets.length === 0) return;
+
+      await get().openHostSession(targets[0]);
+      for (let i = 1; i < targets.length; i++) {
+        await get().openHostSession(targets[i], {
+          inSplit: preset.layout === "split-h" ? "horizontal" : "vertical",
         });
       }
     },
 
-    closePane: async (paneId) => {
-      const panes = collectLeafPanes(get().splitRoot);
-      const target = panes.find((p) => p.paneId === paneId);
-      if (target) {
-        try {
-          await backend.closeSession(target.sessionId);
-        } catch {
-          // Session may already be closed
-        }
+    setActiveTab: (activeTabId) => set({ activeTabId, section: "shell" }),
+
+    closeTab: async (tabId) => {
+      const tab = get().tabs.find((t) => t.id === tabId);
+      if (!tab) return;
+      const leaves = collectLeafPanes(tab.root);
+      for (const leaf of leaves) {
+        await backend.closeSession(leaf.sessionId).catch(() => {});
       }
       set((s) => {
-        const nextRoot = removeTreePane(s.splitRoot, paneId);
-        const remaining = collectLeafPanes(nextRoot);
+        const nextTabs = s.tabs.filter((t) => t.id !== tabId);
         const nextSessions = { ...s.sessions };
-        if (target) delete nextSessions[target.sessionId];
+        for (const leaf of leaves) {
+          delete nextSessions[leaf.sessionId];
+        }
+        const nextActiveId =
+          s.activeTabId === tabId ? (nextTabs[nextTabs.length - 1]?.id ?? null) : s.activeTabId;
         return {
-          splitRoot: nextRoot,
-          activePaneId: remaining[0]?.paneId ?? null,
+          tabs: nextTabs,
+          activeTabId: nextActiveId,
           sessions: nextSessions,
         };
       });
     },
 
-    setActivePane: (paneId) => set({ activePaneId: paneId }),
+    splitPane: async (paneId, dir) => {
+      const activeTab = get().tabs.find((t) => t.id === get().activeTabId);
+      if (activeTab) {
+        set((s) => ({
+          tabs: s.tabs.map((t) => (t.id === activeTab.id ? { ...t, activePaneId: paneId } : t)),
+        }));
+      }
+      await get().openLocalShell("auto", { inSplit: dir });
+    },
+
+    closePane: async (paneId) => {
+      const { tabs, activeTabId } = get();
+      const tab = tabs.find((t) => collectLeafPanes(t.root).some((p) => p.paneId === paneId));
+      if (!tab) return;
+
+      const leaves = collectLeafPanes(tab.root);
+      const target = leaves.find((p) => p.paneId === paneId);
+      if (target) {
+        await backend.closeSession(target.sessionId).catch(() => {});
+      }
+
+      const nextRoot = removeTreePane(tab.root, paneId);
+      if (!nextRoot) {
+        await get().closeTab(tab.id);
+        return;
+      }
+
+      const remaining = collectLeafPanes(nextRoot);
+      set((s) => {
+        const nextSessions = { ...s.sessions };
+        if (target) delete nextSessions[target.sessionId];
+        return {
+          tabs: s.tabs.map((t) =>
+            t.id === tab.id
+              ? {
+                  ...t,
+                  root: nextRoot,
+                  activePaneId: remaining.some((p) => p.paneId === t.activePaneId)
+                    ? t.activePaneId
+                    : remaining[0].paneId,
+                }
+              : t
+          ),
+          activeTabId: activeTabId ?? tab.id,
+          sessions: nextSessions,
+        };
+      });
+    },
+
+    setActivePane: (paneId) =>
+      set((s) => ({
+        tabs: s.tabs.map((t) =>
+          collectLeafPanes(t.root).some((p) => p.paneId === paneId) ? { ...t, activePaneId: paneId } : t
+        ),
+      })),
+
+    updateSplitRatio: (tabId, splitId, ratio) =>
+      set((s) => ({
+        tabs: s.tabs.map((t) => (t.id === tabId ? { ...t, root: updateSplitNodeRatio(t.root, splitId, ratio) } : t)),
+      })),
 
     toggleBroadcast: () =>
-      set((s) => ({
-        broadcastEnabled: !s.broadcastEnabled,
-        broadcastSessionIds: !s.broadcastEnabled ? collectLeafPanes(s.splitRoot).map((p) => p.sessionId) : [],
-      })),
+      set((s) => {
+        const activeTab = s.tabs.find((t) => t.id === s.activeTabId);
+        const targetIds = activeTab ? collectLeafPanes(activeTab.root).map((p) => p.sessionId) : [];
+        return {
+          broadcastEnabled: !s.broadcastEnabled,
+          broadcastSessionIds: !s.broadcastEnabled ? targetIds : [],
+        };
+      }),
 
     sendTerminalInput: (sessionId, data) => {
       const { broadcastEnabled, broadcastSessionIds } = get();
-      if (broadcastEnabled && broadcastSessionIds.length > 0) {
+      if (broadcastEnabled && broadcastSessionIds.length > 0 && broadcastSessionIds.includes(sessionId)) {
         for (const id of broadcastSessionIds) {
           backend.writeTerminal(id, data);
         }
@@ -1004,8 +1514,35 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     setVoxAiConfig: (cfg) =>
-      set((s) => ({
-        voxAiConfig: { ...s.voxAiConfig, ...cfg },
-      })),
+      set((s) => {
+        const next = { ...s.voxAiConfig, ...cfg };
+        localStorage.setItem(VOXAI_STORAGE_KEY, JSON.stringify(next));
+        return { voxAiConfig: next };
+      }),
+
+    setTerminalFontSize: (terminalFontSize) => {
+      const clamped = Math.max(11, Math.min(22, terminalFontSize));
+      localStorage.setItem(FONT_SIZE_KEY, String(clamped));
+      set({ terminalFontSize: clamped });
+    },
+
+    setCursorBlink: (cursorBlink) => {
+      localStorage.setItem(CURSOR_BLINK_KEY, cursorBlink ? "1" : "0");
+      set({ cursorBlink });
+    },
+
+    setAutoLockMinutes: (autoLockMinutes) => {
+      localStorage.setItem(AUTOLOCK_KEY, String(autoLockMinutes));
+      set({ autoLockMinutes });
+    },
+
+    setTouchBarForced: (touchBarForced) => set({ touchBarForced }),
+
+    leaveMultiplayerRoom: () => {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("room");
+      window.history.replaceState({}, "", url.toString());
+      set({ activeMultiplayerRoomId: null });
+    },
   };
 });

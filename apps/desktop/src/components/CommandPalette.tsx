@@ -9,7 +9,7 @@ import {
   TERMIUS_THEMES,
   buildImportedEntities,
 } from "@terminvox/core";
-import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
+import { backend, getActiveTabSessionId, useTerminvoxStore } from "../store/useTerminvoxStore";
 
 export function CommandPalette() {
   const paletteOpen = useTerminvoxStore((s) => s.paletteOpen);
@@ -23,8 +23,8 @@ export function CommandPalette() {
   const toggleTunnel = useTerminvoxStore((s) => s.toggleTunnel);
   const persistSnapshot = useTerminvoxStore((s) => s.persistSnapshot);
   const setSection = useTerminvoxStore((s) => s.setSection);
-  const activePaneId = useTerminvoxStore((s) => s.activePaneId);
-  const splitRoot = useTerminvoxStore((s) => s.splitRoot);
+  const tabs = useTerminvoxStore((s) => s.tabs);
+  const activeTabId = useTerminvoxStore((s) => s.activeTabId);
   const sendTerminalInput = useTerminvoxStore((s) => s.sendTerminalInput);
   const setDefaultTheme = useTerminvoxStore((s) => s.setDefaultTheme);
 
@@ -91,12 +91,7 @@ export function CommandPalette() {
 
   if (!paletteOpen) return null;
 
-  const activeLeafSessionId = (() => {
-    if (!splitRoot || !activePaneId) return null;
-    const find = (n: typeof splitRoot): string | null =>
-      n.kind === "leaf" ? (n.paneId === activePaneId ? n.sessionId : null) : find(n.first) || find(n.second);
-    return find(splitRoot);
-  })();
+  const activeLeafSessionId = getActiveTabSessionId(tabs, activeTabId);
 
   const handleImportLocalConfig = async () => {
     try {

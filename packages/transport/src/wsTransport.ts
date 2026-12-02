@@ -1,6 +1,10 @@
 import type { PortForwardRule, SyncEnvelope } from "@terminvox/core";
 import type {
   ActiveTunnelInfo,
+  AuditLogEntry,
+  AuthSessionResponse,
+  AuthUser,
+  DeviceSessionInfo,
   GeneratedKeyPairResult,
   LocalShellRequest,
   MultiExecItemResult,
@@ -13,14 +17,23 @@ import type {
   VoxPulseMetrics,
 } from "./types.js";
 
+const AUTH_TOKEN_KEY = "terminvox_auth_token";
+
 export class WsBridgeTransport implements TerminvoxBackend {
   private baseUrl: string;
+  private authToken: string | null;
   private ws: WebSocket | null = null;
   private listeners = new Set<(ev: TerminalServerEvent) => void>();
   private pendingMessages: string[] = [];
 
-  constructor(baseUrl = "http://127.0.0.1:47821") {
+  constructor(baseUrl = "http://127.0.0.1:47821", initialToken?: string | null) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
+    this.authToken =
+      initialToken !== undefined
+        ? initialToken
+        : typeof localStorage !== "undefined"
+          ? localStorage.getItem(AUTH_TOKEN_KEY)
+          : null;
   }
 
   getBaseUrl(): string {
@@ -35,13 +48,30 @@ export class WsBridgeTransport implements TerminvoxBackend {
     }
   }
 
+  getAuthToken(): string | null {
+    return this.authToken;
+  }
+
+  setAuthToken(token: string | null): void {
+    this.authToken = token;
+    if (typeof localStorage !== "undefined") {
+      if (token) localStorage.setItem(AUTH_TOKEN_KEY, token);
+      else localStorage.removeItem(AUTH_TOKEN_KEY);
+    }
+    if (this.ws) {
+      this.ws.close();
+      this.ws = null;
+    }
+  }
+
   private ensureWs(): WebSocket | null {
     if (typeof WebSocket === "undefined") return null;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return this.ws;
     }
 
-    const wsUrl = this.baseUrl.replace(/^http/i, "ws") + "/ws";
+    const tokenParam = this.authToken ? `?token=${encodeURIComponent(this.authToken)}` : "";
+    const wsUrl = this.baseUrl.replace(/^http/i, "ws") + "/ws" + tokenParam;
     const sock = new WebSocket(wsUrl);
     this.ws = sock;
 
@@ -80,9 +110,13 @@ export class WsBridgeTransport implements TerminvoxBackend {
   }
 
   private async request<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+    const headers: Record<string, string> = {};
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (this.authToken) headers["Authorization"] = `Bearer ${this.authToken}`;
+
     const res = await fetch(`${this.baseUrl}${path}`, {
       method,
-      headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
     const text = await res.text();
@@ -90,8 +124,10 @@ export class WsBridgeTransport implements TerminvoxBackend {
     if (!res.ok) {
       const err = new Error(String(data.error || `HTTP ${res.status}`)) as Error & {
         code?: string;
+        status?: number;
         fingerprintSha256?: string;
       };
+      err.status = res.status;
       if (typeof data.code === "string") err.code = data.code;
       if (typeof data.fingerprintSha256 === "string") err.fingerprintSha256 = data.fingerprintSha256;
       throw err;
@@ -109,6 +145,43 @@ export class WsBridgeTransport implements TerminvoxBackend {
 
   health() {
     return this.request<{ ok: boolean; version: string; platform: string; cwd: string }>("/api/health");
+  }
+
+  async authRegister(params: {
+    email: string;
+    password: string;
+    displayName?: string;
+    deviceName?: string;
+  }): Promise<AuthSessionResponse> {
+    const res = await this.request<AuthSessionResponse>("/api/auth/register", "POST", params);
+    this.setAuthToken(res.token);
+    return res;
+  }
+
+  async authLogin(params: { email: string; password: string; deviceName?: string }): Promise<AuthSessionResponse> {
+    const res = await this.request<AuthSessionResponse>("/api/auth/login", "POST", params);
+    this.setAuthToken(res.token);
+    return res;
+  }
+
+  authMe(): Promise<{ user: AuthUser; devices: DeviceSessionInfo[] }> {
+    return this.request<{ user: AuthUser; devices: DeviceSessionInfo[] }>("/api/auth/me");
+  }
+
+  async authLogout(): Promise<void> {
+    try {
+      await this.request("/api/auth/logout", "POST");
+    } finally {
+      this.setAuthToken(null);
+    }
+  }
+
+  listAuditLogs(): Promise<{ logs: AuditLogEntry[] }> {
+    return this.request<{ logs: AuditLogEntry[] }>("/api/audit");
+  }
+
+  async appendAuditLog(action: string, target: string): Promise<void> {
+    await this.request("/api/audit", "POST", { action, target });
   }
 
   openSsh(req: SshConnectRequest): Promise<SshSessionInfo> {
@@ -229,6 +302,10 @@ export class WsBridgeTransport implements TerminvoxBackend {
 
   async saveEncryptedVault(payload: StoredVaultPayload): Promise<void> {
     await this.request("/api/vault", "PUT", payload);
+  }
+
+  async deleteEncryptedVault(): Promise<void> {
+    await this.request("/api/vault", "DELETE");
   }
 
   syncPush(vaultId: string, envelope: SyncEnvelope): Promise<{ revision: number }> {

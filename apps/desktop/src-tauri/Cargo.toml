@@ -1,13 +1,13 @@
 [package]
 name = "terminvox"
-version = "1.0.0"
+version = "2.0.0"
 description = "Terminvox — Cross-platform Zero-Knowledge E2EE SSH & SFTP Client"
 authors = ["Terminvox Team"]
 edition = "2021"
 
 [lib]
 name = "terminvox_lib"
-crate-type = ["static_lib", "cdylib", "rlib"]
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -17,7 +17,4 @@ tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
-russh = "0.49"
-russh-sftp = "2.1"
 portable-pty = "0.9"
-zeroize = "1"

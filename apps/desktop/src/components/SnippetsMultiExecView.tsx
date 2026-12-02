@@ -2,19 +2,23 @@ import { useState } from "react";
 import { Button, Checkbox, Input, Modal } from "glisse";
 import { extractSnippetParams, renderSnippet, resolveEffectiveHostConfig, type SnippetRecord } from "@terminvox/core";
 import type { MultiExecItemResult } from "@terminvox/transport";
-import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
+import { backend, getActiveTabSessionId, useTerminvoxStore } from "../store/useTerminvoxStore";
 
 export function SnippetsMultiExecView() {
   const snapshot = useTerminvoxStore((s) => s.snapshot);
   const addSnippet = useTerminvoxStore((s) => s.addSnippet);
-  const activePaneId = useTerminvoxStore((s) => s.activePaneId);
-  const splitRoot = useTerminvoxStore((s) => s.splitRoot);
+  const deleteSnippet = useTerminvoxStore((s) => s.deleteSnippet);
+  const tabs = useTerminvoxStore((s) => s.tabs);
+  const activeTabId = useTerminvoxStore((s) => s.activeTabId);
   const sendTerminalInput = useTerminvoxStore((s) => s.sendTerminalInput);
   const setSection = useTerminvoxStore((s) => s.setSection);
+  const openHostModal = useTerminvoxStore((s) => s.openHostModal);
 
-  const hosts = snapshot.hosts.filter((h) => !h.deleted);
+  const hosts = snapshot.hosts.filter((h) => !h.deleted && h.protocol === "ssh");
+  const snippets = snapshot.snippets.filter((s) => !s.deleted);
+
   const [selectedHostIds, setSelectedHostIds] = useState<string[]>(hosts.slice(0, 2).map((h) => h.id));
-  const [multiCmd, setMultiCmd] = useState("uname -a && uptime");
+  const [multiCmd, setMultiCmd] = useState("");
   const [multiResults, setMultiResults] = useState<MultiExecItemResult[]>([]);
   const [running, setRunning] = useState(false);
 
@@ -23,12 +27,7 @@ export function SnippetsMultiExecView() {
   const [paramSnippet, setParamSnippet] = useState<SnippetRecord | null>(null);
   const [paramValues, setParamValues] = useState<Record<string, string>>({});
 
-  const activeSessionId = (() => {
-    if (!splitRoot || !activePaneId) return null;
-    const find = (n: typeof splitRoot): string | null =>
-      n.kind === "leaf" ? (n.paneId === activePaneId ? n.sessionId : null) : find(n.first) || find(n.second);
-    return find(splitRoot);
-  })();
+  const activeSessionId = getActiveTabSessionId(tabs, activeTabId);
 
   const handleRunMultiExec = async () => {
     if (!multiCmd.trim() || selectedHostIds.length === 0) return;
@@ -143,9 +142,12 @@ export function SnippetsMultiExecView() {
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {snapshot.snippets
-            .filter((s) => !s.deleted)
-            .map((snip) => (
+          {snippets.length === 0 ? (
+            <div style={{ padding: 20, textAlign: "center", fontSize: 13, color: "#9CA3AF" }}>
+              Сохранённых сниппетов пока нет. Добавьте шаблон команды с параметрами {"{{name=default}}"}.
+            </div>
+          ) : (
+            snippets.map((snip) => (
               <div
                 key={snip.id}
                 style={{
@@ -170,9 +172,13 @@ export function SnippetsMultiExecView() {
                   <Button size="sm" variant="filled" onClick={() => launchSnippet(snip)}>
                     Запустить
                   </Button>
+                  <Button size="sm" destructive onClick={() => void deleteSnippet(snip.id)}>
+                    ×
+                  </Button>
                 </div>
               </div>
-            ))}
+            ))
+          )}
         </div>
       </div>
 
@@ -190,19 +196,28 @@ export function SnippetsMultiExecView() {
       >
         <h2 style={{ fontSize: 16, fontWeight: 600 }}>MultiExec · Параллельный запуск на серверах</h2>
 
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
-          {hosts.map((h) => (
-            <label key={h.id} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, cursor: "pointer" }}>
-              <Checkbox
-                checked={selectedHostIds.includes(h.id)}
-                onCheckedChange={(chk) =>
-                  setSelectedHostIds((prev) => (chk ? [...prev, h.id] : prev.filter((id) => id !== h.id)))
-                }
-              />
-              <span>{h.label}</span>
-            </label>
-          ))}
-        </div>
+        {hosts.length === 0 ? (
+          <div style={{ padding: 20, textAlign: "center", fontSize: 13, color: "#9CA3AF", display: "flex", flexDirection: "column", gap: 10, alignItems: "center" }}>
+            <span>Добавьте SSH-серверы в сейф, чтобы запускать команды сразу на нескольких хостах.</span>
+            <Button size="sm" variant="filled" onClick={() => openHostModal(null)}>
+              + Добавить хост
+            </Button>
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
+            {hosts.map((h) => (
+              <label key={h.id} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, cursor: "pointer" }}>
+                <Checkbox
+                  checked={selectedHostIds.includes(h.id)}
+                  onCheckedChange={(chk) =>
+                    setSelectedHostIds((prev) => (chk ? [...prev, h.id] : prev.filter((id) => id !== h.id)))
+                  }
+                />
+                <span>{h.label}</span>
+              </label>
+            ))}
+          </div>
+        )}
 
         <div style={{ display: "flex", gap: 8 }}>
           <div style={{ flex: 1 }}>
@@ -211,9 +226,16 @@ export function SnippetsMultiExecView() {
               size="sm"
               value={multiCmd}
               onValueChange={setMultiCmd}
+              placeholder="uname -a && uptime"
             />
           </div>
-          <Button size="sm" variant="filled" loading={running} onClick={() => void handleRunMultiExec()}>
+          <Button
+            size="sm"
+            variant="filled"
+            loading={running}
+            disabled={hosts.length === 0 || selectedHostIds.length === 0}
+            onClick={() => void handleRunMultiExec()}
+          >
             Выполнить ({selectedHostIds.length})
           </Button>
         </div>

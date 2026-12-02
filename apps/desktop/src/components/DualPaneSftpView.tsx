@@ -10,9 +10,15 @@ import type { SftpEntry } from "@terminvox/transport";
 import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
 
 export function DualPaneSftpView() {
+  const snapshot = useTerminvoxStore((s) => s.snapshot);
   const sessions = useTerminvoxStore((s) => s.sessions);
   const transfers = useTerminvoxStore((s) => s.transfers);
+  const openHostSession = useTerminvoxStore((s) => s.openHostSession);
+  const openHostModal = useTerminvoxStore((s) => s.openHostModal);
+  const sftpInitialHostId = useTerminvoxStore((s) => s.sftpInitialHostId);
+
   const sshSessions = Object.values(sessions).filter((s) => s.kind === "ssh" && s.status === "connected");
+  const savedHosts = snapshot.hosts.filter((h) => !h.deleted && h.protocol === "ssh");
 
   const [leftSource, setLeftSource] = useState<string>("local");
   const [rightSource, setRightSource] = useState<string>(sshSessions[0]?.id || "");
@@ -22,10 +28,13 @@ export function DualPaneSftpView() {
   const [rightEntries, setRightEntries] = useState<SftpEntry[]>([]);
   const [showHidden, setShowHidden] = useState(true);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [dragHoverSide, setDragHoverSide] = useState<"left" | "right" | null>(null);
 
   // CodeMirror editor modal state
   const [editorTarget, setEditorTarget] = useState<{ sessionId: string; path: string; content: string } | null>(null);
   const [useSudoSave, setUseSudoSave] = useState(false);
+  const [showDiffPreview, setShowDiffPreview] = useState(false);
+  const [diffText, setDiffText] = useState("");
   const editorHostRef = useRef<HTMLDivElement | null>(null);
   const editorViewRef = useRef<EditorView | null>(null);
 
@@ -33,14 +42,45 @@ export function DualPaneSftpView() {
   const [chmodTarget, setChmodTarget] = useState<{ sessionId: string; entry: SftpEntry } | null>(null);
   const [octalMode, setOctalMode] = useState("0644");
 
+  const handleSelectSource = async (side: "left" | "right", val: string) => {
+    if (val.startsWith("host:")) {
+      const hostId = val.slice(5);
+      const existingSess = sshSessions.find((s) => s.hostId === hostId);
+      if (existingSess) {
+        if (side === "left") setLeftSource(existingSess.id);
+        else setRightSource(existingSess.id);
+        return;
+      }
+      const host = savedHosts.find((h) => h.id === hostId);
+      if (!host) return;
+      setStatusMessage(`Подключение SFTP к ${host.label}...`);
+      const sid = await openHostSession(host, { switchToShell: false });
+      const created = useTerminvoxStore.getState().sessions[sid];
+      if (created?.status === "connected") {
+        if (side === "left") setLeftSource(sid);
+        else setRightSource(sid);
+        setStatusMessage(`SFTP подключён к ${host.label}`);
+      } else {
+        setStatusMessage(`Не удалось автоматически подключить ${host.label} — проверьте учётные данные или откройте вкладку терминала.`);
+      }
+      return;
+    }
+    if (side === "left") setLeftSource(val);
+    else setRightSource(val);
+  };
+
   useEffect(() => {
+    if (sftpInitialHostId) {
+      void handleSelectSource("right", `host:${sftpInitialHostId}`);
+      return;
+    }
     if (!rightSource && sshSessions[0]) {
       setRightSource(sshSessions[0].id);
     }
-  }, [sshSessions, rightSource]);
+  }, [sftpInitialHostId]);
 
   const loadPane = async (side: "left" | "right", source: string, pathVal: string) => {
-    if (!source) return;
+    if (!source || source.startsWith("host:")) return;
     try {
       const res =
         source === "local"
@@ -81,6 +121,7 @@ export function DualPaneSftpView() {
     });
     const view = new EditorView({ state, parent: editorHostRef.current });
     editorViewRef.current = view;
+    setShowDiffPreview(false);
 
     return () => {
       view.destroy();
@@ -94,6 +135,20 @@ export function DualPaneSftpView() {
     setEditorTarget({ sessionId, path: file.path, content: file.content });
   };
 
+  const buildDiffSummary = (original: string, updated: string): string => {
+    const a = original.split("\n");
+    const b = updated.split("\n");
+    const out: string[] = [];
+    const maxLen = Math.max(a.length, b.length);
+    for (let i = 0; i < maxLen; i++) {
+      if (a[i] !== b[i]) {
+        if (a[i] !== undefined) out.push(`- L${i + 1}: ${a[i]}`);
+        if (b[i] !== undefined) out.push(`+ L${i + 1}: ${b[i]}`);
+      }
+    }
+    return out.length > 0 ? out.join("\n") : "Изменений нет.";
+  };
+
   const handleSaveEditor = async () => {
     if (!editorTarget || !editorViewRef.current) return;
     const nextText = editorViewRef.current.state.doc.toString();
@@ -102,6 +157,18 @@ export function DualPaneSftpView() {
     setEditorTarget(null);
     if (rightSource === editorTarget.sessionId) void loadPane("right", rightSource, rightPath);
     if (leftSource === editorTarget.sessionId) void loadPane("left", leftSource, leftPath);
+  };
+
+  const handleDropFiles = async (side: "left" | "right", source: string, dirPath: string, files: FileList) => {
+    setDragHoverSide(null);
+    if (!source || source === "local" || files.length === 0) return;
+    for (const file of Array.from(files)) {
+      const text = await file.text();
+      const target = dirPath.endsWith("/") ? `${dirPath}${file.name}` : `${dirPath}/${file.name}`;
+      await backend.sftpWriteFile(source, target, text, false);
+    }
+    setStatusMessage(`Загружено файлов (Drag & Drop): ${files.length}`);
+    void loadPane(side, source, dirPath);
   };
 
   const handleTransfer = async (fromSide: "left" | "right", entry: SftpEntry) => {
@@ -128,26 +195,41 @@ export function DualPaneSftpView() {
   };
 
   const sourceOptions = [
+    { value: "", label: "Выберите сервер..." },
     { value: "local", label: "Локальный компьютер" },
-    ...sshSessions.map((s) => ({ value: s.id, label: `Remote: ${s.title}` })),
+    ...sshSessions.map((s) => ({ value: s.id, label: `Открытая сессия: ${s.title}` })),
+    ...savedHosts
+      .filter((h) => !sshSessions.some((s) => s.hostId === h.id))
+      .map((h) => ({ value: `host:${h.id}`, label: `Подключить: ${h.label} (${h.address})` })),
   ];
 
   const renderPane = (
     side: "left" | "right",
     source: string,
-    setSource: (v: string) => void,
     pathVal: string,
     setPathVal: (v: string) => void,
     entries: SftpEntry[]
   ) => {
     const visible = showHidden ? entries : entries.filter((e) => !e.name.startsWith("."));
+    const isDropZone = source && source !== "local";
     return (
       <div
+        onDragOver={(e) => {
+          if (!isDropZone) return;
+          e.preventDefault();
+          setDragHoverSide(side);
+        }}
+        onDragLeave={() => setDragHoverSide(null)}
+        onDrop={(e) => {
+          if (!isDropZone) return;
+          e.preventDefault();
+          void handleDropFiles(side, source, pathVal, e.dataTransfer.files);
+        }}
         style={{
           flex: 1,
           display: "flex",
           flexDirection: "column",
-          border: "1px solid var(--tvx-border)",
+          border: dragHoverSide === side ? "1.5px dashed #38BDF8" : "1px solid var(--tvx-border)",
           borderRadius: 14,
           background: "var(--tvx-surface)",
           overflow: "hidden",
@@ -163,7 +245,13 @@ export function DualPaneSftpView() {
             alignItems: "center",
           }}
         >
-          <Select aria-label={`Источник ${side}`} size="sm" value={source} onValueChange={setSource} items={sourceOptions} />
+          <Select
+            aria-label={`Источник ${side}`}
+            size="sm"
+            value={source}
+            onValueChange={(v) => void handleSelectSource(side, v)}
+            items={sourceOptions}
+          />
           <div style={{ flex: 1 }}>
             <Input
               aria-label={`Путь ${side}`}
@@ -206,8 +294,17 @@ export function DualPaneSftpView() {
 
         <div style={{ flex: 1, overflowY: "auto", padding: "4px 8px" }}>
           {!source ? (
-            <div style={{ padding: 24, fontSize: 13, color: "#9CA3AF" }}>
-              Откройте хотя бы одну SSH-сессию, чтобы просматривать удалённые файлы по SFTP.
+            <div style={{ padding: 28, textAlign: "center", fontSize: 13, color: "#9CA3AF", display: "flex", flexDirection: "column", gap: 10, alignItems: "center" }}>
+              <span>
+                {savedHosts.length === 0
+                  ? "Нет сохранённых SSH-серверов для просмотра по SFTP."
+                  : "Выберите сохранённый сервер или активную SSH-сессию в списке выше."}
+              </span>
+              {savedHosts.length === 0 && (
+                <Button size="sm" variant="filled" onClick={() => openHostModal(null)}>
+                  + Добавить SSH-сервер
+                </Button>
+              )}
             </div>
           ) : (
             <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
@@ -314,7 +411,7 @@ export function DualPaneSftpView() {
         <div>
           <h2 style={{ fontSize: 16, fontWeight: 600 }}>VoxTransfer · Двухпанельный SFTP</h2>
           <p style={{ fontSize: 12.5, color: "#9CA3AF" }}>
-            Поддерживает Local ↔ Remote и прямой стриминг Remote A ↔ Remote B без промежуточной записи на диск.
+            Local ↔ Remote, прямой стриминг Remote ↔ Remote и Drag-and-Drop загрузка с компьютера.
           </p>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
@@ -325,8 +422,8 @@ export function DualPaneSftpView() {
       </div>
 
       <div style={{ flex: 1, display: "flex", gap: 12, minHeight: 0 }}>
-        {renderPane("left", leftSource, setLeftSource, leftPath, setLeftPath, leftEntries)}
-        {renderPane("right", rightSource, setRightSource, rightPath, setRightPath, rightEntries)}
+        {renderPane("left", leftSource, leftPath, setLeftPath, leftEntries)}
+        {renderPane("right", rightSource, rightPath, setRightPath, rightEntries)}
       </div>
 
       {transfers.length > 0 && (
@@ -355,18 +452,31 @@ export function DualPaneSftpView() {
         </div>
       )}
 
-      {/* CodeMirror 6 Remote File Editor Modal */}
+      {/* CodeMirror 6 Remote File Editor Modal + Diff */}
       <Modal
         open={Boolean(editorTarget)}
         onOpenChange={(open) => {
           if (!open) setEditorTarget(null);
         }}
         title={editorTarget ? `Редактор: ${editorTarget.path}` : "Редактор"}
+        size="lg"
         footer={
           <div style={{ display: "flex", justifyContent: "space-between", width: "100%", alignItems: "center" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: 12.5 }}>Сохранить через sudo</span>
-              <Switch aria-label="Сохранить через sudo" checked={useSudoSave} onCheckedChange={setUseSudoSave} />
+            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <span style={{ fontSize: 12.5 }}>Сохранить через sudo</span>
+                <Switch aria-label="Сохранить через sudo" checked={useSudoSave} onCheckedChange={setUseSudoSave} />
+              </div>
+              <Button
+                size="sm"
+                onClick={() => {
+                  if (!editorTarget || !editorViewRef.current) return;
+                  setDiffText(buildDiffSummary(editorTarget.content, editorViewRef.current.state.doc.toString()));
+                  setShowDiffPreview((v) => !v);
+                }}
+              >
+                {showDiffPreview ? "Скрыть Diff" : "Показать Diff"}
+              </Button>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
               <Button onClick={() => setEditorTarget(null)}>Отмена</Button>
@@ -380,12 +490,31 @@ export function DualPaneSftpView() {
         <div
           ref={editorHostRef}
           style={{
+            display: showDiffPreview ? "none" : "block",
             height: 400,
             borderRadius: 10,
             overflow: "hidden",
             border: "1px solid var(--tvx-border)",
           }}
         />
+        {showDiffPreview && (
+          <pre
+            style={{
+              height: 400,
+              overflowY: "auto",
+              padding: 12,
+              borderRadius: 10,
+              background: "#0B0C0E",
+              border: "1px solid var(--tvx-border)",
+              fontFamily: "var(--tvx-mono)",
+              fontSize: 12,
+              color: "#D1D5DB",
+              whiteSpace: "pre-wrap",
+            }}
+          >
+            {diffText}
+          </pre>
+        )}
       </Modal>
 
       {/* Visual chmod Dialog */}

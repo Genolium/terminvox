@@ -76,6 +76,19 @@ textarea:focus-visible {
   overflow-y: auto !important;
 }
 
+.lg-input {
+  width: 100%;
+  max-width: none;
+}
+
+.tvx-no-scrollbar {
+  scrollbar-width: none;
+}
+
+.tvx-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

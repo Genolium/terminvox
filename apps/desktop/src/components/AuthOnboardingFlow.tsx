@@ -1,0 +1,442 @@
+import { useEffect, useState } from "react";
+import { Button, Checkbox, Glass, Input, SegmentedControl } from "glisse";
+import { buildImportedEntities, parseOpenSshConfig, type HostConfig, type PortForwardRule } from "@terminvox/core";
+import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
+
+export function AuthOnboardingFlow() {
+  const gatewayOnline = useTerminvoxStore((s) => s.gatewayOnline);
+  const syncServerUrl = useTerminvoxStore((s) => s.syncServerUrl);
+  const setSyncServerUrl = useTerminvoxStore((s) => s.setSyncServerUrl);
+  const registerAccount = useTerminvoxStore((s) => s.registerAccount);
+  const loginAccount = useTerminvoxStore((s) => s.loginAccount);
+  const chooseLocalMode = useTerminvoxStore((s) => s.chooseLocalMode);
+  const completeOnboarding = useTerminvoxStore((s) => s.completeOnboarding);
+  const hasEncryptedVaultOnDisk = useTerminvoxStore((s) => s.hasEncryptedVaultOnDisk);
+  const snapshot = useTerminvoxStore((s) => s.snapshot);
+
+  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const [authTab, setAuthTab] = useState<"login" | "register">("login");
+  const [email, setEmail] = useState("");
+  const [displayName, setDisplayName] = useState("");
+  const [password, setPassword] = useState("");
+  const [showServerField, setShowServerField] = useState(false);
+
+  const [masterPassword, setMasterPassword] = useState("");
+  const [confirmMaster, setConfirmMaster] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [discoveredSshPath, setDiscoveredSshPath] = useState<string | null>(null);
+  const [discoveredHosts, setDiscoveredHosts] = useState<HostConfig[]>([]);
+  const [discoveredTunnels, setDiscoveredTunnels] = useState<PortForwardRule[]>([]);
+  const [shouldImportSsh, setShouldImportSsh] = useState(false);
+
+  useEffect(() => {
+    if (step !== 3) return;
+    let cancelled = false;
+    void backend
+      .importLocalSshConfig()
+      .then((res) => {
+        if (cancelled || !res.raw.trim()) return;
+        const drafts = parseOpenSshConfig(res.raw);
+        if (drafts.length > 0) {
+          const built = buildImportedEntities(drafts, snapshot.vaults[0].id);
+          setDiscoveredSshPath(res.path);
+          setDiscoveredHosts(built.hosts);
+          setDiscoveredTunnels(built.tunnels);
+        }
+      })
+      .catch(() => {
+        // Ignore if gateway unreachable or file absent
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [step, snapshot.vaults]);
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (!email.trim() || !password) {
+      setError("Введите email и пароль аккаунта.");
+      return;
+    }
+    setBusy(true);
+    try {
+      if (authTab === "register") {
+        await registerAccount(email.trim(), password, displayName.trim() || undefined);
+      } else {
+        await loginAccount(email.trim(), password);
+      }
+      if (useTerminvoxStore.getState().lifecycle === "locked") {
+        return;
+      }
+      setStep(2);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Не удалось выполнить вход.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLocalStart = () => {
+    setError(null);
+    chooseLocalMode();
+    setStep(2);
+  };
+
+  const handleVaultPasswordSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (masterPassword.length < 6) {
+      setError("Мастер-пароль должен содержать не менее 6 символов.");
+      return;
+    }
+    if (masterPassword !== confirmMaster) {
+      setError("Введённые пароли не совпадают.");
+      return;
+    }
+    setStep(3);
+  };
+
+  const handleFinish = async (importSelected: boolean) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await completeOnboarding({
+        masterPassword: masterPassword || undefined,
+        importedHosts: importSelected ? discoveredHosts : [],
+        importedTunnels: importSelected ? discoveredTunnels : [],
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Ошибка сохранения сейфа.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const strengthScore =
+    masterPassword.length === 0
+      ? 0
+      : masterPassword.length < 6
+        ? 1
+        : masterPassword.length < 10
+          ? 2
+          : /[A-Z0-9!@#$%^&*]/.test(masterPassword)
+            ? 4
+            : 3;
+
+  return (
+    <div
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 80,
+        background: "#0B0C0E",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: 16,
+      }}
+    >
+      <div style={{ width: 460, maxWidth: "100%" }}>
+        <Glass
+          variant="regular"
+          style={{
+            borderRadius: 22,
+            padding: 24,
+            display: "flex",
+            flexDirection: "column",
+            gap: 18,
+          }}
+        >
+          {/* Header with Theremin Wave & Step */}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <svg width="24" height="14" viewBox="0 0 22 14" fill="none" aria-hidden="true">
+                <path
+                  d="M1 7C3.8 1.5 6.8 1.5 9.6 7C12.4 12.5 15.4 12.5 18.2 7C19.4 4.5 20.4 4.5 21 7"
+                  stroke="#38BDF8"
+                  strokeWidth="1.75"
+                  strokeLinecap="round"
+                />
+              </svg>
+              <span style={{ fontSize: 15, fontWeight: 600 }}>Terminvox</span>
+            </div>
+            <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "#9CA3AF" }}>Шаг {step} из 3</span>
+          </div>
+
+          {step === 1 && (
+            <>
+              <div>
+                <h1 style={{ fontSize: 20, fontWeight: 600, marginBottom: 6 }}>Аккаунт синхронизации или локальный старт</h1>
+                <p style={{ fontSize: 13, color: "#9CA3AF", lineHeight: 1.5 }}>
+                  Войдите в VoxSync (Cloud или Self-Hosted) для синхронизации хостов и ключей, либо работайте автономно на одном устройстве.
+                </p>
+              </div>
+
+              <SegmentedControl
+                aria-label="Режим аккаунта"
+                size="sm"
+                value={authTab}
+                onValueChange={(v) => {
+                  setAuthTab(v as "login" | "register");
+                  setError(null);
+                }}
+                items={[
+                  { value: "login", label: "Вход" },
+                  { value: "register", label: "Регистрация" },
+                ]}
+              />
+
+              <form onSubmit={handleAuthSubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                {authTab === "register" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <label htmlFor="onb-name" style={{ fontSize: 12, color: "#D1D5DB" }}>
+                      Имя (необязательно)
+                    </label>
+                    <Input id="onb-name" style={{ width: "100%" }} value={displayName} onValueChange={setDisplayName} placeholder="Alex Rivera" />
+                  </div>
+                )}
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <label htmlFor="onb-email" style={{ fontSize: 12, color: "#D1D5DB" }}>
+                    Email
+                  </label>
+                  <Input
+                    id="onb-email"
+                    type="email"
+                    style={{ width: "100%" }}
+                    value={email}
+                    onValueChange={setEmail}
+                    placeholder="engineer@company.io"
+                  />
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <label htmlFor="onb-pass" style={{ fontSize: 12, color: "#D1D5DB" }}>
+                    Пароль аккаунта
+                  </label>
+                  <Input
+                    id="onb-pass"
+                    type="password"
+                    style={{ width: "100%" }}
+                    value={password}
+                    onValueChange={setPassword}
+                    placeholder="Минимум 6 символов"
+                  />
+                </div>
+
+                {showServerField ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <label htmlFor="onb-srv" style={{ fontSize: 12, color: "#D1D5DB" }}>
+                      Сервер VoxSync (Self-Hosted / Gateway)
+                    </label>
+                    <Input id="onb-srv" size="sm" style={{ width: "100%" }} value={syncServerUrl} onValueChange={setSyncServerUrl} />
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setShowServerField(true)}
+                    style={{
+                      alignSelf: "flex-start",
+                      border: "none",
+                      background: "transparent",
+                      color: "#38BDF8",
+                      fontSize: 12,
+                      cursor: "pointer",
+                      padding: 0,
+                    }}
+                  >
+                    Указать свой Self-Hosted сервер ({syncServerUrl})
+                  </button>
+                )}
+
+                {!gatewayOnline && (
+                  <div style={{ fontSize: 12, color: "#FBBF24" }}>
+                    Шлюз {syncServerUrl} сейчас недоступен — для работы без сервера выберите локальный режим ниже.
+                  </div>
+                )}
+
+                {error && <div style={{ fontSize: 12.5, color: "#FCA5A5" }}>{error}</div>}
+
+                <Button type="submit" variant="filled" loading={busy} disabled={!gatewayOnline}>
+                  {authTab === "register" ? "Создать аккаунт и продолжить" : "Войти и продолжить"}
+                </Button>
+              </form>
+
+              <div
+                style={{
+                  borderTop: "1px solid rgba(255, 255, 255, 0.1)",
+                  paddingTop: 14,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <Button type="button" onClick={handleLocalStart}>
+                  Работать локально без аккаунта
+                </Button>
+                <p style={{ fontSize: 11.5, color: "#9CA3AF", textAlign: "center" }}>
+                  Подключить аккаунт VoxSync и облачную синхронизацию можно в любой момент в Настройках.
+                </p>
+              </div>
+            </>
+          )}
+
+          {step === 2 && (
+            <>
+              <div>
+                <h1 style={{ fontSize: 20, fontWeight: 600, marginBottom: 6 }}>Мастер-пароль шифрования (E2EE)</h1>
+                <p style={{ fontSize: 13, color: "#9CA3AF", lineHeight: 1.5 }}>
+                  Ключ XChaCha20-Poly1305 вычисляется только на вашем устройстве. Сервер никогда не видит пароли и приватные SSH-ключи.
+                </p>
+              </div>
+
+              <form onSubmit={handleVaultPasswordSubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <label htmlFor="onb-master" style={{ fontSize: 12, color: "#D1D5DB" }}>
+                    Мастер-пароль сейфа
+                  </label>
+                  <Input
+                    id="onb-master"
+                    type="password"
+                    style={{ width: "100%" }}
+                    value={masterPassword}
+                    onValueChange={setMasterPassword}
+                    placeholder="Надёжная фраза..."
+                  />
+                </div>
+
+                <div style={{ display: "flex", gap: 4 }}>
+                  {[1, 2, 3, 4].map((lvl) => (
+                    <span
+                      key={lvl}
+                      style={{
+                        flex: 1,
+                        height: 4,
+                        borderRadius: 2,
+                        background:
+                          strengthScore >= lvl
+                            ? strengthScore <= 1
+                              ? "#EF4444"
+                              : strengthScore <= 2
+                                ? "#F59E0B"
+                                : "#10B981"
+                            : "#23262E",
+                      }}
+                    />
+                  ))}
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <label htmlFor="onb-master-confirm" style={{ fontSize: 12, color: "#D1D5DB" }}>
+                    Повторите мастер-пароль
+                  </label>
+                  <Input
+                    id="onb-master-confirm"
+                    type="password"
+                    style={{ width: "100%" }}
+                    value={confirmMaster}
+                    onValueChange={setConfirmMaster}
+                    placeholder="Повторите ввод..."
+                  />
+                </div>
+
+                {error && <div style={{ fontSize: 12.5, color: "#FCA5A5" }}>{error}</div>}
+
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginTop: 4 }}>
+                  <Button type="button" onClick={() => setStep(1)}>
+                    Назад
+                  </Button>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    {!hasEncryptedVaultOnDisk && (
+                      <Button
+                        type="button"
+                        onClick={() => {
+                          setMasterPassword("");
+                          setError(null);
+                          setStep(3);
+                        }}
+                      >
+                        Без пароля
+                      </Button>
+                    )}
+                    <Button type="submit" variant="filled">
+                      Зашифровать сейф
+                    </Button>
+                  </div>
+                </div>
+              </form>
+            </>
+          )}
+
+          {step === 3 && (
+            <>
+              <div>
+                <h1 style={{ fontSize: 20, fontWeight: 600, marginBottom: 6 }}>Сейф готов к работе</h1>
+                <p style={{ fontSize: 13, color: "#9CA3AF", lineHeight: 1.5 }}>
+                  Откроется чистый список серверов. Вы можете сразу перенести хосты из локального конфига OpenSSH или начать с нуля.
+                </p>
+              </div>
+
+              {discoveredHosts.length > 0 ? (
+                <div
+                  style={{
+                    padding: 14,
+                    borderRadius: 12,
+                    border: "1px solid rgba(56, 189, 248, 0.35)",
+                    background: "rgba(56, 189, 248, 0.08)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ fontSize: 13.5, fontWeight: 600 }}>
+                    Найден конфиг {discoveredSshPath}
+                  </div>
+                  <div style={{ fontSize: 12.5, color: "#D1D5DB" }}>
+                    Обнаружено серверов: {discoveredHosts.length}
+                    {discoveredTunnels.length > 0 ? `, туннелей: ${discoveredTunnels.length}` : ""}.
+                  </div>
+                  <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer" }}>
+                    <Checkbox checked={shouldImportSsh} onCheckedChange={setShouldImportSsh} />
+                    <span>Импортировать найденные серверы при входе</span>
+                  </label>
+                </div>
+              ) : (
+                <div
+                  style={{
+                    padding: 14,
+                    borderRadius: 12,
+                    border: "1px solid var(--tvx-border)",
+                    background: "var(--tvx-surface)",
+                    fontSize: 12.5,
+                    color: "#9CA3AF",
+                  }}
+                >
+                  Конфигурация `~/.ssh/config` пуста или не найдена. Добавить первый сервер или импортировать PuTTY/OpenSSH можно на экране «Хосты».
+                </div>
+              )}
+
+              {error && <div style={{ fontSize: 12.5, color: "#FCA5A5" }}>{error}</div>}
+
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                <Button type="button" onClick={() => setStep(2)}>
+                  Назад
+                </Button>
+                <Button
+                  variant="filled"
+                  loading={busy}
+                  onClick={() => void handleFinish(discoveredHosts.length > 0 && shouldImportSsh)}
+                >
+                  {discoveredHosts.length > 0 && shouldImportSsh ? "Импортировать и открыть Хосты" : "Начать с чистого сейфа"}
+                </Button>
+              </div>
+            </>
+          )}
+        </Glass>
+      </div>
+    </div>
+  );
+}

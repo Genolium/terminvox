@@ -348,4 +348,53 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
     expect(pulled.latestRevision).toBe(1);
     expect(pulled.envelopes).toHaveLength(1);
   });
+
+  it("registers users, isolates encrypted vaults per user, tracks audit logs, and revokes tokens on logout", async () => {
+    const clientA = new WsBridgeTransport(`http://127.0.0.1:${gatewayPort}`, null);
+    const clientB = new WsBridgeTransport(`http://127.0.0.1:${gatewayPort}`, null);
+
+    const regA = await clientA.authRegister({
+      email: "alice@terminvox.dev",
+      password: "strong-password-A",
+      displayName: "Alice",
+      deviceName: "MacBook Pro",
+    });
+    expect(regA.user.email).toBe("alice@terminvox.dev");
+    expect(clientA.getAuthToken()).toBe(regA.token);
+
+    const regB = await clientB.authRegister({
+      email: "bob@terminvox.dev",
+      password: "strong-password-B",
+      displayName: "Bob",
+      deviceName: "Linux Workstation",
+    });
+    expect(regB.user.id).not.toBe(regA.user.id);
+
+    const keyA = generateVaultKey();
+    const blobA = encryptPayload(keyA, { secret: "alice-only" }, "vault:a:1");
+    await clientA.saveEncryptedVault({ saltB64: "c2FsdEE=", blob: blobA, updatedAt: 100 });
+
+    const vaultSeenByB = await clientB.loadEncryptedVault();
+    expect(vaultSeenByB).toBeNull();
+
+    const vaultSeenByA = await clientA.loadEncryptedVault();
+    expect(vaultSeenByA?.blob.ciphertextB64).toBe(blobA.ciphertextB64);
+
+    await clientA.appendAuditLog("ssh.connect", "10.0.0.10");
+    const auditA = await clientA.listAuditLogs();
+    expect(auditA.logs.some((l) => l.action === "ssh.connect" && l.target === "10.0.0.10")).toBe(true);
+
+    await clientA.authLogout();
+    expect(clientA.getAuthToken()).toBeNull();
+    await expect(clientA.authMe()).rejects.toThrow();
+
+    const relogin = await clientA.authLogin({
+      email: "alice@terminvox.dev",
+      password: "strong-password-A",
+      deviceName: "Windows Desktop",
+    });
+    expect(relogin.user.email).toBe("alice@terminvox.dev");
+    const me = await clientA.authMe();
+    expect(me.devices.length).toBeGreaterThanOrEqual(1);
+  });
 });
