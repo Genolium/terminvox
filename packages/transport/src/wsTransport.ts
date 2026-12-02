@@ -21,6 +21,18 @@ const AUTH_TOKEN_KEY = "terminvox_auth_token";
 const MAX_PENDING_WS_MESSAGES = 256;
 const HTTP_TIMEOUT_MS = 25_000;
 
+function isMixedContentUrl(url: string): boolean {
+  if (typeof window === "undefined" || window.location?.protocol !== "https:") return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "ws:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]";
+  } catch {
+    return false;
+  }
+}
+
 export class WsBridgeTransport implements TerminvoxBackend {
   private baseUrl: string;
   private authToken: string | null;
@@ -77,13 +89,19 @@ export class WsBridgeTransport implements TerminvoxBackend {
 
   private ensureWs(): WebSocket | null {
     if (typeof WebSocket === "undefined") return null;
+    if (isMixedContentUrl(this.baseUrl)) return null;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return this.ws;
     }
 
     // Never place Bearer tokens inside query strings (prevents leakage into proxy/server logs)
     const wsUrl = this.baseUrl.replace(/^http/i, "ws") + "/ws";
-    const sock = new WebSocket(wsUrl);
+    let sock: WebSocket;
+    try {
+      sock = new WebSocket(wsUrl);
+    } catch {
+      return null;
+    }
     this.ws = sock;
 
     sock.addEventListener("open", () => {
@@ -148,6 +166,13 @@ export class WsBridgeTransport implements TerminvoxBackend {
   }
 
   private async request<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+    if (isMixedContentUrl(this.baseUrl)) {
+      const err = new Error(
+        "Блокировка Mixed Content: со страницы HTTPS браузер запрещает запросы к HTTP-шлюзу. Откройте напрямую URL вашего сервера или настройте HTTPS."
+      ) as Error & { code?: string };
+      err.code = "MIXED_CONTENT";
+      throw err;
+    }
     const headers: Record<string, string> = {};
     if (body !== undefined) headers["Content-Type"] = "application/json";
     if (this.authToken) headers["Authorization"] = `Bearer ${this.authToken}`;
@@ -182,8 +207,12 @@ export class WsBridgeTransport implements TerminvoxBackend {
     };
   }
 
-  health() {
-    return this.request<{ ok: boolean; version: string; platform: string; cwd: string }>("/api/health");
+  async health() {
+    const res = await this.request<{ ok: boolean; version: string; platform: string; cwd: string }>("/api/health");
+    if (res.ok && this.listeners.size > 0) {
+      this.ensureWs();
+    }
+    return res;
   }
 
   async authRegister(params: {

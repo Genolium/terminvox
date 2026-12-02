@@ -255,11 +255,44 @@ export function AuthOnboardingFlow() {
                   </button>
                 )}
 
-                {!gatewayOnline && (
-                  <div style={{ fontSize: 12, color: "var(--tvx-warning)" }}>
-                    Шлюз {syncServerUrl} сейчас недоступен — для работы без сервера выберите локальный режим ниже.
-                  </div>
-                )}
+                {!gatewayOnline && (() => {
+                  const trimmedUrl = syncServerUrl.trim();
+                  const isMixedContentBlocked =
+                    typeof window !== "undefined" &&
+                    window.location.protocol === "https:" &&
+                    trimmedUrl.startsWith("http://") &&
+                    !trimmedUrl.includes("127.0.0.1") &&
+                    !trimmedUrl.includes("localhost");
+                  if (isMixedContentBlocked) {
+                    return (
+                      <div
+                        style={{
+                          fontSize: 12,
+                          color: "var(--tvx-warning)",
+                          lineHeight: 1.5,
+                          padding: "8px 10px",
+                          borderRadius: 10,
+                          border: "1px solid color-mix(in srgb, var(--tvx-warning) 35%, transparent)",
+                          background: "color-mix(in srgb, var(--tvx-warning) 8%, transparent)",
+                        }}
+                      >
+                        Со страницы HTTPS браузер блокирует подключение к <code>http://</code>-шлюзу (Mixed Content).{" "}
+                        <a
+                          href={trimmedUrl}
+                          style={{ color: "var(--tvx-accent)", textDecoration: "underline", wordBreak: "break-all" }}
+                        >
+                          Открыть напрямую {trimmedUrl}
+                        </a>{" "}
+                        или настройте HTTPS (Caddy/Nginx), либо выберите локальный режим ниже.
+                      </div>
+                    );
+                  }
+                  return (
+                    <div style={{ fontSize: 12, color: "var(--tvx-warning)" }}>
+                      Шлюз {syncServerUrl} сейчас недоступен — для работы без сервера выберите локальный режим ниже.
+                    </div>
+                  );
+                })()}
 
                 {error && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{error}</div>}
 

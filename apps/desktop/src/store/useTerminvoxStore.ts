@@ -158,6 +158,22 @@ function clearSessionBuffer(sessionId: string): void {
   sessionBuffers.delete(sessionId);
 }
 
+const MIXED_CONTENT_STATUS =
+  "Блокировка Mixed Content: со страницы HTTPS браузер запрещает HTTP-шлюз. Откройте напрямую сам сервер или настройте HTTPS.";
+
+function isMixedContentBlocked(url: string, err?: unknown): boolean {
+  if ((err as { code?: string } | null)?.code === "MIXED_CONTENT") return true;
+  if (typeof window === "undefined" || window.location.protocol !== "https:") return false;
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "ws:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]";
+  } catch {
+    return false;
+  }
+}
+
 function emitBufferedChunkToListeners(sessionId: string, chunk: string): void {
   appendSessionBuffer(sessionId, chunk);
   const subs = dataListeners.get(sessionId);
@@ -720,7 +736,11 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     bootstrap: () => {
       if (bootstrapInFlight) return bootstrapInFlight;
       bootstrapInFlight = (async () => {
-        ensureEventSubscription();
+        try {
+          ensureEventSubscription();
+        } catch {
+          // Transport event stream must never abort vault initialization (e.g. Mixed Content SecurityError)
+        }
         const urlParams = new URLSearchParams(window.location.search);
         const roomParam = urlParams.get("room");
         if (roomParam) {
@@ -791,7 +811,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
 
           await get().refreshTunnels();
           await get().refreshAuditLogs();
-        } catch {
+        } catch (err) {
           const done = localStorage.getItem(ONBOARDING_DONE_KEY) === "1";
           let nextSnap = createEmptySnapshot();
           const plainRaw = localStorage.getItem(PLAIN_VAULT_KEY);
@@ -802,11 +822,13 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
               // Ignore
             }
           }
+          const isMixedContent = isMixedContentBlocked(backend.getBaseUrl(), err);
           set({
             gatewayOnline: false,
             snapshot: nextSnap,
             lifecycle: done ? "ready" : "onboarding",
             section: "hosts",
+            ...(isMixedContent ? { syncStatus: MIXED_CONTENT_STATUS } : {}),
           });
         }
       })();
@@ -817,8 +839,11 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       try {
         const health = await backend.health();
         set({ gatewayOnline: health.ok, gatewayPlatform: health.platform });
-      } catch {
-        set({ gatewayOnline: false });
+      } catch (err) {
+        set({
+          gatewayOnline: false,
+          ...(isMixedContentBlocked(backend.getBaseUrl(), err) ? { syncStatus: MIXED_CONTENT_STATUS } : {}),
+        });
       }
     },
 
@@ -1764,17 +1789,11 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       if (syncInFlight) return syncInFlight;
       const st = get();
       const targetUrl = st.syncServerUrl.trim();
-      if (
-        typeof window !== "undefined" &&
-        window.location.protocol === "https:" &&
-        targetUrl.startsWith("http://") &&
-        !targetUrl.includes("127.0.0.1") &&
-        !targetUrl.includes("localhost")
-      ) {
+      if (isMixedContentBlocked(targetUrl)) {
         if (!opts?.silent) {
           set({
             gatewayOnline: false,
-            syncStatus: "Блокировка Mixed Content: со страницы HTTPS браузер запрещает HTTP-шлюз. Откройте напрямую сам сервер или настройте HTTPS.",
+            syncStatus: MIXED_CONTENT_STATUS,
           });
         }
         return;
