@@ -256,7 +256,7 @@ export async function createGatewayServer(dataDir?: string) {
           200,
           {
             ok: true,
-            version: "2.1.2",
+            version: "2.1.3",
             platform: process.platform,
             cwd: disableHostLocal ? "/" : os.homedir(),
             hostLocalDisabled: disableHostLocal,

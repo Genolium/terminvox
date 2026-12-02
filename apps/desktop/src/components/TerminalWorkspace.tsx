@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Button, Checkbox, Dialog, Glass, Input, Modal, Select } from "glisse";
-import { FolderOpen, History } from "lucide-react";
+import { FolderOpen, History, X } from "lucide-react";
 import { renderSnippet, TERMIUS_THEMES, getThemeById } from "@terminvox/core";
 import type { VoxPulseMetrics } from "@terminvox/transport";
 import {
@@ -37,6 +37,16 @@ interface CommandSuggestion {
   label?: string;
 }
 
+interface SuggestionAnchor {
+  placement: "below" | "above" | "toolbar";
+  top?: number;
+  bottom?: number;
+  left?: number;
+  right?: number;
+  maxWidth: number;
+  maxHeight: number;
+}
+
 function TerminalPane({
   tabId,
   paneId,
@@ -50,6 +60,7 @@ function TerminalPane({
   session: LiveSession;
   isVisible: boolean;
 }) {
+  const paneRef = useRef<HTMLElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -93,12 +104,20 @@ function TerminalPane({
   const [isAltBuffer, setIsAltBuffer] = useState(false);
 
   const currentLineRef = useRef("");
+  const promptEndColRef = useRef<number | null>(null);
   const suggestionsRef = useRef<CommandSuggestion[]>([]);
   const selectedIdxRef = useRef(0);
   const hasMovedSelectionRef = useRef(false);
   const historyOpenRef = useRef(false);
   const popupVisibleRef = useRef(false);
   const applySuggestionRef = useRef<(cmd: string, executeNow: boolean) => void>(() => {});
+  const [suggestionAnchor, setSuggestionAnchor] = useState<SuggestionAnchor>({
+    placement: "below",
+    top: 46,
+    left: 14,
+    maxWidth: 460,
+    maxHeight: 210,
+  });
 
   const [pulseOpen, setPulseOpen] = useState(false);
   const [pulseData, setPulseData] = useState<VoxPulseMetrics | null>(null);
@@ -186,7 +205,7 @@ function TerminalPane({
       }
     }
 
-    const combined = [...prefixMatches, ...subMatches].slice(0, 6);
+    const combined = [...prefixMatches, ...subMatches].slice(0, historyOpen ? 6 : 5);
     if (!historyOpen && combined.length === 1 && combined[0].cmd === typedLine) {
       return [];
     }
@@ -200,6 +219,97 @@ function TerminalPane({
     !searchOpen &&
     (historyOpen || (!isAltBuffer && typedLine.trim().length > 0 && dismissedPrefix !== typedLine));
 
+  const recomputeAnchor = useCallback(() => {
+    const paneEl = paneRef.current;
+    const hostEl = containerRef.current;
+    const term = termRef.current;
+    if (!paneEl || !hostEl || !term) return;
+
+    const paneRect = paneEl.getBoundingClientRect();
+    const hostRect = hostEl.getBoundingClientRect();
+    if (paneRect.width === 0 || paneRect.height === 0) return;
+
+    if (historyOpenRef.current && currentLineRef.current.trim().length === 0) {
+      setSuggestionAnchor({
+        placement: "toolbar",
+        top: 46,
+        right: 14,
+        maxWidth: Math.round(Math.min(480, Math.max(240, paneRect.width - 28))),
+        maxHeight: 260,
+      });
+      return;
+    }
+
+    const screenEl = (hostEl.querySelector(".xterm-screen") as HTMLElement | null) ?? hostEl;
+    const screenRect = screenEl.getBoundingClientRect();
+    const rows = Math.max(term.rows, 1);
+    const cols = Math.max(term.cols, 1);
+    const cellH = screenRect.height / rows;
+    const cellW = screenRect.width / cols;
+
+    const buf = term.buffer.active;
+    const visibleCursorY = Math.max(0, Math.min(rows - 1, buf.cursorY + (buf.baseY - buf.viewportY)));
+    let startBufRow = buf.cursorY;
+    while (startBufRow > 0 && buf.getLine(buf.baseY + startBufRow)?.isWrapped) {
+      startBufRow--;
+    }
+    const wrappedSpan = buf.cursorY - startBufRow;
+    const visibleStartRow = Math.max(0, visibleCursorY - wrappedSpan);
+
+    const inputTopPx = (screenRect.top - paneRect.top) + visibleStartRow * cellH;
+    const inputBottomPx = (screenRect.top - paneRect.top) + (visibleCursorY + 1) * cellH;
+
+    const topLimit = Math.max(44, hostRect.top - paneRect.top + 4);
+    const bottomLimit = hostRect.bottom - paneRect.top - 4;
+    const gap = 8;
+
+    const spaceBelow = bottomLimit - (inputBottomPx + gap);
+    const spaceAbove = inputTopPx - gap - topLimit;
+
+    const anchorCol =
+      wrappedSpan === 0
+        ? (promptEndColRef.current ?? Math.max(0, buf.cursorX - currentLineRef.current.length))
+        : 0;
+    const rawLeft = (screenRect.left - paneRect.left) + anchorCol * cellW;
+    const left = Math.round(Math.max(12, Math.min(rawLeft, Math.max(12, paneRect.width - 300))));
+    const maxWidth = Math.round(Math.min(480, Math.max(220, paneRect.width - left - 12)));
+
+    const count = suggestionsRef.current.length;
+    const desiredHeight = Math.min(34 + count * 32, 165);
+    if (spaceBelow >= desiredHeight || spaceBelow >= spaceAbove) {
+      setSuggestionAnchor({
+        placement: "below",
+        top: Math.round(inputBottomPx + gap),
+        left,
+        maxWidth,
+        maxHeight: Math.max(92, Math.floor(spaceBelow)),
+      });
+    } else {
+      setSuggestionAnchor({
+        placement: "above",
+        bottom: Math.round(paneRect.height - inputTopPx + gap),
+        left,
+        maxWidth,
+        maxHeight: Math.max(92, Math.floor(spaceAbove)),
+      });
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!showSuggestionPopup || !isVisible) return;
+    recomputeAnchor();
+  }, [
+    showSuggestionPopup,
+    isVisible,
+    typedLine,
+    historyOpen,
+    suggestions.length,
+    isMobileViewport,
+    touchBarForced,
+    terminalFontSize,
+    recomputeAnchor,
+  ]);
+
   const applySuggestion = (cmd: string, executeNow: boolean) => {
     const cur = currentLineRef.current;
     const suffix = executeNow ? "\r" : "";
@@ -212,10 +322,14 @@ function TerminalPane({
     if (executeNow) {
       useTerminvoxStore.getState().recordCommand(cmd);
       currentLineRef.current = "";
+      promptEndColRef.current = null;
       setTypedLine("");
       setHistoryOpen(false);
       setDismissedPrefix(null);
     } else {
+      if (promptEndColRef.current === null && termRef.current) {
+        promptEndColRef.current = Math.max(0, termRef.current.buffer.active.cursorX - cur.length);
+      }
       currentLineRef.current = cmd;
       setTypedLine(cmd);
       setDismissedPrefix(null);
@@ -374,19 +488,26 @@ function TerminalPane({
             useTerminvoxStore.getState().recordCommand(submitted);
           }
           line = "";
+          promptEndColRef.current = null;
           changed = true;
         } else if (ch === "\x7f" || ch === "\b") {
           if (line.length > 0) {
             line = line.slice(0, -1);
+            if (line.length === 0) promptEndColRef.current = null;
             changed = true;
           }
         } else if (ch === "\x15" || ch === "\x03" || ch === "\x04" || ch === "\x0c") {
           line = "";
+          promptEndColRef.current = null;
           changed = true;
         } else if (ch === "\x17") {
           line = line.replace(/\s*\S+\s*$/, "");
+          if (line.length === 0) promptEndColRef.current = null;
           changed = true;
         } else if (ch >= " ") {
+          if (line.length === 0 && promptEndColRef.current === null) {
+            promptEndColRef.current = term.buffer.active.cursorX;
+          }
           line += ch;
           changed = true;
         }
@@ -404,6 +525,16 @@ function TerminalPane({
       setIsAltBuffer(buf.type === "alternate");
     });
 
+    let anchorRaf: number | null = null;
+    const scheduleAnchorUpdate = () => {
+      if (!popupVisibleRef.current || anchorRaf !== null) return;
+      anchorRaf = requestAnimationFrame(() => {
+        anchorRaf = null;
+        recomputeAnchor();
+      });
+    };
+    const cursorSub = term.onCursorMove(scheduleAnchorUpdate);
+
     const unsubStream = subscribeSessionData(session.id, (chunk) => {
       term.write(chunk);
       if (recordingRef.current) {
@@ -417,6 +548,7 @@ function TerminalPane({
       try {
         fit.fit();
         backend.resizeTerminal(session.id, term.cols, term.rows);
+        scheduleAnchorUpdate();
       } catch {
         // Ignore transient zero-size layout ticks
       }
@@ -424,9 +556,11 @@ function TerminalPane({
     resizeObs.observe(el);
 
     return () => {
+      if (anchorRaf !== null) cancelAnimationFrame(anchorRaf);
       el.removeEventListener("paste", onDomPaste, true);
       resizeObs.disconnect();
       unsubStream();
+      cursorSub.dispose();
       bufferSub.dispose();
       dataSub.dispose();
       term.dispose();
@@ -563,6 +697,7 @@ function TerminalPane({
 
   return (
     <section
+      ref={paneRef}
       aria-label={`Терминал ${session.title}`}
       data-tab-id={tabId}
       onMouseDown={() => setActivePane(paneId)}
@@ -853,17 +988,24 @@ function TerminalPane({
         <div
           role="listbox"
           aria-label="Подсказки команд"
+          data-placement={suggestionAnchor.placement}
           style={{
             position: "absolute",
-            left: 14,
-            bottom: (isMobileViewport || touchBarForced) && isFocused ? 58 : 14,
-            width: 560,
-            maxWidth: "calc(100% - 28px)",
+            ...(suggestionAnchor.top !== undefined ? { top: suggestionAnchor.top } : {}),
+            ...(suggestionAnchor.bottom !== undefined ? { bottom: suggestionAnchor.bottom } : {}),
+            ...(suggestionAnchor.left !== undefined ? { left: suggestionAnchor.left } : {}),
+            ...(suggestionAnchor.right !== undefined ? { right: suggestionAnchor.right } : {}),
+            width: "max-content",
+            minWidth: Math.min(260, suggestionAnchor.maxWidth),
+            maxWidth: suggestionAnchor.maxWidth,
+            maxHeight: suggestionAnchor.maxHeight,
+            overflowY: "auto",
             zIndex: 22,
-            background: "var(--tvx-surface)",
+            background: "color-mix(in srgb, var(--tvx-surface) 94%, transparent)",
+            backdropFilter: "blur(12px)",
             border: "1px solid var(--tvx-border)",
-            borderRadius: 12,
-            padding: 6,
+            borderRadius: 10,
+            padding: 5,
             boxShadow: "0 12px 32px rgba(0, 0, 0, 0.35)",
             display: "flex",
             flexDirection: "column",
@@ -875,34 +1017,61 @@ function TerminalPane({
               display: "flex",
               justifyContent: "space-between",
               alignItems: "center",
-              padding: "3px 8px 5px",
+              gap: 10,
+              padding: "2px 6px 4px",
               fontSize: 11,
               color: "var(--tvx-muted)",
             }}
           >
             <span>
-              {historyOpen
+              {historyOpen && typedLine.trim().length === 0
                 ? `Недавние команды (${suggestions.length})`
-                : "Подсказки из истории · Tab / → дополнить · ↑↓ выбор · Esc скрыть"}
+                : "Подсказки · Tab / → дополнить · ↑↓ выбор · Esc"}
             </span>
-            {historyOpen && commandHistory.length > 0 && (
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              {historyOpen && commandHistory.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearCommandHistory();
+                    setHistoryOpen(false);
+                  }}
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    color: "var(--tvx-danger)",
+                    fontSize: 11,
+                    cursor: "pointer",
+                  }}
+                >
+                  Очистить
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => {
-                  clearCommandHistory();
+                aria-label="Скрыть подсказки"
+                title="Скрыть подсказки (Esc)"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  setDismissedPrefix(currentLineRef.current);
                   setHistoryOpen(false);
+                  termRef.current?.focus();
                 }}
                 style={{
                   border: "none",
                   background: "transparent",
-                  color: "var(--tvx-danger)",
-                  fontSize: 11,
+                  color: "var(--tvx-muted)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  padding: 2,
+                  borderRadius: 4,
                   cursor: "pointer",
                 }}
               >
-                Очистить
+                <X size={12} strokeWidth={1.8} />
               </button>
-            )}
+            </div>
           </div>
           {suggestions.map((item, idx) => {
             const active = idx === Math.min(selectedSuggestionIdx, suggestions.length - 1);
