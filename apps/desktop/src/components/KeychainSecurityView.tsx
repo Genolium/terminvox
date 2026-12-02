@@ -2,7 +2,7 @@ import { useState } from "react";
 import { randomUuid } from "@terminvox/core";
 import { Button, Input, Modal, Select } from "glisse";
 import { useIsMobile } from "../hooks/useIsMobile";
-import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
+import { backend, formatLocalDateStamp, useTerminvoxStore } from "../store/useTerminvoxStore";
 
 function copyTextSafe(text: string): void {
   if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -59,7 +59,7 @@ export function KeychainSecurityView() {
 
   const handleGenerateKey = async () => {
     setFeedback(null);
-    const label = keyLabel.trim() || `${algo}-${new Date().toISOString().slice(0, 10)}`;
+    const label = keyLabel.trim() || `${algo}-${formatLocalDateStamp()}`;
     const res = await backend.generateSshKey(algo, label);
     const now = Date.now();
     await addKeyRecord({

@@ -1,4 +1,4 @@
-import type { PortForwardRule, SyncEnvelope } from "@terminvox/core";
+import { parseSafeJson, type PortForwardRule, type SyncEnvelope } from "@terminvox/core";
 import type {
   ActiveTunnelInfo,
   AuditLogEntry,
@@ -42,12 +42,17 @@ export class WsBridgeTransport implements TerminvoxBackend {
 
   constructor(baseUrl = "http://127.0.0.1:47821", initialToken?: string | null) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
-    this.authToken =
-      initialToken !== undefined
-        ? initialToken
-        : typeof localStorage !== "undefined"
-          ? localStorage.getItem(AUTH_TOKEN_KEY)
-          : null;
+    if (initialToken !== undefined) {
+      this.authToken = initialToken;
+    } else if (typeof localStorage !== "undefined") {
+      try {
+        this.authToken = localStorage.getItem(AUTH_TOKEN_KEY);
+      } catch {
+        this.authToken = null;
+      }
+    } else {
+      this.authToken = null;
+    }
   }
 
   getBaseUrl(): string {
@@ -73,14 +78,25 @@ export class WsBridgeTransport implements TerminvoxBackend {
   setAuthToken(token: string | null): void {
     this.authToken = token;
     if (typeof localStorage !== "undefined") {
-      if (token) localStorage.setItem(AUTH_TOKEN_KEY, token);
-      else localStorage.removeItem(AUTH_TOKEN_KEY);
+      try {
+        if (token) localStorage.setItem(AUTH_TOKEN_KEY, token);
+        else localStorage.removeItem(AUTH_TOKEN_KEY);
+      } catch {
+        // Storage may be unavailable in hardened privacy contexts
+      }
     }
     if (!token) {
       this.pendingMessages = [];
     }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: "auth", token }));
+      try {
+        this.ws.send(JSON.stringify({ type: "auth", token }));
+      } catch {
+        if (this.ws) {
+          this.ws.close();
+          this.ws = null;
+        }
+      }
     } else if (this.ws) {
       this.ws.close();
       this.ws = null;
@@ -105,22 +121,30 @@ export class WsBridgeTransport implements TerminvoxBackend {
     this.ws = sock;
 
     sock.addEventListener("open", () => {
-      if (this.authToken) {
-        sock.send(JSON.stringify({ type: "auth", token: this.authToken }));
-      }
-      while (this.pendingMessages.length > 0 && sock.readyState === WebSocket.OPEN) {
-        const msg = this.pendingMessages.shift();
-        if (msg) sock.send(msg);
+      try {
+        if (this.authToken) {
+          sock.send(JSON.stringify({ type: "auth", token: this.authToken }));
+        }
+        while (this.pendingMessages.length > 0 && sock.readyState === WebSocket.OPEN) {
+          const msg = this.pendingMessages.shift();
+          if (msg) sock.send(msg);
+        }
+      } catch {
+        if (this.ws === sock) this.ws = null;
       }
     });
 
     sock.addEventListener("message", (evt) => {
       try {
-        const parsed = JSON.parse(String(evt.data)) as TerminalServerEvent;
+        const parsed = parseSafeJson<TerminalServerEvent>(String(evt.data));
         for (const cb of this.listeners) cb(parsed);
       } catch {
         // Ignore malformed frame
       }
+    });
+
+    sock.addEventListener("error", () => {
+      if (this.ws === sock) this.ws = null;
     });
 
     sock.addEventListener("close", () => {
@@ -156,13 +180,17 @@ export class WsBridgeTransport implements TerminvoxBackend {
     const sock = this.ensureWs();
     if (!sock) return;
     if (sock.readyState === WebSocket.OPEN) {
-      sock.send(raw);
-    } else {
-      if (this.pendingMessages.length >= MAX_PENDING_WS_MESSAGES) {
-        this.pendingMessages.shift();
+      try {
+        sock.send(raw);
+        return;
+      } catch {
+        if (this.ws === sock) this.ws = null;
       }
-      this.pendingMessages.push(raw);
     }
+    if (this.pendingMessages.length >= MAX_PENDING_WS_MESSAGES) {
+      this.pendingMessages.shift();
+    }
+    this.pendingMessages.push(raw);
   }
 
   private async request<T>(path: string, method = "GET", body?: unknown): Promise<T> {
@@ -184,16 +212,37 @@ export class WsBridgeTransport implements TerminvoxBackend {
       signal: typeof AbortSignal !== "undefined" && "timeout" in AbortSignal ? AbortSignal.timeout(HTTP_TIMEOUT_MS) : undefined,
     });
     const text = await res.text();
-    const data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    let data: Record<string, unknown> = {};
+    let jsonValid = true;
+    if (text) {
+      try {
+        const parsed = parseSafeJson<unknown>(text);
+        if (parsed && typeof parsed === "object") {
+          data = parsed as Record<string, unknown>;
+        } else {
+          jsonValid = false;
+        }
+      } catch {
+        jsonValid = false;
+      }
+    }
     if (!res.ok) {
-      const err = new Error(String(data.error || `HTTP ${res.status}`)) as Error & {
+      const fallbackMsg = `HTTP ${res.status}${res.statusText ? `: ${res.statusText}` : ""}`;
+      const err = new Error(
+        jsonValid && typeof data.error === "string" && data.error ? data.error : fallbackMsg
+      ) as Error & {
         code?: string;
         status?: number;
         fingerprintSha256?: string;
       };
       err.status = res.status;
-      if (typeof data.code === "string") err.code = data.code;
-      if (typeof data.fingerprintSha256 === "string") err.fingerprintSha256 = data.fingerprintSha256;
+      if (jsonValid && typeof data.code === "string") err.code = data.code;
+      if (jsonValid && typeof data.fingerprintSha256 === "string") err.fingerprintSha256 = data.fingerprintSha256;
+      throw err;
+    }
+    if (!jsonValid) {
+      const err = new Error("Invalid JSON response from gateway") as Error & { status?: number };
+      err.status = res.status;
       throw err;
     }
     return data as T;

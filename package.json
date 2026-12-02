@@ -1,6 +1,6 @@
 {
   "name": "terminvox",
-  "version": "2.2.3",
+  "version": "2.3.0",
   "private": true,
   "description": "Terminvox — Cross-platform Zero-Knowledge E2EE SSH/SFTP Client & Infrastructure Command Center",
   "workspaces": [

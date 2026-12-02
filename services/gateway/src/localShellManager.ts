@@ -14,6 +14,7 @@ interface LocalSession {
 }
 
 const ALLOWED_SHELLS = new Set(["auto", "pwsh", "powershell", "cmd", "wsl", "bash", "zsh"]);
+const MAX_LINE_BUFFER_CHARS = 65_536;
 
 export class LocalShellManager {
   private sessions = new Map<string, LocalSession>();
@@ -24,6 +25,12 @@ export class LocalShellManager {
   }
 
   openSession(req: LocalShellRequest): SshSessionInfo {
+    if (typeof req.sessionId !== "string" || !req.sessionId.trim() || req.sessionId.length > 128) {
+      throw new Error("Invalid local shell sessionId");
+    }
+    if (this.sessions.has(req.sessionId)) {
+      this.close(req.sessionId);
+    }
     const requestedShell = req.shell || "auto";
     if (!ALLOWED_SHELLS.has(requestedShell)) {
       throw new Error(`Недопустимый профиль шелла: ${requestedShell}`);
@@ -119,9 +126,14 @@ export class LocalShellManager {
       sessionId: req.sessionId,
       data: banner,
     });
+    const writeStdin = (chunk: string) => {
+      if (!proc.killed && proc.stdin.writable) {
+        proc.stdin.write(chunk);
+      }
+    };
     if (isPowershell) {
       // Trigger PowerShell's own interactive prompt cleanly once after banner
-      proc.stdin.write("\n");
+      writeStdin("\n");
     }
 
     return {
@@ -135,7 +147,7 @@ export class LocalShellManager {
 
   write(sessionId: string, data: string): boolean {
     const s = this.sessions.get(sessionId);
-    if (!s) return false;
+    if (!s || s.proc.killed || !s.proc.stdin.writable) return false;
 
     if (!s.isWindowsShell) {
       s.proc.stdin.write(data);
@@ -147,7 +159,7 @@ export class LocalShellManager {
         const line = s.lineBuffer;
         s.lineBuffer = "";
         this.emit({ type: "data", sessionId, data: "\r\n" });
-        s.proc.stdin.write(line + "\n");
+        if (!s.proc.killed && s.proc.stdin.writable) s.proc.stdin.write(line + "\n");
       } else if (ch === "\x7f" || ch === "\b") {
         if (s.lineBuffer.length > 0) {
           s.lineBuffer = s.lineBuffer.slice(0, -1);
@@ -161,8 +173,8 @@ export class LocalShellManager {
       } else if (ch === "\x03") {
         s.lineBuffer = "";
         this.emit({ type: "data", sessionId, data: "^C\r\n" });
-        s.proc.stdin.write("\n");
-      } else if (ch >= " ") {
+        if (!s.proc.killed && s.proc.stdin.writable) s.proc.stdin.write("\n");
+      } else if (ch >= " " && s.lineBuffer.length < MAX_LINE_BUFFER_CHARS) {
         s.lineBuffer += ch;
         this.emit({ type: "data", sessionId, data: ch });
       }

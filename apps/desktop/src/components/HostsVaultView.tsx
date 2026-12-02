@@ -38,6 +38,14 @@ export function HostsVaultView() {
   const idsMap = useMemo(() => new Map(snapshot.identities.filter((i) => !i.deleted).map((i) => [i.id, i])), [snapshot.identities]);
   const keysMap = useMemo(() => new Map(snapshot.keys.filter((k) => !k.deleted).map((k) => [k.id, k])), [snapshot.keys]);
 
+  const effectiveByHostId = useMemo(
+    () =>
+      new Map(
+        activeHosts.map((h) => [h.id, resolveEffectiveHostConfig(h, groupsMap, idsMap, keysMap, snapshot.defaultThemeId)])
+      ),
+    [activeHosts, groupsMap, idsMap, keysMap, snapshot.defaultThemeId]
+  );
+
   const filteredHosts = useMemo(() => {
     const q = query.trim().toLowerCase();
     return activeHosts.filter((h) => {
@@ -202,7 +210,9 @@ export function HostsVaultView() {
 
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {filteredHosts.map((host) => {
-              const eff = resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
+              const eff =
+                effectiveByHostId.get(host.id) ??
+                resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
               const envColor =
                 host.environment === "prod"
                   ? "var(--tvx-danger)"
@@ -422,7 +432,9 @@ export function HostsVaultView() {
               </thead>
               <tbody>
                 {filteredHosts.map((host) => {
-                  const eff = resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
+                  const eff =
+                effectiveByHostId.get(host.id) ??
+                resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
                   const inheritedUser =
                     eff.inheritedFrom.username && eff.inheritedFrom.username !== "host"
                       ? eff.inheritedFrom.username

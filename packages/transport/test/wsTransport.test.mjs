@@ -133,3 +133,24 @@ test("WsBridgeTransport allows loopback http://127.0.0.1 on HTTPS pages", async 
     }
   );
 });
+
+test("WsBridgeTransport handles non-JSON HTML 502 proxy errors cleanly instead of SyntaxError", async () => {
+  await withGlobals(
+    {
+      window: { location: { protocol: "http:" } },
+      fetch: async () =>
+        new Response("<html><body><h1>502 Bad Gateway</h1></body></html>", {
+          status: 502,
+          statusText: "Bad Gateway",
+          headers: { "Content-Type": "text/html" },
+        }),
+    },
+    async () => {
+      const transport = new WsBridgeTransport("http://127.0.0.1:47821", null);
+      await assert.rejects(
+        () => transport.health(),
+        (err) => err && !(err instanceof SyntaxError) && err.status === 502 && /HTTP 502/.test(err.message)
+      );
+    }
+  );
+});

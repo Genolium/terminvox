@@ -103,16 +103,23 @@ export function buildSshClientConfig(
 }
 
 export async function connectSshClient(
-  host: SshConnectRequest["host"]
+  host: SshConnectRequest["host"],
+  depth = 0
 ): Promise<{ client: Client; jumpClient?: Client; fingerprintSha256: string; keyType: string }> {
+  if (depth > 3) {
+    throw new Error("Jump host chain depth exceeded (max 3 hops)");
+  }
   let jumpClient: Client | undefined;
   let sockStream: NodeJS.ReadWriteStream | undefined;
 
   if (host.jumpHost) {
-    const jumpConn = await connectSshClient({
-      ...host.jumpHost,
-      trustOnFirstUse: true,
-    });
+    const jumpConn = await connectSshClient(
+      {
+        ...host.jumpHost,
+        trustOnFirstUse: host.jumpHost.expectedFingerprintSha256 ? false : host.jumpHost.trustOnFirstUse !== false,
+      },
+      depth + 1
+    );
     jumpClient = jumpConn.client;
     try {
       sockStream = await new Promise<NodeJS.ReadWriteStream>((resolve, reject) => {
@@ -181,6 +188,7 @@ export function execSshCommand(
   command: string,
   timeoutMs = 12000
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const safeTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 12000;
   return new Promise((resolve, reject) => {
     const outDecoder = new StringDecoder("utf8");
     const errDecoder = new StringDecoder("utf8");
@@ -198,8 +206,8 @@ export function execSshCommand(
       } catch {
         // Ignore
       }
-      reject(new Error(`Command timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+      reject(new Error(`Command timed out after ${safeTimeout}ms`));
+    }, safeTimeout);
 
     client.exec(command, (err, stream) => {
       if (err) {
@@ -252,6 +260,12 @@ export class SshManager {
   }
 
   async openSession(req: SshConnectRequest): Promise<SshSessionInfo> {
+    if (typeof req.sessionId !== "string" || !req.sessionId.trim() || req.sessionId.length > 128) {
+      throw new Error("Invalid SSH sessionId");
+    }
+    if (this.sessions.has(req.sessionId)) {
+      this.close(req.sessionId);
+    }
     const start = Date.now();
     const { client, jumpClient, fingerprintSha256, keyType } = await connectSshClient(req.host);
     const rttMs = Date.now() - start;
@@ -337,17 +351,25 @@ export class SshManager {
       }
     });
 
-    stream.on("close", () => {
+    let finalized = false;
+    const finalize = () => {
+      if (finalized) return;
+      finalized = true;
       const remOut = outDecoder.end();
       const remErr = errDecoder.end();
       if (remOut) this.emit({ type: "data", sessionId: req.sessionId, data: remOut });
       if (remErr) this.emit({ type: "data", sessionId: req.sessionId, data: remErr });
 
-      this.sessions.delete(req.sessionId);
+      if (this.sessions.get(req.sessionId) === managed) {
+        this.sessions.delete(req.sessionId);
+      }
       client.end();
       if (jumpClient) jumpClient.end();
       this.emit({ type: "exit", sessionId: req.sessionId, code: 0 });
-    });
+    };
+
+    stream.on("close", finalize);
+    client.on("close", finalize);
 
     client.on("error", (err) => {
       this.emit({ type: "error", sessionId: req.sessionId, message: err.message });
@@ -371,15 +393,17 @@ export class SshManager {
 
   write(sessionId: string, data: string): boolean {
     const s = this.sessions.get(sessionId);
-    if (!s) return false;
+    if (!s || s.stream.destroyed) return false;
     s.stream.write(data);
     return true;
   }
 
   resize(sessionId: string, cols: number, rows: number): void {
     const s = this.sessions.get(sessionId);
-    if (!s) return;
-    s.stream.setWindow(rows, cols, 0, 0);
+    if (!s || s.stream.destroyed) return;
+    const safeCols = Math.max(1, Math.min(500, Math.round(cols) || 80));
+    const safeRows = Math.max(1, Math.min(200, Math.round(rows) || 24));
+    s.stream.setWindow(safeRows, safeCols, 0, 0);
   }
 
   close(sessionId: string): boolean {

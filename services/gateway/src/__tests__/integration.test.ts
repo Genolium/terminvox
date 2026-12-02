@@ -509,4 +509,92 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
     expect(sshSess.initialBuffer).toContain("welcome-to-terminvox-ssh");
     await transport.closeSession("ssh-init-test");
   });
+
+  it("prevents duplicate concurrent register TOCTOU race, enforces tunnel RBAC, HEAD /api/health, URL decoding & SSRF hardening", async () => {
+    const baseUrl = `http://127.0.0.1:${gatewayPort}`;
+
+    // 1. Concurrent registration of the exact same email yields one 200 and one 409
+    const raceEmail = `race_${Date.now()}@terminvox.dev`;
+    const [r1, r2] = await Promise.all([
+      fetch(`${baseUrl}/api/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: raceEmail, password: "Password123!" }),
+      }),
+      fetch(`${baseUrl}/api/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: raceEmail, password: "Password123!" }),
+      }),
+    ]);
+    const statuses = [r1.status, r2.status].sort();
+    expect(statuses).toEqual([200, 409]);
+
+    // 2. HEAD /api/health returns 200 with empty body
+    const headRes = await fetch(`${baseUrl}/api/health`, { method: "HEAD" });
+    expect(headRes.status).toBe(200);
+    expect(await headRes.text()).toBe("");
+
+    // 3. Malformed URL percent-encoding returns 400 (not 500)
+    const badParamRes = await fetch(`${baseUrl}/api/sessions/%E0%A4%A`, { method: "DELETE" });
+    expect(badParamRes.status).toBe(400);
+
+    // 4. Invalid keygen algorithm rejected with 400
+    const badKeyRes = await fetch(`${baseUrl}/api/keys/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ algorithm: "des-56" }),
+    });
+    expect(badKeyRes.status).toBe(400);
+
+    // 5. SSRF blocks Alibaba/cloud metadata IP 100.100.100.200 and IPv4-mapped IPv6 [::ffff:169.254.169.254]
+    for (const ssrfTarget of ["http://100.100.100.200/v1", "http://[::ffff:169.254.169.254]/v1"]) {
+      const ssrfRes = await fetch(`${baseUrl}/api/ai/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: "ollama", endpoint: ssrfTarget, prompt: "check disk" }),
+      });
+      expect(ssrfRes.status).toBe(403);
+    }
+
+    // 6. Tunnel RBAC isolation between userA and userB
+    const userA = new WsBridgeTransport(baseUrl);
+    await userA.authRegister({ email: `tun_a_${Date.now()}@terminvox.dev`, password: "Password123!" });
+    const userB = new WsBridgeTransport(baseUrl);
+    await userB.authRegister({ email: `tun_b_${Date.now()}@terminvox.dev`, password: "Password123!" });
+
+    const freeSockServer = net.createServer();
+    await new Promise<void>((resolve) => freeSockServer.listen(0, "127.0.0.1", resolve));
+    const tunPort = (freeSockServer.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => freeSockServer.close(() => resolve()));
+
+    await userA.startTunnel(
+      {
+        id: "tun-rbac-owned",
+        vaultId: "v1",
+        label: "RBAC Tunnel",
+        hostId: "h1",
+        direction: "local",
+        bindAddress: "127.0.0.1",
+        localPort: tunPort,
+        targetHost: "127.0.0.1",
+        targetPort: echoPort,
+        autoStart: false,
+        updatedAt: Date.now(),
+        hlc: "1:0:a",
+      },
+      {
+        address: "127.0.0.1",
+        port: sshPort,
+        username: "deploy",
+        privateKeyPem: clientKeys.privateKeyPem,
+        trustOnFirstUse: true,
+      }
+    );
+
+    const bTunnels = await userB.listTunnels();
+    expect(bTunnels.some((t) => t.ruleId === "tun-rbac-owned")).toBe(false);
+    await expect(userB.stopTunnel("tun-rbac-owned")).rejects.toThrow(/Доступ|чужому|403/i);
+    await userA.stopTunnel("tun-rbac-owned");
+  });
 });

@@ -20,12 +20,18 @@ async function loadSavedToken(): Promise<string | null> {
 
 async function saveToken(token: string | null): Promise<void> {
   await fs.mkdir(path.dirname(tokenFile), { recursive: true });
-  if (token) await fs.writeFile(tokenFile, token, "utf8");
-  else await fs.rm(tokenFile, { force: true });
+  if (token) {
+    await fs.writeFile(tokenFile, token, { encoding: "utf8", mode: 0o600 });
+    if (process.platform !== "win32") {
+      await fs.chmod(tokenFile, 0o600).catch(() => {});
+    }
+  } else {
+    await fs.rm(tokenFile, { force: true });
+  }
 }
 
 function printHelp() {
-  console.log(`Terminvox Companion CLI (tvx) v2.0.0
+  console.log(`Terminvox Companion CLI (tvx) v2.3.0
 
 Usage:
   tvx health                        Check local/remote Terminvox gateway status
@@ -117,8 +123,11 @@ async function main() {
     }
 
     case "keygen": {
-      const algo = (args[1] as "ed25519" | "rsa" | "ecdsa") || "ed25519";
-      const kp = await transport.generateSshKey(algo, args[2] || "tvx-cli");
+      const rawAlgo = args[1] || "ed25519";
+      if (rawAlgo !== "ed25519" && rawAlgo !== "rsa" && rawAlgo !== "ecdsa") {
+        throw new Error(`Unsupported algorithm "${rawAlgo}". Use ed25519, rsa, or ecdsa.`);
+      }
+      const kp = await transport.generateSshKey(rawAlgo, args[2] || "tvx-cli");
       console.log(`Algorithm:   ${kp.algorithm}`);
       console.log(`Fingerprint: ${kp.fingerprintSha256}`);
       console.log(`Public Key:\n${kp.publicKey}`);

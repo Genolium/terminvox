@@ -22,6 +22,7 @@ export function DualPaneSftpView() {
   const sftpTarget = useTerminvoxStore((s) => s.sftpTarget);
   const appTheme = getThemeById(snapshot.defaultThemeId, snapshot.customThemes);
   const skipAutoLoadRef = useRef<{ left?: boolean; right?: boolean }>({});
+  const loadSeqRef = useRef<{ left: number; right: number }>({ left: 0, right: 0 });
 
   const sshSessions = Object.values(sessions).filter((s) => s.kind === "ssh" && s.status === "connected");
   const savedHosts = snapshot.hosts.filter((h) => !h.deleted && h.protocol === "ssh");
@@ -88,11 +89,13 @@ export function DualPaneSftpView() {
 
   const loadPane = async (side: "left" | "right", source: string, pathVal: string) => {
     if (!source || source.startsWith("host:")) return;
+    const seq = (loadSeqRef.current[side] += 1);
     try {
       const res =
         source === "local"
           ? await backend.localFsList(pathVal || undefined)
           : await backend.sftpList(source, pathVal || ".");
+      if (seq !== loadSeqRef.current[side]) return;
       if (side === "left") {
         setLeftPath(res.path);
         setLeftEntries(res.entries);
@@ -101,6 +104,7 @@ export function DualPaneSftpView() {
         setRightEntries(res.entries);
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current[side]) return;
       setStatusMessage(err instanceof Error ? err.message : String(err));
     }
   };

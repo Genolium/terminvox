@@ -8,14 +8,21 @@ use std::io::{Read, Write};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::path::PathBuf;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use tauri::{AppHandle, State};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+static NEXT_PTY_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct PtyHandle {
+    generation: u64,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
@@ -126,11 +133,13 @@ fn open_native_pty(
     rows: Option<u16>,
 ) -> Result<(), String> {
     let resolved_shell = validate_allowed_shell(shell)?;
+    let safe_cols = cols.unwrap_or(110).clamp(1, 500);
+    let safe_rows = rows.unwrap_or(32).clamp(1, 200);
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize {
-            rows: rows.unwrap_or(32),
-            cols: cols.unwrap_or(110),
+            rows: safe_rows,
+            cols: safe_cols,
             pixel_width: 0,
             pixel_height: 0,
         })
@@ -141,17 +150,21 @@ fn open_native_pty(
     let killer = child.clone_killer();
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+    let generation = NEXT_PTY_GEN.fetch_add(1, Ordering::Relaxed);
 
     {
         let mut map = state.sessions.lock().map_err(|e| e.to_string())?;
-        map.insert(
+        if let Some(mut old) = map.insert(
             session_id.clone(),
             PtyHandle {
+                generation,
                 master: pair.master,
                 writer,
                 killer,
             },
-        );
+        ) {
+            let _ = old.killer.kill();
+        }
     }
 
     let sid_clone = session_id.clone();
@@ -210,7 +223,9 @@ fn open_native_pty(
         }
         let _ = child.wait();
         if let Ok(mut map) = registry_ref.lock() {
-            map.remove(&sid_clone);
+            if map.get(&sid_clone).map(|h| h.generation) == Some(generation) {
+                map.remove(&sid_clone);
+            }
         }
         let _ = app.emit("native-pty-exit", sid_clone);
     });
@@ -274,8 +289,8 @@ fn resize_native_pty(
         handle
             .master
             .resize(PtySize {
-                rows,
-                cols,
+                rows: rows.clamp(1, 200),
+                cols: cols.clamp(1, 500),
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -321,7 +336,7 @@ fn close_native_pty(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .manage(NativePtyRegistry::default())
         .invoke_handler(tauri::generate_handler![
             get_platform_info,
@@ -332,7 +347,29 @@ pub fn run() {
             write_native_pty,
             resize_native_pty,
             close_native_pty
-        ])
-        .run(tauri::generate_context!())
-        .expect("error while running Terminvox Tauri shell");
+        ]);
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        builder
+            .build(tauri::generate_context!())
+            .expect("error while building Terminvox Tauri shell")
+            .run(|app_handle, event| {
+                if let RunEvent::Exit = event {
+                    let sessions = app_handle.state::<NativePtyRegistry>().sessions.clone();
+                    if let Ok(mut map) = sessions.lock() {
+                        for (_, mut handle) in map.drain() {
+                            let _ = handle.killer.kill();
+                        }
+                    };
+                }
+            });
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        builder
+            .run(tauri::generate_context!())
+            .expect("error while running Terminvox Tauri shell");
+    }
 }

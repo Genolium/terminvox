@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
-import type { SyncEnvelope } from "@terminvox/core";
+import { parseSafeJson, type SyncEnvelope } from "@terminvox/core";
 import type {
   LocalShellRequest,
   SshConnectRequest,
@@ -96,9 +96,17 @@ async function readJsonBody<T>(req: http.IncomingMessage, maxBytes = 2 * 1024 * 
   const text = Buffer.concat(chunks).toString("utf8");
   if (!text) return {} as T;
   try {
-    return JSON.parse(text) as T;
+    return parseSafeJson<T>(text);
   } catch {
     throw new HttpError(400, "Malformed JSON payload");
+  }
+}
+
+function safeDecodeParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, "Malformed URL parameter");
   }
 }
 
@@ -124,6 +132,10 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown, or
     "Content-Type": "application/json; charset=utf-8",
     ...securityHeaders(origin, reqHost),
   });
+  if (res.req?.method === "HEAD") {
+    res.end();
+    return;
+  }
   res.end(JSON.stringify(payload));
 }
 
@@ -134,14 +146,56 @@ function resolveDefaultStaticDir(): string | null {
   return fsSync.existsSync(candidate) ? candidate : null;
 }
 
-function assertValidEndpointUrl(rawUrl: string): string {
+function isPrivateOrMetadataHost(hostname: string, blockPrivate: boolean): "metadata" | "private" | null {
+  let host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host.startsWith("::ffff:")) {
+    const rest = host.slice(7);
+    const hexPair = rest.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+    if (hexPair) {
+      const hi = Number.parseInt(hexPair[1], 16);
+      const lo = Number.parseInt(hexPair[2], 16);
+      host = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    } else {
+      host = rest;
+    }
+  }
+  if (
+    host === "metadata.google.internal" ||
+    host === "metadata.goog" ||
+    host === "100.100.100.200" ||
+    host === "fd00:ec2::254" ||
+    host === "0.0.0.0" ||
+    host === "::" ||
+    host.startsWith("169.254.") ||
+    host.startsWith("fe80:")
+  ) {
+    return "metadata";
+  }
+  if (!blockPrivate) return null;
+  if (host === "localhost" || host.endsWith(".localhost") || host === "::1" || host.startsWith("127.")) {
+    return "private";
+  }
+  if (host.startsWith("10.") || host.startsWith("192.168.") || /^172\.(1[6-9]|2\d|3[01])\./.test(host)) {
+    return "private";
+  }
+  if (/^f[cd][0-9a-f]{2}:/i.test(host)) {
+    return "private";
+  }
+  return null;
+}
+
+function assertValidEndpointUrl(rawUrl: string, disableHostLocal = false): string {
   const u = new URL(rawUrl);
   if (u.protocol !== "http:" && u.protocol !== "https:") {
     throw new HttpError(400, "Invalid AI endpoint protocol");
   }
-  const host = u.hostname.toLowerCase();
-  if (host === "169.254.169.254" || host === "metadata.google.internal") {
-    throw new HttpError(403, "Access to cloud metadata endpoint is forbidden");
+  const blockPrivate = disableHostLocal && process.env.TERMINVOX_ALLOW_PRIVATE_AI !== "1";
+  const reason = isPrivateOrMetadataHost(u.hostname, blockPrivate);
+  if (reason === "metadata") {
+    throw new HttpError(403, "Access to cloud metadata or link-local endpoint is forbidden");
+  }
+  if (reason === "private") {
+    throw new HttpError(403, "Access to private/loopback AI endpoint is disabled on bastion host");
   }
   return u.toString().replace(/\/+$/, "");
 }
@@ -157,6 +211,7 @@ export async function createGatewayServer(dataDir?: string) {
   const clients = new Map<WebSocket, string>();
   const roomSubscribers = new Map<string, Set<WebSocket>>();
   const sessionOwners = new Map<string, string>();
+  const tunnelOwners = new Map<string, string>();
 
   const broadcastEvent = (ev: TerminalServerEvent) => {
     const raw = JSON.stringify(ev);
@@ -169,6 +224,10 @@ export async function createGatewayServer(dataDir?: string) {
     }
     if (ev.type === "exit") {
       sessionOwners.delete(ev.sessionId);
+      sftpManager.invalidateSession(ev.sessionId);
+      for (const closedRoomId of syncStore.removeRoomsForSession(ev.sessionId)) {
+        roomSubscribers.delete(closedRoomId);
+      }
     }
     if (ev.type === "data") {
       const matchingRooms = syncStore.recordRoomOutput(ev.sessionId, ev.data);
@@ -195,6 +254,13 @@ export async function createGatewayServer(dataDir?: string) {
     }
   };
 
+  const assertTunnelAccess = (ruleId: string, scopeKey: string) => {
+    const owner = tunnelOwners.get(ruleId);
+    if (owner && owner !== scopeKey) {
+      throw new HttpError(403, "Доступ к чужому туннелю запрещён");
+    }
+  };
+
   const server = http.createServer(async (req, res) => {
     const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
     const reqHost = typeof req.headers.host === "string" ? req.headers.host : undefined;
@@ -216,14 +282,15 @@ export async function createGatewayServer(dataDir?: string) {
 
     try {
       // Static Web / PWA asset hosting on non-API routes
-      if (req.method === "GET" && !pathname.startsWith("/api/") && pathname !== "/ws") {
+      if ((req.method === "GET" || req.method === "HEAD") && !pathname.startsWith("/api/") && pathname !== "/ws") {
         if (!staticDir) {
           sendJson(res, 404, { error: "Not found" }, origin);
           return;
         }
         const relPath = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
         const resolved = path.resolve(staticDir, relPath);
-        if (!resolved.startsWith(staticDir)) {
+        const safeBase = staticDir.endsWith(path.sep) ? staticDir : staticDir + path.sep;
+        if (resolved !== staticDir && !resolved.startsWith(safeBase)) {
           sendJson(res, 403, { error: "Forbidden path" }, origin);
           return;
         }
@@ -251,7 +318,7 @@ export async function createGatewayServer(dataDir?: string) {
               "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self' http: https: ws: wss:; img-src 'self' data: blob:;";
           }
           res.writeHead(200, headers);
-          res.end(data);
+          res.end(req.method === "HEAD" ? undefined : data);
           return;
         } catch {
           sendJson(res, 404, { error: "Static file not found" }, origin);
@@ -259,13 +326,13 @@ export async function createGatewayServer(dataDir?: string) {
         }
       }
 
-      if (req.method === "GET" && pathname === "/api/health") {
+      if ((req.method === "GET" || req.method === "HEAD") && pathname === "/api/health") {
         sendJson(
           res,
           200,
           {
             ok: true,
-            version: "2.2.3",
+            version: "2.3.0",
             platform: process.platform,
             cwd: disableHostLocal ? "/" : os.homedir(),
             hostLocalDisabled: disableHostLocal,
@@ -347,6 +414,10 @@ export async function createGatewayServer(dataDir?: string) {
 
       if (req.method === "POST" && pathname === "/api/sessions/ssh") {
         const body = await readJsonBody<SshConnectRequest>(req);
+        if (!body || typeof body.sessionId !== "string" || !body.sessionId.trim() || !body.host?.address) {
+          throw new HttpError(400, "Укажите sessionId и адрес хоста");
+        }
+        assertSessionAccess(body.sessionId, scopeKey);
         sessionOwners.set(body.sessionId, scopeKey);
         try {
           const info = await sshManager.openSession(body);
@@ -363,17 +434,27 @@ export async function createGatewayServer(dataDir?: string) {
           throw new HttpError(403, "Локальный шелл сервера отключён в облачном Bastion-режиме");
         }
         const body = await readJsonBody<LocalShellRequest>(req);
+        if (!body || typeof body.sessionId !== "string" || !body.sessionId.trim()) {
+          throw new HttpError(400, "Укажите sessionId");
+        }
+        assertSessionAccess(body.sessionId, scopeKey);
         sessionOwners.set(body.sessionId, scopeKey);
-        const info = localManager.openSession(body);
-        sendJson(res, 200, info, origin);
+        try {
+          const info = localManager.openSession(body);
+          sendJson(res, 200, info, origin);
+        } catch (err) {
+          sessionOwners.delete(body.sessionId);
+          throw err;
+        }
         return;
       }
 
       if (req.method === "DELETE" && pathname.startsWith("/api/sessions/")) {
-        const id = decodeURIComponent(pathname.slice("/api/sessions/".length));
+        const id = safeDecodeParam(pathname.slice("/api/sessions/".length));
         assertSessionAccess(id, scopeKey);
         sshManager.close(id);
         localManager.close(id);
+        sftpManager.invalidateSession(id);
         sessionOwners.delete(id);
         sendJson(res, 200, { closed: true }, origin);
         return;
@@ -461,28 +542,52 @@ export async function createGatewayServer(dataDir?: string) {
       }
 
       if (req.method === "GET" && pathname === "/api/tunnels") {
-        sendJson(res, 200, tunnelManager.list(), origin);
+        const visible = tunnelManager.list().filter((t) => (tunnelOwners.get(t.ruleId) ?? "local") === scopeKey);
+        sendJson(res, 200, visible, origin);
         return;
       }
       if (req.method === "POST" && pathname === "/api/tunnels/start") {
         const b = await readJsonBody<{ rule: Parameters<TunnelManager["start"]>[0]; host: SshConnectRequest["host"] }>(req);
-        sendJson(res, 200, await tunnelManager.start(b.rule, b.host), origin);
+        if (!b?.rule?.id || !b?.host?.address) {
+          throw new HttpError(400, "Укажите rule.id и host.address для запуска туннеля");
+        }
+        assertTunnelAccess(b.rule.id, scopeKey);
+        const hadPrev = tunnelOwners.has(b.rule.id);
+        tunnelOwners.set(b.rule.id, scopeKey);
+        try {
+          sendJson(res, 200, await tunnelManager.start(b.rule, b.host), origin);
+        } catch (err) {
+          if (!hadPrev) tunnelOwners.delete(b.rule.id);
+          throw err;
+        }
         return;
       }
       if (req.method === "DELETE" && pathname.startsWith("/api/tunnels/")) {
-        const id = decodeURIComponent(pathname.slice("/api/tunnels/".length));
+        const id = safeDecodeParam(pathname.slice("/api/tunnels/".length));
+        assertTunnelAccess(id, scopeKey);
         await tunnelManager.stop(id);
+        tunnelOwners.delete(id);
         sendJson(res, 200, { stopped: true }, origin);
         return;
       }
 
       if (req.method === "POST" && pathname === "/api/keys/generate") {
-        const b = await readJsonBody<{ algorithm: "ed25519" | "rsa" | "ecdsa"; comment?: string }>(req);
-        sendJson(res, 200, generateOpenSshKeypair(b.algorithm, b.comment), origin);
+        const b = await readJsonBody<{ algorithm: string; comment?: string }>(req);
+        if (b?.algorithm !== "ed25519" && b?.algorithm !== "rsa" && b?.algorithm !== "ecdsa") {
+          throw new HttpError(400, "Недопустимый алгоритм ключа (поддерживаются ed25519, rsa, ecdsa)");
+        }
+        const safeComment =
+          typeof b.comment === "string"
+            ? b.comment.replace(/[^a-zA-Z0-9._@+\- ]/g, "").trim().slice(0, 64) || undefined
+            : undefined;
+        sendJson(res, 200, generateOpenSshKeypair(b.algorithm, safeComment), origin);
         return;
       }
       if (req.method === "POST" && pathname === "/api/keys/copy-id") {
         const b = await readJsonBody<{ host: SshConnectRequest["host"]; publicKey: string }>(req);
+        if (!b?.host?.address || typeof b?.publicKey !== "string") {
+          throw new HttpError(400, "Укажите host и publicKey");
+        }
         await sshManager.copyPublicKey(b.host, b.publicKey);
         sendJson(res, 200, { ok: true }, origin);
         return;
@@ -508,12 +613,15 @@ export async function createGatewayServer(dataDir?: string) {
           targets: Array<{ hostId: string; label: string; host: SshConnectRequest["host"] }>;
           command: string;
         }>(req);
+        if (!Array.isArray(b?.targets) || typeof b?.command !== "string") {
+          throw new HttpError(400, "Укажите targets и command");
+        }
         sendJson(res, 200, await sshManager.runMultiExec(b.targets, b.command), origin);
         return;
       }
 
       if (req.method === "GET" && pathname.startsWith("/api/pulse/")) {
-        const sessionId = decodeURIComponent(pathname.slice("/api/pulse/".length));
+        const sessionId = safeDecodeParam(pathname.slice("/api/pulse/".length));
         assertSessionAccess(sessionId, scopeKey);
         sendJson(res, 200, await sshManager.fetchVoxPulse(sessionId), origin);
         return;
@@ -525,6 +633,9 @@ export async function createGatewayServer(dataDir?: string) {
       }
       if (req.method === "PUT" && pathname === "/api/vault") {
         const body = await readJsonBody<StoredVaultPayload>(req, 10 * 1024 * 1024);
+        if (!body || typeof body.saltB64 !== "string" || !body.blob || typeof body.blob !== "object") {
+          throw new HttpError(400, "Некорректный формат зашифрованного сейфа");
+        }
         await syncStore.saveVault(body, scopeKey);
         sendJson(res, 200, { ok: true }, origin);
         return;
@@ -536,15 +647,18 @@ export async function createGatewayServer(dataDir?: string) {
       }
 
       if (req.method === "POST" && /^\/api\/sync\/([^/]+)\/push$/.test(pathname)) {
-        const vaultId = decodeURIComponent(pathname.split("/")[3]);
+        const vaultId = safeDecodeParam(pathname.split("/")[3]);
         const env = await readJsonBody<SyncEnvelope>(req, 10 * 1024 * 1024);
+        if (!env || typeof env.recordId !== "string" || !env.blob || typeof env.blob !== "object") {
+          throw new HttpError(400, "Некорректный конверт синхронизации");
+        }
         const revision = await syncStore.pushEnvelope(vaultId, env, scopeKey);
         broadcastEvent({ type: "sync-update", vaultId, revision });
         sendJson(res, 200, { revision }, origin);
         return;
       }
       if (req.method === "GET" && /^\/api\/sync\/([^/]+)\/pull$/.test(pathname)) {
-        const vaultId = decodeURIComponent(pathname.split("/")[3]);
+        const vaultId = safeDecodeParam(pathname.split("/")[3]);
         const since = Number.parseInt(url.searchParams.get("since") ?? "0", 10) || 0;
         sendJson(res, 200, syncStore.pullEnvelopes(vaultId, since, scopeKey), origin);
         return;
@@ -552,6 +666,9 @@ export async function createGatewayServer(dataDir?: string) {
 
       if (req.method === "POST" && pathname === "/api/multiplayer/rooms") {
         const b = await readJsonBody<{ sessionId: string; mode: "read-only" | "read-write" }>(req);
+        if (!b?.sessionId || (b.mode !== "read-only" && b.mode !== "read-write")) {
+          throw new HttpError(400, "Укажите sessionId и корректный mode (read-only | read-write)");
+        }
         assertSessionAccess(b.sessionId, scopeKey);
         const room = syncStore.createRoom(b.sessionId, b.mode);
         sendJson(res, 200, { roomId: room.roomId }, origin);
@@ -568,7 +685,10 @@ export async function createGatewayServer(dataDir?: string) {
           osHint?: string;
           terminalTail?: string;
         }>(req);
-        const result = await resolveVoxAi(b);
+        if (!b || typeof b.prompt !== "string" || !b.prompt.trim()) {
+          throw new HttpError(400, "Укажите текстовый запрос prompt");
+        }
+        const result = await resolveVoxAi(b, disableHostLocal);
         sendJson(res, 200, result, origin);
         return;
       }
@@ -619,12 +739,13 @@ export async function createGatewayServer(dataDir?: string) {
 
     ws.on("message", (raw) => {
       try {
-        const msg = JSON.parse(String(raw)) as
+        const msg = parseSafeJson<
           | { type: "auth"; token: string | null }
           | { type: "stdin"; sessionId: string; data: string }
           | { type: "resize"; sessionId: string; cols: number; rows: number }
           | { type: "multiplayer-join"; roomId: string }
-          | { type: "multiplayer-stdin"; roomId: string; data: string };
+          | { type: "multiplayer-stdin"; roomId: string; data: string }
+        >(String(raw));
 
         if (msg.type === "auth") {
           const verified = msg.token ? authManager.authenticate(msg.token) : null;
@@ -659,6 +780,8 @@ export async function createGatewayServer(dataDir?: string) {
             }
           }
         } else if (msg.type === "multiplayer-stdin") {
+          const subs = roomSubscribers.get(msg.roomId);
+          if (!subs || !subs.has(ws)) return;
           const room = syncStore.getRoom(msg.roomId);
           if (room && room.mode === "read-write") {
             sshManager.write(room.sessionId, msg.data);
@@ -708,20 +831,23 @@ function parseSafeAiJson(raw: string): { command: string; explanation: string; r
   return null;
 }
 
-async function resolveVoxAi(params: {
-  provider: "gemini" | "openai" | "ollama";
-  apiKey?: string;
-  endpoint?: string;
-  model?: string;
-  prompt: string;
-  osHint?: string;
-  terminalTail?: string;
-}): Promise<{ command: string; explanation: string; risk: "safe" | "modifies" | "destructive" }> {
+async function resolveVoxAi(
+  params: {
+    provider: "gemini" | "openai" | "ollama";
+    apiKey?: string;
+    endpoint?: string;
+    model?: string;
+    prompt: string;
+    osHint?: string;
+    terminalTail?: string;
+  },
+  disableHostLocal = false
+): Promise<{ command: string; explanation: string; risk: "safe" | "modifies" | "destructive" }> {
   const sys = `You are VoxAI inside Terminvox SSH. Convert the user's request into a single exact shell command for ${params.osHint || "Linux"}. Reply strictly as JSON: {"command":"...","explanation":"...","risk":"safe|modifies|destructive"}.`;
   const timeoutSignal = AbortSignal.timeout(15_000);
 
   if (params.provider === "ollama") {
-    const base = assertValidEndpointUrl(params.endpoint || "http://127.0.0.1:11434");
+    const base = assertValidEndpointUrl(params.endpoint || "http://127.0.0.1:11434", disableHostLocal);
     const res = await fetch(`${base}/api/generate`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -765,7 +891,7 @@ async function resolveVoxAi(params: {
   }
 
   if (params.provider === "openai" && params.apiKey) {
-    const base = assertValidEndpointUrl(params.endpoint || "https://api.openai.com/v1");
+    const base = assertValidEndpointUrl(params.endpoint || "https://api.openai.com/v1", disableHostLocal);
     const res = await fetch(`${base}/chat/completions`, {
       method: "POST",
       headers: {
@@ -827,4 +953,10 @@ if (isMain) {
   gw.server.listen(port, host, () => {
     console.log(`[terminvox-gateway] listening on http://${host}:${port}`);
   });
+  const shutdown = (sig: string) => {
+    console.log(`[terminvox-gateway] received ${sig}, shutting down cleanly...`);
+    void gw.closeAll().finally(() => process.exit(0));
+  };
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
 }

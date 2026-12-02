@@ -1,4 +1,4 @@
-# Архитектура и API Terminvox (`v2.1.0`)
+# Архитектура и API Terminvox (`v2.3.0`)
 
 ## 1. Общая гексагональная архитектура
 
@@ -14,7 +14,7 @@
 ┌──────────────────────────────┐  ┌─────────────────────────────────────────┐
 │ WebSocket / HTTP Bridge      │  │ Нативный Tauri v2 (apps/desktop/src-tauri)│
 │ WsBridgeTransport            │  │ Rust + portable-pty (ConPTY / POSIX PTY)│
-│ Bearer Token + WS Frame Auth │  │ open_native_pty / write / resize / close│
+│ Bearer Token + WS Frame Auth │  │ Desktop PTY + Android/iOS Mobile Shell  │
 └──────────────┬───────────────┘  └─────────────────────────────────────────┘
                ▼
 ┌───────────────────────────────────────────────────────────────────────────┐
@@ -26,9 +26,11 @@
 ┌───────────────────────────────────────────────────────────────────────────┐
 │                        @terminvox/core (packages/core)                    │
 │  VaultSnapshotSchema · E2EE (XChaCha20-Poly1305, X25519, Ed25519, Scrypt) │
-│  54 Themes + .itermcolors · OpenSSH/PuTTY Parsers · HLC CRDT · Snippets   │
+│  60 Themes (O(1) Lookup) · OpenSSH/PuTTY · HLC CRDT · Snippets · UUIDv4   │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
+
+Подробный справочник по внутреннему устройству каждого пакета приведён в [MODULES_REFERENCE.md](MODULES_REFERENCE.md).
 
 ---
 
@@ -41,7 +43,10 @@ Booting ──(найден vault.enc.json)────────────�
 ```
 
 - **Отсутствие несанкционированных окон:** при старте открывается инвентарь **«Хосты»** (`HostsVaultView`). Каждый клик по серверу или «Локальный шелл» создаёт новую вкладку (`WorkspaceTab`); разделение экрана (`SplitNode`) выполняется только по явному действию пользователя.
-- **Каскадное наследование (`resolveEffectiveHostConfig`):** группа-корень → дочерняя группа → `HostConfig` → `IdentityRecord` → `SshKeyRecord` (с отслеживанием источника каждого поля в `inheritedFrom`).
+- **Устойчивая загрузка (`bootstrap`):** ошибки сети, недоступность шлюза или блокировка `Mixed Content` (`HTTPS → ws://`) не останавливают экран инициализации и переводят UI в локальный/онбординг-режим с диагностическим статусом.
+- **Безопасная работа на `http://<IP>` и `https://`:** ID сущностей генерируются через `randomUuid()` (`@terminvox/core`, с fallback на `crypto.getRandomValues`), копирование ключей имеет DOM-fallback без `navigator.clipboard`.
+- **Каскадное наследование (`resolveEffectiveHostConfig`):** группа-корень → дочерняя группа → `HostConfig` → `IdentityRecord` → `SshKeyRecord` (игнорирует удалённые записи, отслеживает источник каждого поля в `inheritedFrom`).
+- **Адаптивность:** единый responsive layout (`useIsMobile`, `<= 768px`) с мобильной навигацией, карточками и панелью терминальных клавиш (`TouchTerminalBar`).
 
 ---
 
@@ -50,8 +55,8 @@ Booting ──(найден vault.enc.json)────────────�
 ### Авторизация и аудит
 | Метод | Путь | Описание |
 |---|---|---|
-| `GET` | `/api/health` | Статус шлюза, версия `2.1.0`, платформа, флаг `hostLocalDisabled` |
-| `POST` | `/api/auth/register` | Регистрация (`email`, `password`, `displayName`, `deviceName`) |
+| `GET` / `HEAD` | `/api/health` | Статус шлюза, версия `2.3.0`, платформа, флаг `hostLocalDisabled` |
+| `POST` | `/api/auth/register` | Регистрация (`email`, `password`, `displayName`, `deviceName`) с защитой от дублирующих гонок и rate limit |
 | `POST` | `/api/auth/login` | Вход (`email`, `password`) + rate limit 10 попыток/мин |
 | `GET` | `/api/auth/me` | Текущий профиль и список активных устройств (`Bearer`) |
 | `POST` | `/api/auth/logout` | Отзыв токена текущей сессии |
@@ -60,29 +65,29 @@ Booting ──(найден vault.enc.json)────────────�
 ### Сейф и CRDT-синхронизация (изолированы по `userId` или `"local"`)
 | Метод | Путь | Описание |
 |---|---|---|
-| `GET` / `PUT` / `DELETE` | `/api/vault` | Чтение, сохранение и сброс зашифрованного блоба `StoredVaultPayload` (до 10 МБ) |
+| `GET` / `PUT` / `DELETE` | `/api/vault` | Чтение, сохранение (с валидацией `saltB64`/`blob`) и сброс зашифрованного блоба `StoredVaultPayload` (до 10 МБ) |
 | `POST` | `/api/sync/:vaultId/push` | Публикация зашифрованного конверта `SyncEnvelope` |
 | `GET` | `/api/sync/:vaultId/pull?since=N` | Получение пропущенных ревизий E2EE |
 
 ### SSH, SFTP, Туннели, Ключи и Multiplayer
 | Метод | Путь | Описание |
 |---|---|---|
-| `POST` | `/api/sessions/ssh` | Подключение SSHv2 (ProxyJump, TOFU/MitM fingerprint check, Legacy KEX) |
+| `POST` | `/api/sessions/ssh` | Подключение SSHv2 (ProxyJump до 3 хопов, TOFU/MitM fingerprint check, Legacy KEX) |
 | `POST` | `/api/sessions/local` | Запуск локальной консоли (отключается при `TERMINVOX_DISABLE_HOST_LOCAL=1`) |
 | `DELETE` | `/api/sessions/:id` | Закрытие сессии (проверяет владение `sessionOwners`) |
-| `POST` | `/api/sftp/list`, `read`, `write`, `mkdir`, `delete`, `rename`, `chmod`, `remote-to-remote` | Полный набор операций SFTP (до 5 МБ на чтение в редактор, base64/utf8 на запись) |
-| `GET` / `POST` / `DELETE` | `/api/tunnels`, `/api/tunnels/start`, `/api/tunnels/:id` | Проброс портов `-L`, `-R` и RFC 1928 `-D SOCKS5` |
-| `POST` | `/api/keys/generate`, `/api/keys/copy-id` | Генерация `Ed25519`/`RSA`/`ECDSA` и безопасный `ssh-copy-id` |
+| `POST` | `/api/sftp/list`, `read`, `write`, `mkdir`, `delete`, `rename`, `chmod`, `remote-to-remote` | Полный набор операций SFTP (валидация путей, лимит чтения 5 МБ, base64/utf8, защита от симлинков и глубокой рекурсии) |
+| `GET` / `POST` / `DELETE` | `/api/tunnels`, `/api/tunnels/start`, `/api/tunnels/:id` | Проброс портов `-L`, `-R` и RFC 1928 `-D SOCKS5` с изоляцией владельцев (`tunnelOwners`) |
+| `POST` | `/api/keys/generate`, `/api/keys/copy-id` | Генерация `Ed25519`/`RSA`/`ECDSA` (валидация алгоритма) и безопасный `ssh-copy-id` |
 | `POST` | `/api/multiexec` | Параллельный запуск команды на группе серверов |
 | `GET` | `/api/pulse/:sessionId` | Безагентная телеметрия CPU/RAM/Disk/Uptime/Docker (`VoxPulse`) |
 | `POST` | `/api/multiplayer/rooms` | Создание комнаты трансляции (`read-only` / `read-write`) |
-| `POST` | `/api/ai/command` | Генерация shell-команды через `Ollama` / `Gemini` / `OpenAI` или офлайн-фолбэк |
+| `POST` | `/api/ai/command` | Генерация shell-команды через `Ollama` / `Gemini` / `OpenAI` (SSRF-фильтр) или офлайн-фолбэк |
 
 ### WebSocket `/ws`
 Клиентские фреймы:
 - `{"type":"auth","token":"tvx_..."}` — авторизация сокета (без передачи токена в URL).
-- `{"type":"stdin","sessionId":"...","data":"..."}` — ввод в терминал.
-- `{"type":"resize","sessionId":"...","cols":120,"rows":34}` — изменение PTY.
-- `{"type":"multiplayer-join","roomId":"vox_..."}` / `multiplayer-stdin`.
+- `{"type":"stdin","sessionId":"...","data":"..."}` — ввод в терминал (проверяет `sessionOwners`).
+- `{"type":"resize","sessionId":"...","cols":120,"rows":34}` — изменение PTY (`1..500 × 1..200`).
+- `{"type":"multiplayer-join","roomId":"vox_..."}` / `{"type":"multiplayer-stdin","roomId":"vox_...","data":"..."}` (ввод принимается только от подписанного участника при `mode: "read-write"`).
 
 Серверные события: `data`, `exit`, `error`, `transfer`, `sync-update`, `multiplayer-meta`, `multiplayer-data`.

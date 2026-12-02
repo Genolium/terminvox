@@ -1,14 +1,13 @@
-# Аудит надёжности и безопасности Terminvox (`v2.1.0`)
+# Аудит надёжности и безопасности Terminvox (`v2.3.0`)
 
-Документ фиксирует результаты помодульного аудита всех 5 рабочих пространств (`@terminvox/core`, `@terminvox/transport`, `@terminvox/gateway`, `@terminvox/desktop`, `src-tauri`) на гонки состояний, утечки ресурсов, необработанные исключения, проблемы с кодировками/часовыми поясами и уязвимости OWASP Top 10.
+Документ фиксирует результаты полного помодульного аудита всех 6 компонентов (`@terminvox/core`, `@terminvox/transport`, `@terminvox/gateway`, `@terminvox/cli`, `@terminvox/desktop`, `src-tauri`) на гонки состояний, утечки ресурсов, необработанные исключения, проблемы с кодировками/часовыми поясами, производительность и уязвимости OWASP Top 10.
 
 ---
 
 ## 1. Аудит зависимостей (`npm audit`)
 
-- **До исправления:** 4 уязвимости (`tinypool` critical — prototype pollution RCE, `@vitest/mocker` moderate, `zod <4.6.6` high — DoS при валидации коллекций).
-- **Исправление:** обновлены `zod@^4.6.7` и `vitest@^5.1.2` во всех workspace-манифестах, `z.record(k, v)` приведён к совместимости с Zod v4, тесты переведены на `vitest run src`.
-- **Итог:** `npm audit` возвращает **`0 vulnerabilities`**.
+- На `v2.3.0` команда `npm audit` возвращает **`0 vulnerabilities`** (`info: 0, low: 0, moderate: 0, high: 0, critical: 0`).
+- Зависимости `zod@^4.6.7`, `vitest@^5.1.2`, `ssh2`, `ws`, `@noble/*`, `glisse` актуальны и без известных критических/высоких CVE.
 
 ---
 
@@ -18,14 +17,17 @@
 
 | Категория | Файл | Найденная проблема | Внесённое исправление |
 |---|---|---|---|
-| **Производительность / DoS** | `crypto/e2ee.ts` | Посимвольная конкатенация в `toBase64()` (`O(N^2)`) вызывала тормоза на крупных бинарных файлах | Переписано на чанкование по `8192` байт (`O(N)`) |
-| **Защита секретов в RAM** | `crypto/e2ee.ts` | Эфемерные приватные ключи X25519, общие секреты HKDF и открытый текст при расшифровке оставались в буферах | Добавлен `zeroizeBytes()`, вызов в `finally` во всех крипто-функциях; валидация длины nonce (24 байта) и версии конверта |
-| **Prototype Pollution / Deserialization** | `models/vault.ts` | `JSON.parse()` внутри `decryptPayload` не фильтровал ключи `__proto__`, `constructor`, `prototype`, отсутствовала runtime-схема всего снапшота | Добавлены `parseSafeJson()` с reviver-фильтром и `VaultSnapshotSchema` с верхними лимитами размеров коллекций |
-| **Необработанное исключение** | `importers/sshConfig.ts` | `decodeURIComponent()` в `parsePuttyReg()` падал с `URIError`, если имя сессии PuTTY содержало одиночный знак `%` | Обёрнуто в `safeDecodeUriComponent()` с безопасным откатом к исходной строке |
-| **Кодировка / IPv6 / Комментарии** | `importers/sshConfig.ts` | `#` внутри кавычек обрезался как комментарий; адреса в квадратных скобках `[2001:db8::1]:2222` не парсились | Добавлены `stripUnquotedComment()` и `splitHostAndPort()` с поддержкой IPv6 |
-| **Гонка состояний RegExp** | `snippets/template.ts` | Общий модульный `PARAM_RE` с флагом `/g` разделял мутабельный `lastIndex` между вызовами | Переведено на `createParamRegex()` с новым инстансом на каждый вызов |
-| **Часовые пояса / Дрейф часов** | `sync/crdt.ts` | Единственный клиент с часами далеко в будущем (`9999999999999`) навсегда блокировал продвижение физического времени HLC | Добавлен `MAX_FUTURE_DRIFT_MS = 5 мин` в `tickHlc()` и детерминированный выбор `defaultThemeId` по `maxVaultHlc` |
-| **XSS / ReDoS** | `themes/termiusThemes.ts` | Отсутствовало ограничение размера XML `.itermcolors` и строгая проверка `#RRGGBB` | Лимит входного XML `512 КБ`, ограниченные квантификаторы и `sanitizeHexColor()` (`/^#[0-9A-Fa-f]{6}$/`) |
+| **Производительность / DoS** | `crypto/e2ee.ts` | Посимвольная конкатенация в `toBase64()` (`O(N^2)`) | Переписано на чанкование по `8192` байт (`O(N)`) |
+| **Защита секретов в RAM** | `crypto/e2ee.ts` | Сырые ключи X25519/Ed25519 в `generateTeamKeypair()`, HKDF и plaintext оставались в памяти | `zeroizeBytes()` в `finally` во всех крипто-функциях (включая `generateTeamKeypair`) + проверка длины nonce и версии |
+| **Несовместимость HTTP-контекста** | `crypto/e2ee.ts`, `importers/sshConfig.ts` | `crypto.randomUUID()` недоступен на `http://<VPS_IP>:47821` (не Secure Context) → `TypeError` | Добавлен `randomUuid()` поверх `crypto.getRandomValues` (`randomBytes(16)`) |
+| **Prototype Pollution / Deserialization** | `models/vault.ts` | Сырой `JSON.parse()` не фильтровал `__proto__`, `constructor`, `prototype` | `parseSafeJson()` с reviver-фильтром + `VaultSnapshotSchema` с лимитами массивов |
+| **Потеря данных при синке** | `sync/crdt.ts` | `mergeVaultSnapshots()` не переносил `commandHistory`; `parseHlc()` мог принять отрицательные/NaN метки | Детерминированное слияние `commandHistory` (MRU, до 300 записей) и клампинг `phys >= 0`, `counter >= 0` |
+| **Дрейф часов / Часовые пояса** | `sync/crdt.ts` | Часы одного клиента далеко в будущем блокировали HLC | `MAX_FUTURE_DRIFT_MS = 5 мин` в `tickHlc()` |
+| **Утечка удалённых записей** | `vault/inheritance.ts` | Удалённые `IdentityRecord`/`SshKeyRecord` (`deleted: true`) продолжали наследоваться хостами | Явная фильтрация `!raw.deleted` при разрешении `identity` и `key` |
+| **Кодировка / Исключения** | `importers/sshConfig.ts` | `decodeURIComponent()` падал с `URIError`; `#` ломал кавычки; не парсился IPv6 `[host]:port` | `safeDecodeUriComponent()`, `stripUnquotedComment()`, `splitHostAndPort()` |
+| **Гонка RegExp** | `snippets/template.ts` | Мутабельный глобальный `RegExp` с флагом `/g` | Фабрика `createParamRegex()` для каждого вызова |
+| **Оптимизация рендера** | `themes/termiusThemes.ts` | Линейный `O(N)` перебор 60 тем в `getThemeById()` при каждом рендере | Добавлен `Map` (`TERMIUS_THEMES_MAP`) для поиска за `O(1)` |
+| **XSS / ReDoS** | `themes/termiusThemes.ts` | Неограниченный `.itermcolors` XML и слабая проверка цветов | Лимит `512 КБ`, ограниченные квантификаторы, `sanitizeHexColor()` |
 
 ---
 
@@ -33,9 +35,10 @@
 
 | Категория | Файл | Найденная проблема | Внесённое исправление |
 |---|---|---|---|
-| **Утечка секрета (CWE-598)** | `wsTransport.ts` | Bearer-токен передавался в query-параметре URL `/ws?token=...` (оседал в access-логах прокси) | Убрана передача в URL; авторизация идёт первым WS-сообщением `{ type: "auth", token }` |
-| **Утечка памяти / Зависания** | `wsTransport.ts` | Бесконечная очередь `pendingMessages` при офлайне; `fetch()` без таймаута; произвольный URL в `setBaseUrl` | Кольцевой буфер `pendingMessages` (`<= 256`), `AbortSignal.timeout(25_000)` и проверка схемы `http:`/`https:` |
-| **Повреждение бинарников** | `types.ts`, `wsTransport.ts` | `sftpWriteFile` принимал только UTF-8 строку | Добавлен параметр `encoding?: "utf8" \| "base64"` |
+| **Утечка секрета (CWE-598)** | `wsTransport.ts` | Токен в query URL `/ws?token=...` | Авторизация через первый WS-фрейм `{ type: "auth", token }` |
+| **Mixed Content SecurityError** | `wsTransport.ts` | `new WebSocket("ws://...")` со страницы HTTPS бросал синхронный `SecurityError` и вешал загрузку | `isMixedContentUrl()` + `try/catch` на `new WebSocket(...)`, автовосстановление WS при `health()` |
+| **Необработанный SyntaxError (502/504)** | `wsTransport.ts` | При HTML-ошибке прокси (`502 Bad Gateway`) `JSON.parse(text)` перекрывал реальный HTTP-статус `SyntaxError`-ом | Безопасный `parseSafeJson` в `try/catch` с осмысленной ошибкой `HTTP <status>` |
+| **Утечки памяти / WebSocket / Storage** | `wsTransport.ts`, `tauriTransport.ts` | Отсутствовал `sock.on("error")` cleanup, не были обёрнуты `sock.send()` и `localStorage` | Очистка `this.ws` на `error`, `try/catch` вокруг `sock.send` и `localStorage`, лимит очереди `<= 256`, таймаут `25s` |
 
 ---
 
@@ -43,31 +46,41 @@
 
 | Категория | Файл | Найденная проблема | Внесённое исправление |
 |---|---|---|---|
-| **Гонка записи + права доступа** | `authManager.ts`, `syncStore.ts` | Одновременная запись `fs.writeFile` повреждала JSON; файлы создавались с дефолтными правами ОС; `scryptSync` блокировал event loop | Создан [atomicFs.ts](file:///d:/Projects/thereminvox-ssh/services/gateway/src/atomicFs.ts) (async-очередь + tmp + `rename` с режимом `0o600`), переход на async `scrypt`, добавлен Rate Limiter (`10` попыток / 60с → `429`) и TTL сессий 30 дней |
-| **Кодировка UTF-8** | `sshManager.ts`, `localShellManager.ts` | Вызов `chunk.toString("utf8")` на каждом TCP-пакете рвал многобайтовые символы кириллицы/emoji (`U+FFFD`) | Заменено на потоковый `StringDecoder("utf8")` с вызовом `.end()` при закрытии |
-| **Инъекция команд (CWE-78)** | `sshManager.ts`, `localShellManager.ts` | `copyPublicKey` экранировал только `'`; `localShellManager` не валидировал белый список шеллов | Введена строгая allowlist-проверка OpenSSH ключа regex `OPENSSH_PUBKEY_RE` и `ALLOWED_SHELLS` + проверка `cwd` |
-| **Утечки сокетов / таймаутов** | `sshManager.ts`, `tunnelManager.ts`, `sftpManager.ts` | При таймауте `execSshCommand` поток не закрывался; `ssh2.sftp` не имел обработчика `.on("error")` (зависающий Promise в кэше); необработанные `ECONNRESET` в SOCKS5/туннелях роняли процесс | Полный cleanup потоков (`stream.destroy()`), `node:stream/promises` `pipeline()`, `.on("error")` на всех сокетах и `closeAll()` на shutdown |
-| **Выход за границы буфера** | `tunnelManager.ts` | SOCKS5 парсер вызывал `readUInt16BE(offset)` без проверки полной длины фрагментированного TCP-пакета | Накопление буфера по стадиям + строгие проверки длины для IPv4 (`>=10`), Domain (`>=7+len`) и IPv6 (`>=22`) + таймаут 10с |
-| **Path/Symlink/OOM SFTP** | `sftpManager.ts` | `delete()` мог рекурсивно зайти в симлинк; `sudo` временный файл создавался предсказуемо (`/tmp/.terminvox-edit-...`); `readRemoteFile` не имел лимита | `lstat` защита от симлинков, криптослучайный `/tmp/.tvx-<hex>` с `0o600` и удалением в `finally`, лимит чтения `5 МБ`, батчевый `stat` |
-| **OWASP Web/API** | `server.ts` | `Access-Control-Allow-Origin: *` (CSWSH/CORS), нет лимита JSON тела (`OOM DoS`), нет проверки владения `sessionId` (IDOR), нет SSRF-проверки AI endpoint, нет CSP/Security Headers | Белый список `Origin` (`403` для посторонних), лимиты тела `2 МБ / 10 МБ` (`413`) и `400` на битый JSON, `sessionOwners` RBAC, блокировка `169.254.169.254`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `CSP` |
+| **Гонка записи + TOCTOU регистрации** | `atomicFs.ts`, `authManager.ts` | Параллельный `register()` одного email успевал пройти проверку `usersByEmail` до конца `scrypt`; `rateBuckets` рос неограниченно; загрузка без `parseSafeJson` | Асинхронный `pendingRegistrations` lock перед `hashPassword`, прунинг `rateBuckets` (`MAX_RATE_BUCKETS = 10_000`), `writeJsonAtomic` (`0o600`), `parseSafeJson` в `init()` |
+| **Слабый PRNG (CWE-330) и утечка комнат** | `syncStore.ts` | `Math.random()` в `id` аудита и `roomId` мультиплеера; комнаты не удалялись после закрытия SSH | Замена на `crypto.randomBytes`, метод `removeRoomsForSession()`, `parseSafeJson` при чтении JSON и валидация `vaultId` |
+| **Утечки SSH, бесконечный JumpHost и границы PTY** | `sshManager.ts` | Бесконечная рекурсия `jumpHost`; принудительный `TOFU` на jumpHost; утечка старой сессии при повторном `sessionId`; утечка при разрыве `client` до `stream.close`; некорректные `cols`/`rows` | Ограничение `depth <= 3` с сохранением `expectedFingerprintSha256`; идемпотентный `finalize()` на `stream.close` + `client.close`; очистка дублей `sessionId`; клампинг `PTY`; `StringDecoder("utf8")`; `OPENSSH_PUBKEY_RE` от CWE-78 |
+| **SFTP: валидация путей, глубина рекурсии, утечка кэша** | `sftpManager.ts` | Отсутствовала проверка NUL/пустых путей и `encoding`; неограниченная глубина `delete()`; висячий кэш после закрытия SSH | `assertValidRemotePath()`, проверка `encoding`, предел рекурсии `<= 64`, `invalidateSession()` при выходе SSH, лимит чтения `5 МБ`, `lstat` против симлинков, криптослучайный `/tmp/.tvx-<hex>` (`0o600`) |
+| **Гонка старта туннелей и зависшие сокеты** | `tunnelManager.ts` | Параллельный `start(rule.id)` создавал потерянный сокет; нет валидации портов и трекинга активных сокетов | Множество `startingRules`, валидация портов `1..65535`, учёт `managed.sockets` и принудительный `sock.destroy()` в `stop()`, таймаут SOCKS5 `10s` |
+| **Буфер и EPIPE локального шелла** | `localShellManager.ts` | Дубликаты `sessionId`, неограниченный `lineBuffer`, запись в закрытый `stdin` | Переиспользование/закрытие старой сессии, лимит `lineBuffer <= 65_536`, проверка `!proc.killed && stdin.writable`, `ALLOWED_SHELLS` |
+| **IDOR, Traversal-префикс, SSRF и Graceful Shutdown** | `server.ts` | Отсутствовал `tunnelOwners` RBAC (чужой пользователь мог видеть/остановить туннель); WS `multiplayer-stdin` без проверки подписки комнаты; `resolved.startsWith(staticDir)` без разделителя каталога; `URIError` в `decodeURIComponent` давал `500`; узкий список SSRF; нет `HEAD` и `SIGTERM` | `tunnelOwners` изоляция (`403`), проверка `subs.has(ws)` в мультиплеере, `safeBase` с `path.sep`, `safeDecodeParam` → `400`, поддержка `HEAD`, расширенный SSRF-фильтр (Alibaba `100.100.100.200`, `fe80:`, IPv4-mapped IPv6 `::ffff:169.254.*`, приватные сети в bastion), валидация `/api/keys/generate`, `/api/vault`, `/api/sync/*/push`, обработчики `SIGINT`/`SIGTERM` |
+| **Docker перезапуск** | `docker-compose.yml`, `Dockerfile` | Жёсткий `container_name` ломал пересоздание контейнера (`Removed` без старта нового) | Удалён `container_name`, добавлен `HEALTHCHECK` |
 
 ---
 
-### Модуль 4 и 5: `@terminvox/desktop` & `src-tauri`
+### Модуль 4: `@terminvox/cli` (`apps/cli/src/tvx.ts`)
 
-| Категория | Файл | Исправление |
+| Категория | Проблема | Исправление |
 |---|---|---|
-| **Утечка секретов в RAM** | `useTerminvoxStore.ts` | При `lockVault()` и `resetLocalVault()` вызывается `zeroizeBytes(masterKey)` и сбрасывается открытый `snapshot` в памяти |
-| **XSS / URI Scheme** | `TerminalWorkspace.tsx` | `WebLinksAddon` разрешает переход только по `http:` и `https:` с `noopener,noreferrer` |
-| **Кодировка Drag-and-Drop** | `DualPaneSftpView.tsx` | Файлы читаются через `arrayBuffer()` → чанковый Base64 вместо `file.text()` |
-| **Часовые пояса** | `SettingsAccountModal.tsx` | Журнал аудита форматируется с явной датой, временем и смещением часового пояса (`timeZoneName: "shortOffset"`) |
-| **Оптимизация бандла** | `App.tsx`, `vite.config.ts` | Включён `React.lazy` + `<Suspense>` для тяжёлых экранов (`Terminal`, `SFTP`, `Settings`), разделены чанки `codemirror_core` и `codemirror_langs` (**0 предупреждений Vite > 500 КБ**) |
-| **Нативный Rust ConPTY** | `src-tauri/src/lib.rs` | Добавлена пограничная буферизация неполных UTF-8 последовательностей между `read()` и сохранение `ChildKiller` для принудительного завершения процесса при `close_native_pty` |
+| **Права файла токена** | `~/.terminvox/cli-token` писался с дефолтным umask | Явный режим `0o600` в `writeFile` + `chmod(0o600)` на POSIX |
+| **Валидация CLI-ввода** | Произвольная строка передавалась в `keygen` | Белый список алгоритмов (`ed25519 \| rsa \| ecdsa`) |
+
+---
+
+### Модуль 5 и 6: `@terminvox/desktop` & `src-tauri`
+
+| Категория | Файл | Найденная проблема | Внесённое исправление |
+|---|---|---|---|
+| **Гонка `syncNow` ↔ `lockVault`** | `useTerminvoxStore.ts` | Пока шёл `await syncPull/syncPush`, блокировка сейфа (`lockVault`) обнуляла `masterKey`, но завершающийся синк мог использовать старую ссылку ключа или вернуть открытые данные в locked state; булев флаг терял правки во время синка | Монотонный счётчик `localChangeSeq`/`lastSyncedChangeSeq` и проверки `lifecycle === "ready" && masterKey === currentKey` до/после каждого `await`; `VaultSnapshotSchema.parse()` при расшифровке удалённых конвертов; `zeroizeBytes` при Lock/Reset |
+| **Гонка загрузки SFTP** | `DualPaneSftpView.tsx` | Быстрое переключение каталогов перезаписывало свежий листинг старым ответом | Счётчик запросов `loadSeqRef` по панелям |
+| **HTTP `randomUUID` / Буфер обмена** | `main.tsx`, `KeychainSecurityView.tsx`, `SettingsAccountModal.tsx` | Падение на `http://<VPS_IP>:47821` без HTTPS | Глобальный полифил `randomUuid` + безопасные обёртки `copyTextSafe` и `parseSafeJson` |
+| **Часовые пояса** | `SettingsAccountModal.tsx`, `KeychainSecurityView.tsx` | `toISOString().slice(0, 10)` давал вчерашнюю UTC-дату в имени бэкапа/ключа ночью (UTC+3); локаль аудита | Добавлен `formatLocalDateStamp()` для локальной даты + явный `timeZoneName: "shortOffset"` в аудите |
+| **Оптимизация UI** | `HostsVaultView.tsx`, `TerminalWorkspace.tsx`, `App.tsx` | Повторный расчёт `resolveEffectiveHostConfig` в списке; тяжёлый SVG displacement-фильтр в Glisse; монолитный бандл | `effectiveByHostId` через `useMemo`, `React.lazy`, отключение SVG-рефракции в движке, разделение чанков Vite |
+| **Утечка PTY и гонка потоков Rust** | `src-tauri/src/lib.rs` | При переоткрытии `session_id` старый дочерний шелл не убивался, а завершившийся старый поток мог удалить новый `PtyHandle`; при закрытии приложения шеллы оставались в фоне | Поколенческий счётчик `AtomicU64` (`generation`), убийство замещённого `PtyHandle`, клампинг `cols`/`rows` и `RunEvent::Exit` cleanup всех оставшихся PTY |
 
 ---
 
 ## 3. Модель угроз Zero-Knowledge E2EE
 
-1. Сервер **VoxSync / Gateway** хранит только `saltB64`, `nonceB64`, зашифрованный `ciphertextB64` (`XChaCha20-Poly1305`) и конверты аутентификации аккаунта (`scrypt` + 16-байтная случайная соль).
-2. Мастер-пароль никогда не покидает клиентское устройство. Ключ `K_master = Scrypt(password, salt, N=16384..32768)` вычисляется локально и обнуляется при блокировке (`Lock`) или по таймеру простоя.
-3. Целостность каждого объекта привязана к `AAD` (`terminvox-vault:v1` или `${vaultId}:${recordId}:${rev}`) — подмена конверта между ревизиями или сейфами отклоняется аутентифицированным тегом Poly1305.
+1. Сервер **VoxSync / Gateway** хранит только `saltB64`, `nonceB64`, зашифрованный `ciphertextB64` (`XChaCha20-Poly1305`) и учётные записи (`scrypt` + 16-байтная случайная соль + `timingSafeEqual`).
+2. Мастер-пароль никогда не покидает устройство. Ключ выводится локально и обнуляется в RAM при `Lock`, `Reset` и таймере простоя, а фоновая синхронизация не способна записать данные в заблокированный сейф.
+3. Целостность конвертов защищена привязкой к `AAD` (`terminvox-vault:v1` или `${vaultId}:${recordId}:${rev}`) и runtime-валидацией `VaultSnapshotSchema`.

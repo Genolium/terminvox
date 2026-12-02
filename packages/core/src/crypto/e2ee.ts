@@ -142,15 +142,20 @@ export interface TeamKeypair {
 
 export function generateTeamKeypair(): TeamKeypair {
   const xPriv = x25519.utils.randomPrivateKey();
-  const xPub = x25519.getPublicKey(xPriv);
   const edPriv = ed25519.utils.randomPrivateKey();
-  const edPub = ed25519.getPublicKey(edPriv);
-  return {
-    x25519PrivateB64: toBase64(xPriv),
-    x25519PublicB64: toBase64(xPub),
-    ed25519PrivateB64: toBase64(edPriv),
-    ed25519PublicB64: toBase64(edPub),
-  };
+  try {
+    const xPub = x25519.getPublicKey(xPriv);
+    const edPub = ed25519.getPublicKey(edPriv);
+    return {
+      x25519PrivateB64: toBase64(xPriv),
+      x25519PublicB64: toBase64(xPub),
+      ed25519PrivateB64: toBase64(edPriv),
+      ed25519PublicB64: toBase64(edPub),
+    };
+  } finally {
+    zeroizeBytes(xPriv);
+    zeroizeBytes(edPriv);
+  }
 }
 
 export interface WrappedTeamVaultKey {

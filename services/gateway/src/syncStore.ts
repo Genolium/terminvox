@@ -1,7 +1,8 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { SyncEnvelope } from "@terminvox/core";
+import { parseSafeJson, type SyncEnvelope } from "@terminvox/core";
 import type { AuditLogEntry, StoredVaultPayload } from "@terminvox/transport";
 import { writeJsonAtomic } from "./atomicFs.js";
 
@@ -48,18 +49,22 @@ export class SyncStore {
     await fs.mkdir(path.join(this.dataDir, "vaults"), { recursive: true });
     try {
       const raw = await fs.readFile(this.syncPath, "utf8");
-      const parsed = JSON.parse(raw) as Record<string, SyncEnvelope[]>;
-      for (const [k, v] of Object.entries(parsed)) {
-        this.syncLogs.set(k, v);
+      const parsed = parseSafeJson<Record<string, SyncEnvelope[]>>(raw);
+      if (parsed && typeof parsed === "object") {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (Array.isArray(v)) this.syncLogs.set(k, v);
+        }
       }
     } catch {
       // No sync history yet
     }
     try {
       const rawAudit = await fs.readFile(this.auditPath, "utf8");
-      const parsedAudit = JSON.parse(rawAudit) as Record<string, AuditLogEntry[]>;
-      for (const [k, v] of Object.entries(parsedAudit)) {
-        this.auditLogs.set(k, v);
+      const parsedAudit = parseSafeJson<Record<string, AuditLogEntry[]>>(rawAudit);
+      if (parsedAudit && typeof parsedAudit === "object") {
+        for (const [k, v] of Object.entries(parsedAudit)) {
+          if (Array.isArray(v)) this.auditLogs.set(k, v);
+        }
       }
     } catch {
       // No audit history yet
@@ -69,12 +74,12 @@ export class SyncStore {
   async loadVault(scopeKey = "local"): Promise<StoredVaultPayload | null> {
     try {
       const raw = await fs.readFile(this.vaultPath(scopeKey), "utf8");
-      return JSON.parse(raw) as StoredVaultPayload;
+      return parseSafeJson<StoredVaultPayload>(raw);
     } catch {
       if (scopeKey === "local") {
         try {
           const legacy = await fs.readFile(this.legacyVaultPath, "utf8");
-          return JSON.parse(legacy) as StoredVaultPayload;
+          return parseSafeJson<StoredVaultPayload>(legacy);
         } catch {
           return null;
         }
@@ -95,6 +100,9 @@ export class SyncStore {
   }
 
   async pushEnvelope(vaultId: string, envelope: SyncEnvelope, scopeKey = "local"): Promise<number> {
+    if (!vaultId || vaultId.length > 128) {
+      throw new Error("Invalid vaultId");
+    }
     const compositeKey = `${scopeKey}:${vaultId}`;
     const list = this.syncLogs.get(compositeKey) ?? [];
     const nextRev = list.length > 0 ? list[list.length - 1].revision + 1 : 1;
@@ -123,7 +131,7 @@ export class SyncStore {
 
   async appendAudit(scopeKey: string, entry: Omit<AuditLogEntry, "id" | "timestamp">): Promise<AuditLogEntry> {
     const item: AuditLogEntry = {
-      id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      id: `aud_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`,
       timestamp: Date.now(),
       ...entry,
     };
@@ -142,7 +150,7 @@ export class SyncStore {
     for (const [id, r] of this.rooms.entries()) {
       if (now - r.createdAt > MAX_ROOM_AGE_MS) this.rooms.delete(id);
     }
-    const roomId = `vox_${Math.random().toString(36).slice(2, 10)}`;
+    const roomId = `vox_${crypto.randomBytes(12).toString("hex")}`;
     const room: MultiplayerRoom = {
       roomId,
       sessionId,
@@ -153,6 +161,17 @@ export class SyncStore {
     };
     this.rooms.set(roomId, room);
     return room;
+  }
+
+  removeRoomsForSession(sessionId: string): string[] {
+    const removed: string[] = [];
+    for (const [id, room] of this.rooms.entries()) {
+      if (room.sessionId === sessionId) {
+        this.rooms.delete(id);
+        removed.push(id);
+      }
+    }
+    return removed;
   }
 
   recordRoomOutput(sessionId: string, chunk: string): MultiplayerRoom[] {

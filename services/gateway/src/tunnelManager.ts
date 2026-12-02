@@ -10,6 +10,7 @@ interface ManagedTunnel {
   client: Client;
   jumpClient?: Client;
   server?: net.Server;
+  sockets: Set<net.Socket>;
   activeConnections: number;
   bytesRx: number;
   bytesTx: number;
@@ -43,6 +44,7 @@ function attachSafeBridge(a: Duplex, b: Duplex, onClose: () => void): void {
 
 export class TunnelManager {
   private tunnels = new Map<string, ManagedTunnel>();
+  private startingRules = new Set<string>();
 
   list(): ActiveTunnelInfo[] {
     return Array.from(this.tunnels.values()).map((t) => ({
@@ -62,31 +64,55 @@ export class TunnelManager {
   }
 
   async start(rule: PortForwardRule, host: SshConnectRequest["host"]): Promise<ActiveTunnelInfo> {
-    if (this.tunnels.has(rule.id)) {
-      await this.stop(rule.id);
+    if (!Number.isInteger(rule.localPort) || rule.localPort < 1 || rule.localPort > 65535) {
+      throw new Error(`Некорректный локальный порт туннеля: ${rule.localPort}`);
     }
+    if (
+      !Number.isInteger(rule.targetPort) ||
+      (rule.direction === "dynamic" ? rule.targetPort < 0 || rule.targetPort > 65535 : rule.targetPort < 1 || rule.targetPort > 65535)
+    ) {
+      throw new Error(`Некорректный целевой порт туннеля: ${rule.targetPort}`);
+    }
+    if (this.startingRules.has(rule.id)) {
+      throw new Error("Туннель уже запускается, повторите через секунду");
+    }
+    this.startingRules.add(rule.id);
 
-    const { client, jumpClient } = await connectSshClient(host);
-    const managed: ManagedTunnel = {
-      rule,
-      client,
-      jumpClient,
-      activeConnections: 0,
-      bytesRx: 0,
-      bytesTx: 0,
-      status: "active",
-    };
+    try {
+      if (this.tunnels.has(rule.id)) {
+        await this.stop(rule.id);
+      }
 
-    client.on("error", (err) => {
-      managed.status = "error";
-      managed.error = err.message;
-    });
+      const { client, jumpClient } = await connectSshClient(host);
+      const managed: ManagedTunnel = {
+        rule,
+        client,
+        jumpClient,
+        sockets: new Set(),
+        activeConnections: 0,
+        bytesRx: 0,
+        bytesTx: 0,
+        status: "active",
+      };
+
+      client.on("error", (err) => {
+        managed.status = "error";
+        managed.error = err.message;
+      });
+      client.on("close", () => {
+        if (this.tunnels.get(rule.id) === managed && managed.status === "active") {
+          managed.status = "error";
+          managed.error = managed.error || "SSH connection closed";
+        }
+      });
 
     if (rule.direction === "local") {
       const server = net.createServer((socket) => {
+        managed.sockets.add(socket);
         managed.activeConnections += 1;
         let decremented = false;
         const release = () => {
+          managed.sockets.delete(socket);
           if (decremented) return;
           decremented = true;
           managed.activeConnections = Math.max(0, managed.activeConnections - 1);
@@ -126,6 +152,10 @@ export class TunnelManager {
         if (jumpClient) jumpClient.end();
         throw err;
       });
+      server.on("error", (err) => {
+        managed.status = "error";
+        managed.error = err.message;
+      });
       managed.server = server;
     } else if (rule.direction === "remote") {
       await new Promise<void>((resolve, reject) => {
@@ -160,9 +190,11 @@ export class TunnelManager {
     } else {
       // Dynamic SOCKS5 RFC 1928 proxy with full bounds-checked packet assembly
       const server = net.createServer((socket) => {
+        managed.sockets.add(socket);
         managed.activeConnections += 1;
         let decremented = false;
         const release = () => {
+          managed.sockets.delete(socket);
           if (decremented) return;
           decremented = true;
           managed.activeConnections = Math.max(0, managed.activeConnections - 1);
@@ -280,16 +312,27 @@ export class TunnelManager {
         if (jumpClient) jumpClient.end();
         throw err;
       });
+      server.on("error", (err) => {
+        managed.status = "error";
+        managed.error = err.message;
+      });
       managed.server = server;
     }
 
     this.tunnels.set(rule.id, managed);
     return this.list().find((item) => item.ruleId === rule.id)!;
+    } finally {
+      this.startingRules.delete(rule.id);
+    }
   }
 
   async stop(ruleId: string): Promise<void> {
     const t = this.tunnels.get(ruleId);
     if (!t) return;
+    for (const sock of t.sockets) {
+      sock.destroy();
+    }
+    t.sockets.clear();
     if (t.server) {
       await new Promise<void>((resolve) => t.server!.close(() => resolve()));
     }

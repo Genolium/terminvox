@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { parseSafeJson } from "@terminvox/core";
 import type { AuthUser, DeviceSessionInfo } from "@terminvox/transport";
 import { writeJsonAtomic } from "./atomicFs.js";
 
@@ -10,6 +11,7 @@ const scryptAsync = promisify(crypto.scrypt);
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const RATE_WINDOW_MS = 60_000;
 const MAX_AUTH_FAILURES_PER_WINDOW = 10;
+const MAX_RATE_BUCKETS = 10_000;
 
 interface StoredUserRecord {
   id: string;
@@ -42,6 +44,7 @@ export class AuthManager {
   private usersByEmail = new Map<string, StoredUserRecord>();
   private sessions = new Map<string, StoredSessionRecord>();
   private rateBuckets = new Map<string, { count: number; resetAt: number }>();
+  private pendingRegistrations = new Set<string>();
 
   constructor(dataDir = process.env.TERMINVOX_DATA_DIR || path.join(os.homedir(), ".terminvox")) {
     this.dataDir = dataDir;
@@ -59,21 +62,25 @@ export class AuthManager {
     await fs.mkdir(this.dataDir, { recursive: true });
     try {
       const rawUsers = await fs.readFile(this.usersPath, "utf8");
-      const list = JSON.parse(rawUsers) as StoredUserRecord[];
-      for (const u of list) {
-        this.users.set(u.id, u);
-        this.usersByEmail.set(u.email.toLowerCase(), u);
+      const list = parseSafeJson<StoredUserRecord[]>(rawUsers);
+      if (Array.isArray(list)) {
+        for (const u of list) {
+          this.users.set(u.id, u);
+          this.usersByEmail.set(u.email.toLowerCase(), u);
+        }
       }
     } catch {
       // Fresh instance
     }
     try {
       const rawSessions = await fs.readFile(this.sessionsPath, "utf8");
-      const list = JSON.parse(rawSessions) as StoredSessionRecord[];
+      const list = parseSafeJson<StoredSessionRecord[]>(rawSessions);
       const now = Date.now();
-      for (const s of list) {
-        if (now - s.lastSeenAt <= SESSION_TTL_MS) {
-          this.sessions.set(s.token, s);
+      if (Array.isArray(list)) {
+        for (const s of list) {
+          if (now - s.lastSeenAt <= SESSION_TTL_MS) {
+            this.sessions.set(s.token, s);
+          }
         }
       }
     } catch {
@@ -83,6 +90,15 @@ export class AuthManager {
 
   private checkRateLimit(bucketKey: string): void {
     const now = Date.now();
+    if (this.rateBuckets.size > 1000) {
+      for (const [k, v] of this.rateBuckets.entries()) {
+        if (now >= v.resetAt) this.rateBuckets.delete(k);
+      }
+      if (this.rateBuckets.size >= MAX_RATE_BUCKETS) {
+        const oldestKey = this.rateBuckets.keys().next().value;
+        if (oldestKey !== undefined) this.rateBuckets.delete(oldestKey);
+      }
+    }
     const cur = this.rateBuckets.get(bucketKey);
     if (!cur || now >= cur.resetAt) {
       this.rateBuckets.set(bucketKey, { count: 1, resetAt: now + RATE_WINDOW_MS });
@@ -124,28 +140,33 @@ export class AuthManager {
     if (!params.password || params.password.length < 6 || params.password.length > 512) {
       throw new AuthError("Пароль аккаунта должен содержать от 6 до 512 символов.", 400);
     }
-    if (this.usersByEmail.has(email)) {
+    if (this.usersByEmail.has(email) || this.pendingRegistrations.has(email)) {
       throw new AuthError("Аккаунт с таким email уже зарегистрирован.", 409);
     }
 
-    const saltHex = crypto.randomBytes(16).toString("hex");
-    const passwordHashHex = await this.hashPassword(params.password, saltHex);
-    const userRecord: StoredUserRecord = {
-      id: `usr_${crypto.randomBytes(8).toString("hex")}`,
-      email,
-      displayName: (params.displayName?.trim() || email.split("@")[0] || "Engineer").slice(0, 80),
-      saltHex,
-      passwordHashHex,
-      createdAt: Date.now(),
-    };
+    this.pendingRegistrations.add(email);
+    try {
+      const saltHex = crypto.randomBytes(16).toString("hex");
+      const passwordHashHex = await this.hashPassword(params.password, saltHex);
+      const userRecord: StoredUserRecord = {
+        id: `usr_${crypto.randomBytes(8).toString("hex")}`,
+        email,
+        displayName: (params.displayName?.trim() || email.split("@")[0] || "Engineer").slice(0, 80),
+        saltHex,
+        passwordHashHex,
+        createdAt: Date.now(),
+      };
 
-    this.users.set(userRecord.id, userRecord);
-    this.usersByEmail.set(email, userRecord);
-    await writeJsonAtomic(this.usersPath, Array.from(this.users.values()));
+      this.users.set(userRecord.id, userRecord);
+      this.usersByEmail.set(email, userRecord);
+      await writeJsonAtomic(this.usersPath, Array.from(this.users.values()));
 
-    this.clearRateLimit(`reg:${clientIp}`);
-    const token = await this.createSession(userRecord.id, params.deviceName);
-    return { token, user: this.toPublicUser(userRecord) };
+      this.clearRateLimit(`reg:${clientIp}`);
+      const token = await this.createSession(userRecord.id, params.deviceName);
+      return { token, user: this.toPublicUser(userRecord) };
+    } finally {
+      this.pendingRegistrations.delete(email);
+    }
   }
 
   async login(

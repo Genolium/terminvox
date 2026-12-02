@@ -20,6 +20,13 @@ function joinPosix(base: string, name: string): string {
   return base.endsWith("/") ? `${base}${name}` : `${base}/${name}`;
 }
 
+function assertValidRemotePath(p: unknown, label = "remotePath"): string {
+  if (typeof p !== "string" || p.length === 0 || p.length > 4096 || p.includes("\0")) {
+    throw new Error(`Некорректный путь SFTP (${label})`);
+  }
+  return p;
+}
+
 export class SftpManager {
   private sftpCache = new Map<string, Promise<SFTPWrapper>>();
   private sshManager: SshManager;
@@ -56,10 +63,26 @@ export class SftpManager {
     return promise;
   }
 
+  invalidateSession(sessionId: string): void {
+    const pending = this.sftpCache.get(sessionId);
+    if (!pending) return;
+    this.sftpCache.delete(sessionId);
+    void pending
+      .then((sftp) => {
+        try {
+          sftp.end();
+        } catch {
+          // Ignore close errors
+        }
+      })
+      .catch(() => {});
+  }
+
   async listRemote(sessionId: string, remotePath: string): Promise<{ path: string; entries: SftpEntry[] }> {
+    const safePath = remotePath ? assertValidRemotePath(remotePath) : ".";
     const sftp = await this.getSftp(sessionId);
     const resolvedPath = await new Promise<string>((resolve) => {
-      sftp.realpath(remotePath || ".", (err, abs) => resolve(err ? remotePath || "/" : abs));
+      sftp.realpath(safePath, (err, abs) => resolve(err ? (safePath === "." ? "/" : safePath) : abs));
     });
 
     const list = await new Promise<Array<{ filename: string; attrs: { mode: number; size: number; uid: number; gid: number; mtime: number } }>>(
@@ -96,9 +119,10 @@ export class SftpManager {
   }
 
   async readRemoteFile(sessionId: string, remotePath: string): Promise<{ path: string; content: string }> {
+    const safePath = assertValidRemotePath(remotePath);
     const sftp = await this.getSftp(sessionId);
     const stat = await new Promise<{ size: number }>((resolve, reject) => {
-      sftp.stat(remotePath, (err, st) => (err ? reject(err) : resolve(st)));
+      sftp.stat(safePath, (err, st) => (err ? reject(err) : resolve(st)));
     });
     if (stat.size > MAX_READ_FILE_BYTES) {
       throw new Error(`Файл слишком велик для встроенного редактора (${stat.size} байт; лимит ${MAX_READ_FILE_BYTES} байт).`);
@@ -107,7 +131,7 @@ export class SftpManager {
     const content = await new Promise<string>((resolve, reject) => {
       const chunks: Buffer[] = [];
       let total = 0;
-      const rs = sftp.createReadStream(remotePath);
+      const rs = sftp.createReadStream(safePath);
       rs.on("data", (c: Buffer) => {
         total += c.length;
         if (total > MAX_READ_FILE_BYTES) {
@@ -119,7 +143,7 @@ export class SftpManager {
       rs.on("error", reject);
       rs.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
     });
-    return { path: remotePath, content };
+    return { path: safePath, content };
   }
 
   async writeRemoteFile(
@@ -129,11 +153,15 @@ export class SftpManager {
     useSudo = false,
     encoding: "utf8" | "base64" = "utf8"
   ): Promise<void> {
+    const safePath = assertValidRemotePath(remotePath);
+    if (encoding !== "utf8" && encoding !== "base64") {
+      throw new Error(`Неподдерживаемая кодировка записи: ${String(encoding)}`);
+    }
     const buf = Buffer.from(content, encoding);
     if (!useSudo) {
       const sftp = await this.getSftp(sessionId);
       await new Promise<void>((resolve, reject) => {
-        const ws = sftp.createWriteStream(remotePath);
+        const ws = sftp.createWriteStream(safePath);
         ws.on("error", reject);
         ws.on("close", () => resolve());
         ws.end(buf);
@@ -152,7 +180,7 @@ export class SftpManager {
       ws.on("close", () => resolve());
       ws.end(buf);
     });
-    const escapedTarget = remotePath.replace(/'/g, "'\\''");
+    const escapedTarget = safePath.replace(/'/g, "'\\''");
     try {
       const res = await execSshCommand(session.client, `sudo mv '${tmpPath}' '${escapedTarget}'`);
       if (res.exitCode !== 0) {
@@ -165,53 +193,62 @@ export class SftpManager {
   }
 
   async mkdir(sessionId: string, remotePath: string): Promise<void> {
+    const safePath = assertValidRemotePath(remotePath);
     const sftp = await this.getSftp(sessionId);
     await new Promise<void>((resolve, reject) => {
-      sftp.mkdir(remotePath, (err) => (err ? reject(err) : resolve()));
+      sftp.mkdir(safePath, (err) => (err ? reject(err) : resolve()));
     });
   }
 
-  async delete(sessionId: string, remotePath: string, isDir: boolean): Promise<void> {
+  async delete(sessionId: string, remotePath: string, isDir: boolean, depth = 0): Promise<void> {
+    if (depth > 64) {
+      throw new Error("Превышена максимальная глубина рекурсивного удаления (64)");
+    }
+    const safePath = assertValidRemotePath(remotePath);
     const sftp = await this.getSftp(sessionId);
     // Check lstat so we never recursively descend through symlinks
     const lstatMode = await new Promise<number | null>((resolve) => {
-      sftp.lstat(remotePath, (err, st) => resolve(err ? null : st.mode));
+      sftp.lstat(safePath, (err, st) => resolve(err ? null : st.mode));
     });
     const isSymlink = lstatMode !== null && (lstatMode & 0o170000) === 0o120000;
     if (!isDir || isSymlink) {
       await new Promise<void>((resolve, reject) => {
-        sftp.unlink(remotePath, (err) => (err ? reject(err) : resolve()));
+        sftp.unlink(safePath, (err) => (err ? reject(err) : resolve()));
       });
       return;
     }
-    const listing = await this.listRemote(sessionId, remotePath);
+    const listing = await this.listRemote(sessionId, safePath);
     for (const child of listing.entries) {
-      await this.delete(sessionId, child.path, child.isDirectory && !child.isSymlink);
+      await this.delete(sessionId, child.path, child.isDirectory && !child.isSymlink, depth + 1);
     }
     await new Promise<void>((resolve, reject) => {
-      sftp.rmdir(remotePath, (err) => (err ? reject(err) : resolve()));
+      sftp.rmdir(safePath, (err) => (err ? reject(err) : resolve()));
     });
   }
 
   async rename(sessionId: string, oldPath: string, newPath: string): Promise<void> {
+    const safeOld = assertValidRemotePath(oldPath, "oldPath");
+    const safeNew = assertValidRemotePath(newPath, "newPath");
     const sftp = await this.getSftp(sessionId);
     await new Promise<void>((resolve, reject) => {
-      sftp.rename(oldPath, newPath, (err) => (err ? reject(err) : resolve()));
+      sftp.rename(safeOld, safeNew, (err) => (err ? reject(err) : resolve()));
     });
   }
 
   async chmod(sessionId: string, remotePath: string, octalMode: string): Promise<void> {
+    const safePath = assertValidRemotePath(remotePath);
     if (!/^[0-7]{3,4}$/.test(octalMode.trim())) {
       throw new Error(`Некорректный восьмеричный режим chmod: ${octalMode}`);
     }
     const sftp = await this.getSftp(sessionId);
     const numeric = Number.parseInt(octalMode, 8);
     await new Promise<void>((resolve, reject) => {
-      sftp.chmod(remotePath, numeric, (err) => (err ? reject(err) : resolve()));
+      sftp.chmod(safePath, numeric, (err) => (err ? reject(err) : resolve()));
     });
   }
 
   async uploadLocal(sessionId: string, localPath: string, remotePath: string): Promise<{ bytes: number }> {
+    const safeRemote = assertValidRemotePath(remotePath);
     const sftp = await this.getSftp(sessionId);
     const stat = await fsp.stat(localPath);
     const transferId = `tx_${crypto.randomBytes(6).toString("hex")}`;
@@ -219,7 +256,7 @@ export class SftpManager {
     let bytesSent = 0;
 
     const rs = fs.createReadStream(localPath);
-    const ws = sftp.createWriteStream(remotePath);
+    const ws = sftp.createWriteStream(safeRemote);
     rs.on("data", (chunk: string | Buffer) => {
       bytesSent += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
       this.emit({ type: "transfer", transferId, fileName, bytesSent, totalBytes: stat.size, status: "running" });
@@ -236,16 +273,17 @@ export class SftpManager {
   }
 
   async downloadLocal(sessionId: string, remotePath: string, localPath: string): Promise<{ bytes: number }> {
+    const safeRemote = assertValidRemotePath(remotePath);
     const sftp = await this.getSftp(sessionId);
     const stat = await new Promise<{ size: number }>((resolve, reject) => {
-      sftp.stat(remotePath, (err, st) => (err ? reject(err) : resolve(st)));
+      sftp.stat(safeRemote, (err, st) => (err ? reject(err) : resolve(st)));
     });
     const transferId = `tx_${crypto.randomBytes(6).toString("hex")}`;
-    const fileName = path.basename(remotePath);
+    const fileName = path.basename(safeRemote);
     let bytesSent = 0;
 
     await fsp.mkdir(path.dirname(localPath), { recursive: true });
-    const rs = sftp.createReadStream(remotePath);
+    const rs = sftp.createReadStream(safeRemote);
     const ws = fs.createWriteStream(localPath);
     rs.on("data", (chunk: string | Buffer) => {
       bytesSent += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
@@ -268,16 +306,18 @@ export class SftpManager {
     dstSessionId: string,
     dstPath: string
   ): Promise<{ bytes: number }> {
+    const safeSrc = assertValidRemotePath(srcPath, "srcPath");
+    const safeDst = assertValidRemotePath(dstPath, "dstPath");
     const [srcSftp, dstSftp] = await Promise.all([this.getSftp(srcSessionId), this.getSftp(dstSessionId)]);
     const stat = await new Promise<{ size: number }>((resolve, reject) => {
-      srcSftp.stat(srcPath, (err, st) => (err ? reject(err) : resolve(st)));
+      srcSftp.stat(safeSrc, (err, st) => (err ? reject(err) : resolve(st)));
     });
     const transferId = `tx_${crypto.randomBytes(6).toString("hex")}`;
-    const fileName = path.posix.basename(srcPath);
+    const fileName = path.posix.basename(safeSrc);
     let bytesSent = 0;
 
-    const rs = srcSftp.createReadStream(srcPath);
-    const ws = dstSftp.createWriteStream(dstPath);
+    const rs = srcSftp.createReadStream(safeSrc);
+    const ws = dstSftp.createWriteStream(safeDst);
     rs.on("data", (chunk: string | Buffer) => {
       bytesSent += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
       this.emit({ type: "transfer", transferId, fileName, bytesSent, totalBytes: stat.size, status: "running" });

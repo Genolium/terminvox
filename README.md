@@ -120,9 +120,10 @@ docker compose up -d --build
 
 ## Документация
 
-- [Архитектура, протоколы и API](docs/ARCHITECTURE_AND_API.md)
+- [Справочник модулей и внутренних API](docs/MODULES_REFERENCE.md)
+- [Архитектура, протоколы и REST/WS API](docs/ARCHITECTURE_AND_API.md)
 - [Руководство по развёртыванию (Docker Bastion, TLS, Desktop, Mobile)](docs/DEPLOYMENT.md)
-- [Аудит безопасности (OWASP) и оптимизация](docs/SECURITY_AND_AUDIT.md)
+- [Аудит безопасности (OWASP), устранение гонок и оптимизация](docs/SECURITY_AND_AUDIT.md)
 - [Спецификация функциональности](docs/BLACKBOX_SPEC.md) · [Брендбук](docs/BRAND_GUIDELINES.md)
 
 ## Локальная разработка

@@ -27,7 +27,13 @@ function resolveDefaultGatewayUrl(): string {
  * In Tauri v2, the Rust shell starts or attaches to the embedded local bridge or native IPC.
  */
 export function createTransportBackend(defaultUrl?: string): WsBridgeTransport {
-  const savedUrl =
-    typeof localStorage !== "undefined" ? localStorage.getItem("terminvox_gateway_url") : null;
+  let savedUrl: string | null = null;
+  if (typeof localStorage !== "undefined") {
+    try {
+      savedUrl = localStorage.getItem("terminvox_gateway_url");
+    } catch {
+      savedUrl = null;
+    }
+  }
   return new WsBridgeTransport(defaultUrl || savedUrl || resolveDefaultGatewayUrl());
 }

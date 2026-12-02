@@ -239,11 +239,13 @@ const THEME_DEFS: ThemeTuple[] = [
 
 export const TERMIUS_THEMES: TerminalTheme[] = THEME_DEFS.map(makeTheme);
 
+const TERMIUS_THEMES_MAP = new Map<string, TerminalTheme>(TERMIUS_THEMES.map((t) => [t.id, t]));
+
 export function getThemeById(id: string | undefined, customThemes: TerminalTheme[] = []): TerminalTheme {
   if (id) {
     const custom = customThemes.find((t) => t.id === id);
     if (custom) return custom;
-    const builtin = TERMIUS_THEMES.find((t) => t.id === id);
+    const builtin = TERMIUS_THEMES_MAP.get(id);
     if (builtin) return builtin;
   }
   return TERMIUS_THEMES[0];

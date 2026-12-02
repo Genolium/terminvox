@@ -105,7 +105,7 @@ function loadSavedCommandHistory(): string[] {
   try {
     const raw = localStorage.getItem(CMD_HISTORY_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw);
+    const parsed = parseSafeJson<unknown>(raw);
     if (Array.isArray(parsed)) {
       return parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 1).slice(0, MAX_CMD_HISTORY);
     }
@@ -113,6 +113,13 @@ function loadSavedCommandHistory(): string[] {
     // Fallback cleanly
   }
   return [];
+}
+
+export function formatLocalDateStamp(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
 }
 
 export function createEmptySnapshot(): VaultSnapshot {
@@ -304,7 +311,7 @@ function loadSavedAiConfig(): VoxAiConfig {
   try {
     const raw = localStorage.getItem(VOXAI_STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as Partial<VoxAiConfig>;
+      const parsed = parseSafeJson<Partial<VoxAiConfig>>(raw);
       const provider: VoxAiConfig["provider"] =
         parsed.provider === "gemini" || parsed.provider === "openai" || parsed.provider === "ollama"
           ? parsed.provider
@@ -496,7 +503,8 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
   let syncInFlight: Promise<void> | null = null;
   let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
   let healthCheckTimer: ReturnType<typeof setTimeout> | null = null;
-  let localChangesPending = false;
+  let localChangeSeq = 0;
+  let lastSyncedChangeSeq = 0;
 
   const clearAutoSyncTimer = () => {
     if (autoSyncTimer) {
@@ -1137,7 +1145,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         localStorage.setItem(PLAIN_VAULT_KEY, JSON.stringify(next));
       }
       if (!opts?.skipAutoSync) {
-        localChangesPending = true;
+        localChangeSeq += 1;
         if (authUser && masterKey && gatewayOnline) {
           scheduleAutoSync(1500);
         }
@@ -1829,38 +1837,44 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         try {
           const current = get();
           const currentKey = current.masterKey;
-          if (!currentKey || !current.authUser) return;
+          if (!currentKey || !current.authUser || current.lifecycle !== "ready") return;
+          const startChangeSeq = localChangeSeq;
           const vaultId = current.snapshot.vaults[0]?.id || "vault_personal";
           const sinceRev = current.syncRevision;
 
           const pulled = await backend.syncPull(vaultId, sinceRev);
-          let merged = current.snapshot;
+          if (get().lifecycle !== "ready" || get().masterKey !== currentKey) return;
+
+          let merged = get().snapshot;
           let pulledAny = false;
           let latestRemoteSnap: VaultSnapshot | null = null;
           for (const env of pulled.envelopes) {
             try {
-              const remoteSnap = decryptPayload<VaultSnapshot>(
+              const decrypted = decryptPayload<VaultSnapshot>(
                 currentKey,
                 env.blob,
                 `${vaultId}:${env.recordId}:${env.revision}`
               );
+              const remoteSnap = VaultSnapshotSchema.parse(decrypted);
               merged = mergeVaultSnapshots(merged, remoteSnap);
               latestRemoteSnap = remoteSnap;
               pulledAny = true;
             } catch {
-              // Skip envelopes from other key epochs
+              // Skip envelopes from other key epochs or invalid schemas
             }
           }
 
           let nextRev = Math.max(sinceRev, pulled.latestRevision);
           const mergedChangedFromRemote =
             latestRemoteSnap !== null && JSON.stringify(merged) !== JSON.stringify(latestRemoteSnap);
+          const hasUnsyncedLocalChanges = startChangeSeq > lastSyncedChangeSeq;
           const shouldPush =
-            localChangesPending ||
+            hasUnsyncedLocalChanges ||
             (sinceRev === 0 && pulled.latestRevision === 0) ||
             mergedChangedFromRemote;
 
           if (shouldPush) {
+            if (get().lifecycle !== "ready" || get().masterKey !== currentKey) return;
             const pushRev = nextRev + 1;
             const blob = encryptPayload(currentKey, merged, `${vaultId}:snapshot:${pushRev}`);
             const push = await backend.syncPush(vaultId, {
@@ -1870,12 +1884,15 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
               hlc: `${Date.now()}:0:desktop`,
               blob,
             });
+            if (get().lifecycle !== "ready" || get().masterKey !== currentKey) return;
             nextRev = Math.max(nextRev, push.revision);
           }
 
-          localChangesPending = false;
+          if (get().lifecycle !== "ready" || get().masterKey !== currentKey) return;
+          lastSyncedChangeSeq = Math.max(lastSyncedChangeSeq, startChangeSeq);
           if (pulledAny) {
             await get().persistSnapshot(merged, { skipAutoSync: true });
+            if (get().lifecycle !== "ready" || get().masterKey !== currentKey) return;
           }
 
           saveSyncRevision(current.authUser.id, nextRev);

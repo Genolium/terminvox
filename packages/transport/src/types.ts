@@ -27,6 +27,8 @@ export interface SshConnectRequest {
       password?: string;
       privateKeyPem?: string;
       passphrase?: string;
+      expectedFingerprintSha256?: string;
+      trustOnFirstUse?: boolean;
     };
   };
   cols?: number;

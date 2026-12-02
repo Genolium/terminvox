@@ -137,11 +137,13 @@ export function resolveEffectiveHostConfig(
   }
 
   // Resolve Identity credentials (Identity fills username/password/keyId when not overridden)
-  const identity = identityId ? identitiesById.get(identityId) : undefined;
+  const rawIdentity = identityId ? identitiesById.get(identityId) : undefined;
+  const identity = rawIdentity && !rawIdentity.deleted ? rawIdentity : undefined;
   const resolvedUsername = username || identity?.username || "root";
   const resolvedPassword = host.password ?? identity?.password;
   const resolvedKeyId = keyId ?? identity?.keyId;
-  const key = resolvedKeyId ? keysById.get(resolvedKeyId) : undefined;
+  const rawKey = resolvedKeyId ? keysById.get(resolvedKeyId) : undefined;
+  const key = rawKey && !rawKey.deleted ? rawKey : undefined;
 
   return {
     host,

@@ -12,8 +12,10 @@ export interface SyncableRecord {
  */
 export function parseHlc(hlc: string): [number, number, string] {
   const parts = hlc.split(":");
-  const phys = Number.parseInt(parts[0] ?? "0", 10) || 0;
-  const counter = Number.parseInt(parts[1] ?? "0", 10) || 0;
+  const rawPhys = Number.parseInt(parts[0] ?? "0", 10);
+  const rawCounter = Number.parseInt(parts[1] ?? "0", 10);
+  const phys = Number.isFinite(rawPhys) && rawPhys > 0 ? rawPhys : 0;
+  const counter = Number.isFinite(rawCounter) && rawCounter > 0 ? rawCounter : 0;
   const nodeId = parts.slice(2).join(":") || "local";
   return [phys, counter, nodeId];
 }
@@ -59,11 +61,31 @@ function maxVaultHlc(snap: VaultSnapshot): string {
   return max;
 }
 
+const MAX_COMMAND_HISTORY = 300;
+
+function mergeCommandHistories(primary: string[] = [], secondary: string[] = []): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of [primary, secondary]) {
+    for (const entry of list) {
+      const normalized = typeof entry === "string" ? entry : "";
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      out.push(normalized);
+      if (out.length >= MAX_COMMAND_HISTORY) return out;
+    }
+  }
+  return out;
+}
+
 /**
  * Deterministic, offline-safe LWW-CRDT merge of two decrypted vault snapshots.
  */
 export function mergeVaultSnapshots(local: VaultSnapshot, remote: VaultSnapshot): VaultSnapshot {
   const remoteNewer = compareHlc(maxVaultHlc(remote), maxVaultHlc(local)) >= 0;
+  const commandHistory = remoteNewer
+    ? mergeCommandHistories(remote.commandHistory, local.commandHistory)
+    : mergeCommandHistories(local.commandHistory, remote.commandHistory);
   return {
     version: 1,
     vaults: mergeRecordLists(local.vaults, remote.vaults),
@@ -77,5 +99,6 @@ export function mergeVaultSnapshots(local: VaultSnapshot, remote: VaultSnapshot)
     workspaces: mergeRecordLists(local.workspaces, remote.workspaces),
     customThemes: [...local.customThemes, ...remote.customThemes.filter((rt) => !local.customThemes.some((lt) => lt.id === rt.id))],
     defaultThemeId: remoteNewer ? remote.defaultThemeId || local.defaultThemeId : local.defaultThemeId || remote.defaultThemeId,
+    commandHistory,
   };
 }

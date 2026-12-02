@@ -10,7 +10,7 @@ import {
   type HostConfig,
   type TerminalTheme,
 } from "@terminvox/core";
-import { DEFAULT_VOXAI_MODELS, useTerminvoxStore, type SettingsTab } from "../store/useTerminvoxStore";
+import { DEFAULT_VOXAI_MODELS, formatLocalDateStamp, useTerminvoxStore, type SettingsTab } from "../store/useTerminvoxStore";
 
 const auditDateFormatter = new Intl.DateTimeFormat("ru-RU", {
   year: "numeric",
@@ -119,7 +119,7 @@ export function SettingsAccountModal() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `terminvox-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `terminvox-backup-${formatLocalDateStamp()}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -144,7 +144,10 @@ export function SettingsAccountModal() {
     setCloudMsg(null);
     if (!cloudJson.trim()) return;
     try {
-      const parsed = JSON.parse(cloudJson) as Record<string, unknown>;
+      const parsed = parseSafeJson<Record<string, unknown>>(cloudJson);
+      if (!parsed || typeof parsed !== "object") {
+        throw new Error("Ожидается JSON-объект или массив инвентаря.");
+      }
       const now = Date.now();
       const imported: HostConfig[] = [];
 

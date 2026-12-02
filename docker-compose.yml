@@ -3,7 +3,6 @@ services:
     build:
       context: .
       dockerfile: services/gateway/Dockerfile
-    container_name: terminvox-sync-gateway
     restart: unless-stopped
     ports:
       - "47821:47821"

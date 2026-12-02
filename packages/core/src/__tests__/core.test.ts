@@ -11,6 +11,7 @@ import {
   generateVaultKey,
   getThemeById,
   mergeVaultSnapshots,
+  parseHlc,
   parseItermColorsXml,
   parseOpenSshConfig,
   parsePuttyReg,
@@ -380,5 +381,96 @@ Host v6-node
     } finally {
       if (desc) Object.defineProperty(globalThis.crypto, "randomUUID", desc);
     }
+  });
+
+  it("merges commandHistory, skips deleted identity/key in inheritance, and clamps malformed HLC", () => {
+    expect(parseHlc("-50:-2:node")).toEqual([0, 0, "node"]);
+    expect(parseHlc("not-a-num:7:x")).toEqual([0, 7, "x"]);
+
+    const baseSnap: VaultSnapshot = {
+      version: 1,
+      vaults: [{ id: "v1", name: "Main", kind: "personal", role: "owner", updatedAt: 1, hlc: "100:0:a" }],
+      groups: [],
+      hosts: [],
+      identities: [],
+      keys: [],
+      knownHosts: [],
+      tunnels: [],
+      snippets: [],
+      workspaces: [],
+      customThemes: [],
+      defaultThemeId: "terminvox-aether",
+      commandHistory: ["git status", "docker ps"],
+    };
+    const remoteSnap: VaultSnapshot = {
+      ...baseSnap,
+      vaults: [{ id: "v1", name: "Main", kind: "personal", role: "owner", updatedAt: 2, hlc: "200:0:b" }],
+      commandHistory: ["docker ps", "systemctl status nginx"],
+    };
+    const merged = mergeVaultSnapshots(baseSnap, remoteSnap);
+    expect(merged.commandHistory).toEqual(["docker ps", "systemctl status nginx", "git status"]);
+
+    const eff = resolveEffectiveHostConfig(
+      {
+        id: "h-del",
+        vaultId: "v1",
+        groupId: null,
+        label: "deleted-ref",
+        address: "10.0.0.5",
+        port: 22,
+        protocol: "ssh",
+        environment: "dev",
+        tags: [],
+        notes: "",
+        identityId: "id-del",
+        keyId: "key-del",
+        legacyKex: false,
+        agentForwarding: false,
+        keepAliveSec: 15,
+        updatedAt: 1,
+        hlc: "1:0:a",
+      },
+      new Map(),
+      new Map([
+        [
+          "id-del",
+          {
+            id: "id-del",
+            vaultId: "v1",
+            label: "Old",
+            username: "stale-user",
+            password: "secret",
+            updatedAt: 2,
+            hlc: "2:0:a",
+            deleted: true,
+          },
+        ],
+      ]),
+      new Map([
+        [
+          "key-del",
+          {
+            id: "key-del",
+            vaultId: "v1",
+            label: "OldKey",
+            algorithm: "ed25519",
+            fingerprintSha256: "SHA256:del",
+            publicKey: "ssh-ed25519 AAAA",
+            privateKeyPem: "SHOULD-NOT-LEAK",
+            updatedAt: 2,
+            hlc: "2:0:a",
+            deleted: true,
+          },
+        ],
+      ])
+    );
+    expect(eff.username).toBe("root");
+    expect(eff.password).toBeUndefined();
+    expect(eff.privateKeyPem).toBeUndefined();
+
+    // Verify O(1) theme lookup works for both built-in and custom themes
+    expect(getThemeById("dracula").id).toBe("dracula");
+    const customTheme = { ...getThemeById("dracula"), id: "custom-x", category: "custom" as const, name: "Custom X" };
+    expect(getThemeById("custom-x", [customTheme]).name).toBe("Custom X");
   });
 });
