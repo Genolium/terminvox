@@ -3352,7 +3352,7 @@ dependencies = [
 
 [[package]]
 name = "terminvox"
-version = "2.1.0"
+version = "2.1.2"
 dependencies = [
  "portable-pty",
  "serde",
