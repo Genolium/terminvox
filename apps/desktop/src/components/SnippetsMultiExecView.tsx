@@ -1,0 +1,295 @@
+import { useState } from "react";
+import { Button, Checkbox, Input, Modal } from "glisse";
+import { extractSnippetParams, renderSnippet, resolveEffectiveHostConfig, type SnippetRecord } from "@terminvox/core";
+import type { MultiExecItemResult } from "@terminvox/transport";
+import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
+
+export function SnippetsMultiExecView() {
+  const snapshot = useTerminvoxStore((s) => s.snapshot);
+  const addSnippet = useTerminvoxStore((s) => s.addSnippet);
+  const activePaneId = useTerminvoxStore((s) => s.activePaneId);
+  const splitRoot = useTerminvoxStore((s) => s.splitRoot);
+  const sendTerminalInput = useTerminvoxStore((s) => s.sendTerminalInput);
+  const setSection = useTerminvoxStore((s) => s.setSection);
+
+  const hosts = snapshot.hosts.filter((h) => !h.deleted);
+  const [selectedHostIds, setSelectedHostIds] = useState<string[]>(hosts.slice(0, 2).map((h) => h.id));
+  const [multiCmd, setMultiCmd] = useState("uname -a && uptime");
+  const [multiResults, setMultiResults] = useState<MultiExecItemResult[]>([]);
+  const [running, setRunning] = useState(false);
+
+  const [newName, setNewName] = useState("");
+  const [newScript, setNewScript] = useState("");
+  const [paramSnippet, setParamSnippet] = useState<SnippetRecord | null>(null);
+  const [paramValues, setParamValues] = useState<Record<string, string>>({});
+
+  const activeSessionId = (() => {
+    if (!splitRoot || !activePaneId) return null;
+    const find = (n: typeof splitRoot): string | null =>
+      n.kind === "leaf" ? (n.paneId === activePaneId ? n.sessionId : null) : find(n.first) || find(n.second);
+    return find(splitRoot);
+  })();
+
+  const handleRunMultiExec = async () => {
+    if (!multiCmd.trim() || selectedHostIds.length === 0) return;
+    setRunning(true);
+    try {
+      const groupsMap = new Map(snapshot.groups.map((g) => [g.id, g]));
+      const idsMap = new Map(snapshot.identities.map((i) => [i.id, i]));
+      const keysMap = new Map(snapshot.keys.map((k) => [k.id, k]));
+
+      const targets = hosts
+        .filter((h) => selectedHostIds.includes(h.id))
+        .map((h) => {
+          const eff = resolveEffectiveHostConfig(h, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
+          return {
+            hostId: h.id,
+            label: h.label,
+            host: {
+              address: h.address,
+              port: h.port,
+              username: eff.username,
+              password: eff.password,
+              privateKeyPem: eff.privateKeyPem,
+              passphrase: eff.passphrase,
+              trustOnFirstUse: true,
+            },
+          };
+        });
+
+      const res = await backend.runMultiExec(targets, multiCmd);
+      setMultiResults(res);
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const launchSnippet = (snip: SnippetRecord) => {
+    const params = extractSnippetParams(snip.script);
+    if (params.length > 0) {
+      const defaults: Record<string, string> = {};
+      for (const p of params) defaults[p.name] = p.defaultValue;
+      setParamValues(defaults);
+      setParamSnippet(snip);
+      return;
+    }
+    const cmd = renderSnippet(snip.script, {});
+    if (activeSessionId) {
+      sendTerminalInput(activeSessionId, cmd + "\r");
+      setSection("shell");
+    } else {
+      setMultiCmd(cmd);
+    }
+  };
+
+  return (
+    <div
+      style={{
+        height: "100%",
+        padding: "70px 24px 24px",
+        display: "grid",
+        gridTemplateColumns: "1fr 1fr",
+        gap: 18,
+        overflowY: "auto",
+      }}
+    >
+      {/* Left: Parameterized Snippets */}
+      <div
+        style={{
+          padding: 16,
+          borderRadius: 14,
+          border: "1px solid var(--tvx-border)",
+          background: "var(--tvx-surface)",
+          display: "flex",
+          flexDirection: "column",
+          gap: 14,
+        }}
+      >
+        <h2 style={{ fontSize: 16, fontWeight: 600 }}>Сниппеты с переменными {"{{var=default}}"}</h2>
+
+        <div style={{ display: "flex", gap: 8 }}>
+          <Input
+            aria-label="Название сниппета"
+            size="sm"
+            value={newName}
+            onValueChange={setNewName}
+            placeholder="Название сниппета"
+          />
+          <Input
+            aria-label="Команда сниппета"
+            size="sm"
+            value={newScript}
+            onValueChange={setNewScript}
+            placeholder="docker logs --tail {{lines=100}} {{app}}"
+          />
+          <Button
+            size="sm"
+            variant="filled"
+            onClick={async () => {
+              if (!newName.trim() || !newScript.trim()) return;
+              await addSnippet({
+                vaultId: snapshot.vaults[0].id,
+                packageName: "Custom",
+                name: newName.trim(),
+                script: newScript.trim(),
+                tags: [],
+              });
+              setNewName("");
+              setNewScript("");
+            }}
+          >
+            Добавить
+          </Button>
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {snapshot.snippets
+            .filter((s) => !s.deleted)
+            .map((snip) => (
+              <div
+                key={snip.id}
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: 10,
+                  border: "1px solid var(--tvx-border)",
+                  background: "#0D0E12",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 10,
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 13.5, fontWeight: 600 }}>{snip.name}</div>
+                  <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "#38BDF8" }}>{snip.script}</div>
+                </div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <Button size="sm" onClick={() => setMultiCmd(renderSnippet(snip.script, {}))}>
+                    В MultiExec
+                  </Button>
+                  <Button size="sm" variant="filled" onClick={() => launchSnippet(snip)}>
+                    Запустить
+                  </Button>
+                </div>
+              </div>
+            ))}
+        </div>
+      </div>
+
+      {/* Right: Parallel MultiExec */}
+      <div
+        style={{
+          padding: 16,
+          borderRadius: 14,
+          border: "1px solid var(--tvx-border)",
+          background: "var(--tvx-surface)",
+          display: "flex",
+          flexDirection: "column",
+          gap: 14,
+        }}
+      >
+        <h2 style={{ fontSize: 16, fontWeight: 600 }}>MultiExec · Параллельный запуск на серверах</h2>
+
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
+          {hosts.map((h) => (
+            <label key={h.id} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, cursor: "pointer" }}>
+              <Checkbox
+                checked={selectedHostIds.includes(h.id)}
+                onCheckedChange={(chk) =>
+                  setSelectedHostIds((prev) => (chk ? [...prev, h.id] : prev.filter((id) => id !== h.id)))
+                }
+              />
+              <span>{h.label}</span>
+            </label>
+          ))}
+        </div>
+
+        <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ flex: 1 }}>
+            <Input
+              aria-label="Команда MultiExec"
+              size="sm"
+              value={multiCmd}
+              onValueChange={setMultiCmd}
+            />
+          </div>
+          <Button size="sm" variant="filled" loading={running} onClick={() => void handleRunMultiExec()}>
+            Выполнить ({selectedHostIds.length})
+          </Button>
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {multiResults.map((r) => (
+            <div
+              key={r.hostId}
+              style={{
+                padding: 12,
+                borderRadius: 10,
+                border: "1px solid var(--tvx-border)",
+                background: "#0B0C0E",
+                fontFamily: "var(--tvx-mono)",
+                fontSize: 12,
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+                <span style={{ fontWeight: 600 }}>{r.label}</span>
+                <span style={{ color: r.exitCode === 0 ? "#34D399" : "#FCA5A5" }}>
+                  {r.error ? `Error: ${r.error}` : `Exit ${r.exitCode} · ${r.durationMs} мс`}
+                </span>
+              </div>
+              <pre style={{ whiteSpace: "pre-wrap", color: "#D1D5DB" }}>{r.stdout || r.stderr || r.error}</pre>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Parameterized Snippet Prompt Modal */}
+      <Modal
+        open={Boolean(paramSnippet)}
+        onOpenChange={(o) => {
+          if (!o) setParamSnippet(null);
+        }}
+        title={paramSnippet ? `Параметры: ${paramSnippet.name}` : "Параметры"}
+        size="sm"
+        footer={
+          <div style={{ display: "flex", gap: 8 }}>
+            <Button onClick={() => setParamSnippet(null)}>Отмена</Button>
+            <Button
+              variant="filled"
+              onClick={() => {
+                if (!paramSnippet) return;
+                const rendered = renderSnippet(paramSnippet.script, paramValues);
+                setParamSnippet(null);
+                if (activeSessionId) {
+                  sendTerminalInput(activeSessionId, rendered + "\r");
+                  setSection("shell");
+                } else {
+                  setMultiCmd(rendered);
+                }
+              }}
+            >
+              Выполнить команду
+            </Button>
+          </div>
+        }
+      >
+        {paramSnippet && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {extractSnippetParams(paramSnippet.script).map((p) => (
+              <div key={p.name} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <label htmlFor={`param-${p.name}`} style={{ fontSize: 12, color: "#9CA3AF" }}>
+                  {p.name}
+                </label>
+                <Input
+                  id={`param-${p.name}`}
+                  value={paramValues[p.name] ?? ""}
+                  onValueChange={(v) => setParamValues((prev) => ({ ...prev, [p.name]: v }))}
+                />
+              </div>
+            ))}
+          </div>
+        )}
+      </Modal>
+    </div>
+  );
+}

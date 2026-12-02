@@ -1,0 +1,351 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import ssh2Pkg from "ssh2";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { encryptPayload, generateVaultKey } from "@terminvox/core";
+import { WsBridgeTransport } from "@terminvox/transport";
+import { generateOpenSshKeypair } from "../keygen.js";
+import { createGatewayServer } from "../server.js";
+
+const { Server: SshServer, utils: sshUtils } = ssh2Pkg;
+
+describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () => {
+  let tmpDataDir: string;
+  let gateway: Awaited<ReturnType<typeof createGatewayServer>>;
+  let gatewayPort: number;
+  let sshServer: InstanceType<typeof SshServer>;
+  let sshPort: number;
+  let echoServer: net.Server;
+  let echoPort: number;
+  let clientKeys: ReturnType<typeof generateOpenSshKeypair>;
+  let serverHostFp: string;
+
+  const virtualFiles = new Map<string, { content: Buffer; mode: number }>([
+    ["/hello.txt", { content: Buffer.from("terminvox-initial-file"), mode: 0o100644 }],
+  ]);
+
+  beforeAll(async () => {
+    tmpDataDir = await fs.mkdtemp(path.join(os.tmpdir(), "terminvox-gw-test-"));
+
+    // 1. Real TCP echo target behind SSH server for -L port forwarding test
+    echoServer = net.createServer((sock) => {
+      sock.on("data", (d) => sock.write(Buffer.concat([Buffer.from("ECHO:"), d])));
+    });
+    await new Promise<void>((resolve) => echoServer.listen(0, "127.0.0.1", resolve));
+    echoPort = (echoServer.address() as net.AddressInfo).port;
+
+    // 2. Real Ed25519 host key & client keypair
+    const hostKeyPair = crypto.generateKeyPairSync("ed25519", {
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      publicKeyEncoding: { type: "spki", format: "pem" },
+    });
+    const hostOpenSsh = generateOpenSshKeypair("ed25519", "server-host");
+    clientKeys = generateOpenSshKeypair("ed25519", "test-client");
+    // Use hostOpenSsh's private key for ssh2.Server and match its exact fingerprint!
+    serverHostFp = hostOpenSsh.fingerprintSha256;
+    const parsedHostKey = sshUtils.parseKey(hostOpenSsh.privateKeyPem);
+    if (parsedHostKey instanceof Error) throw parsedHostKey;
+    void hostKeyPair;
+
+    // 3. Real in-memory ssh2.Server (auth, pty, shell, exec, sftp, direct-tcpip)
+    sshServer = new SshServer({ hostKeys: [hostOpenSsh.privateKeyPem] }, (client) => {
+      client.on("error", () => {
+        // Expected during MitM rejection test when client aborts KEX
+      });
+
+      client.on("authentication", (ctx) => {
+        if (ctx.method === "publickey" || ctx.method === "password") {
+          ctx.accept();
+        } else {
+          ctx.reject(["publickey", "password"]);
+        }
+      });
+
+      client.on("ready", () => {
+        client.on("session", (accept) => {
+          const session = accept();
+          session.on("pty", (acceptPty) => acceptPty());
+          session.on("shell", (acceptShell) => {
+            const stream = acceptShell();
+            stream.write("welcome-to-terminvox-ssh\r\n");
+            stream.on("data", (chunk: Buffer) => {
+              stream.write(chunk);
+            });
+          });
+          session.on("exec", (acceptExec, _reject, info) => {
+            const stream = acceptExec();
+            stream.write(`EXEC_OK:${info.command}`);
+            stream.exit(0);
+            stream.end();
+          });
+
+          session.on("sftp", (acceptSftp) => {
+            const sftp = acceptSftp();
+            const openHandles = new Map<number, { path: string; chunks: Buffer[]; isWrite: boolean }>();
+            let nextHandle = 1;
+
+            sftp.on("REALPATH", (reqid, reqPath) => {
+              sftp.name(reqid, [{ filename: reqPath === "." ? "/" : reqPath, longname: "/", attrs: { mode: 0o040755, uid: 0, gid: 0, size: 0, atime: 0, mtime: 0 } }]);
+            });
+
+            sftp.on("STAT", (reqid, reqPath) => {
+              const file = virtualFiles.get(reqPath);
+              if (!file) return sftp.status(reqid, 2);
+              sftp.attrs(reqid, {
+                mode: file.mode,
+                uid: 0,
+                gid: 0,
+                size: file.content.length,
+                atime: Math.floor(Date.now() / 1000),
+                mtime: Math.floor(Date.now() / 1000),
+              });
+            });
+
+            sftp.on("OPENDIR", (reqid, dirPath) => {
+              const handle = Buffer.alloc(4);
+              handle.writeUInt32BE(nextHandle++, 0);
+              openHandles.set(handle.readUInt32BE(0), { path: dirPath, chunks: [], isWrite: false });
+              sftp.handle(reqid, handle);
+            });
+
+            let dirSent = false;
+            sftp.on("READDIR", (reqid) => {
+              if (dirSent) {
+                dirSent = false;
+                return sftp.status(reqid, 1);
+              }
+              dirSent = true;
+              const items = Array.from(virtualFiles.entries()).map(([p, f]) => ({
+                filename: p.replace(/^\//, ""),
+                longname: p.replace(/^\//, ""),
+                attrs: {
+                  mode: f.mode,
+                  uid: 0,
+                  gid: 0,
+                  size: f.content.length,
+                  atime: 1700000000,
+                  mtime: 1700000000,
+                },
+              }));
+              sftp.name(reqid, items);
+            });
+
+            sftp.on("OPEN", (reqid, filename, flags) => {
+              const isWrite = (flags & 0x02) !== 0 || (flags & 0x08) !== 0;
+              if (!isWrite && !virtualFiles.has(filename)) return sftp.status(reqid, 2);
+              const id = nextHandle++;
+              openHandles.set(id, { path: filename, chunks: [], isWrite });
+              const handle = Buffer.alloc(4);
+              handle.writeUInt32BE(id, 0);
+              sftp.handle(reqid, handle);
+            });
+
+            sftp.on("WRITE", (reqid, handle, _offset, data) => {
+              const h = openHandles.get(handle.readUInt32BE(0));
+              if (!h) return sftp.status(reqid, 4);
+              h.chunks.push(Buffer.from(data));
+              sftp.status(reqid, 0);
+            });
+
+            sftp.on("READ", (reqid, handle, offset, length) => {
+              const h = openHandles.get(handle.readUInt32BE(0));
+              const file = h ? virtualFiles.get(h.path) : undefined;
+              if (!file || offset >= file.content.length) return sftp.status(reqid, 1);
+              sftp.data(reqid, file.content.subarray(offset, offset + length));
+            });
+
+            sftp.on("CLOSE", (reqid, handle) => {
+              const id = handle.readUInt32BE(0);
+              const h = openHandles.get(id);
+              if (h && h.isWrite) {
+                virtualFiles.set(h.path, { content: Buffer.concat(h.chunks), mode: 0o100644 });
+              }
+              openHandles.delete(id);
+              sftp.status(reqid, 0);
+            });
+
+            sftp.on("SETSTAT", (reqid, reqPath, attrs) => {
+              const file = virtualFiles.get(reqPath);
+              if (!file) return sftp.status(reqid, 2);
+              if (typeof attrs.mode === "number") file.mode = 0o100000 | (attrs.mode & 0o777);
+              sftp.status(reqid, 0);
+            });
+
+            sftp.on("REMOVE", (reqid, reqPath) => {
+              virtualFiles.delete(reqPath);
+              sftp.status(reqid, 0);
+            });
+          });
+        });
+
+        client.on("tcpip", (accept, _reject, info) => {
+          const channel = accept();
+          const target = net.connect(info.destPort, info.destIP);
+          channel.pipe(target).pipe(channel);
+          channel.once("close", () => target.destroy());
+          target.once("close", () => channel.destroy());
+        });
+      });
+    });
+
+    await new Promise<void>((resolve) => sshServer.listen(0, "127.0.0.1", resolve));
+    sshPort = (sshServer.address() as net.AddressInfo).port;
+
+    gateway = await createGatewayServer(tmpDataDir);
+    await new Promise<void>((resolve) => gateway.server.listen(0, "127.0.0.1", resolve));
+    gatewayPort = (gateway.server.address() as net.AddressInfo).port;
+  });
+
+  afterAll(async () => {
+    gateway.server.closeAllConnections?.();
+    await gateway.closeAll();
+    sshServer.close();
+    echoServer.close();
+    await fs.rm(tmpDataDir, { recursive: true, force: true });
+  });
+
+  it("generates OpenSSH keys, runs MultiExec, verifies Known Hosts & rejects MitM", async () => {
+    const transport = new WsBridgeTransport(`http://127.0.0.1:${gatewayPort}`);
+
+    const gen = await transport.generateSshKey("ed25519", "ci-test");
+    expect(gen.publicKey.startsWith("ssh-ed25519 ")).toBe(true);
+    expect(gen.fingerprintSha256.startsWith("SHA256:")).toBe(true);
+
+    // MultiExec with valid fingerprint passes
+    const results = await transport.runMultiExec(
+      [
+        {
+          hostId: "h1",
+          label: "in-memory-ssh",
+          host: {
+            address: "127.0.0.1",
+            port: sshPort,
+            username: "deploy",
+            privateKeyPem: clientKeys.privateKeyPem,
+            expectedFingerprintSha256: serverHostFp,
+          },
+        },
+      ],
+      "uname -a"
+    );
+    expect(results[0].exitCode).toBe(0);
+    expect(results[0].stdout).toBe("EXEC_OK:uname -a");
+
+    // MitM mismatch test: wrong expectedFingerprintSha256 must fail!
+    await expect(
+      transport.openSsh({
+        sessionId: "mitm-test",
+        host: {
+          address: "127.0.0.1",
+          port: sshPort,
+          username: "deploy",
+          privateKeyPem: clientKeys.privateKeyPem,
+          expectedFingerprintSha256: "SHA256:WRONG_MITM_FINGERPRINT",
+        },
+      })
+    ).rejects.toThrow(/mismatch/i);
+  });
+
+  it("performs real SFTP write/list/read/chmod/delete and -L port forwarding", async () => {
+    const transport = new WsBridgeTransport(`http://127.0.0.1:${gatewayPort}`);
+
+    const session = await transport.openSsh({
+      sessionId: "sftp-sess-1",
+      host: {
+        address: "127.0.0.1",
+        port: sshPort,
+        username: "deploy",
+        privateKeyPem: clientKeys.privateKeyPem,
+        trustOnFirstUse: true,
+      },
+    });
+    expect(session.fingerprintSha256).toBe(serverHostFp);
+
+    // SFTP Write + List + Read + Chmod + Delete
+    await transport.sftpWriteFile("sftp-sess-1", "/nginx.conf", "worker_processes auto;");
+    const listing = await transport.sftpList("sftp-sess-1", "/");
+    expect(listing.entries.some((e) => e.name === "nginx.conf")).toBe(true);
+
+    const file = await transport.sftpReadFile("sftp-sess-1", "/nginx.conf");
+    expect(file.content).toBe("worker_processes auto;");
+
+    await transport.sftpChmod("sftp-sess-1", "/nginx.conf", "0755");
+    const afterChmod = await transport.sftpList("sftp-sess-1", "/");
+    expect(afterChmod.entries.find((e) => e.name === "nginx.conf")?.modeOctal).toBe("0755");
+
+    await transport.sftpDelete("sftp-sess-1", "/nginx.conf", false);
+    await transport.closeSession("sftp-sess-1");
+
+    // Local -L Port Forwarding test
+    const freePortServer = net.createServer();
+    await new Promise<void>((resolve) => freePortServer.listen(0, "127.0.0.1", resolve));
+    const localTunnelPort = (freePortServer.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => freePortServer.close(() => resolve()));
+
+    const tunnel = await transport.startTunnel(
+      {
+        id: "tun-echo",
+        vaultId: "v1",
+        label: "Echo Tunnel",
+        hostId: "h1",
+        direction: "local",
+        bindAddress: "127.0.0.1",
+        localPort: localTunnelPort,
+        targetHost: "127.0.0.1",
+        targetPort: echoPort,
+        autoStart: false,
+        updatedAt: Date.now(),
+        hlc: "1:0:test",
+      },
+      {
+        address: "127.0.0.1",
+        port: sshPort,
+        username: "deploy",
+        privateKeyPem: clientKeys.privateKeyPem,
+        trustOnFirstUse: true,
+      }
+    );
+    expect(tunnel.status).toBe("active");
+
+    const echoed = await new Promise<string>((resolve, reject) => {
+      const sock = net.connect(localTunnelPort, "127.0.0.1", () => sock.write("theremin"));
+      sock.on("data", (d) => {
+        sock.destroy();
+        resolve(d.toString("utf8"));
+      });
+      sock.on("error", reject);
+    });
+    expect(echoed).toBe("ECHO:theremin");
+    await transport.stopTunnel("tun-echo");
+  });
+
+  it("persists local encrypted vault and pushes/pulls Zero-Knowledge E2EE sync envelopes", async () => {
+    const transport = new WsBridgeTransport(`http://127.0.0.1:${gatewayPort}`);
+    const key = generateVaultKey();
+    const blob = encryptPayload(key, { hello: "vault" }, "vault:main:1");
+
+    await transport.saveEncryptedVault({
+      saltB64: "c2FsdA==",
+      blob,
+      updatedAt: 12345,
+    });
+    const loaded = await transport.loadEncryptedVault();
+    expect(loaded?.blob.ciphertextB64).toBe(blob.ciphertextB64);
+
+    const pushRes = await transport.syncPush("team-1", {
+      vaultId: "team-1",
+      recordId: "rec-1",
+      revision: 0,
+      hlc: "100:0:desktop",
+      blob,
+    });
+    expect(pushRes.revision).toBe(1);
+
+    const pulled = await transport.syncPull("team-1", 0);
+    expect(pulled.latestRevision).toBe(1);
+    expect(pulled.envelopes).toHaveLength(1);
+  });
+});

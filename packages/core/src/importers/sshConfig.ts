@@ -1,0 +1,301 @@
+import type { HostConfig, PortForwardRule } from "../models/vault.js";
+
+export interface ImportedHostDraft {
+  label: string;
+  address: string;
+  port: number;
+  username?: string;
+  identityFile?: string;
+  proxyJump?: string;
+  localForwards: Array<{
+    bindAddress: string;
+    localPort: number;
+    targetHost: string;
+    targetPort: number;
+  }>;
+}
+
+export interface QuickConnectTarget {
+  protocol: "ssh" | "local";
+  username?: string;
+  address: string;
+  port: number;
+  identityFile?: string;
+}
+
+/**
+ * Parses standard OpenSSH ~/.ssh/config files into structured host drafts.
+ */
+export function parseOpenSshConfig(configText: string): ImportedHostDraft[] {
+  const lines = configText.split(/\r?\n/);
+  const drafts: ImportedHostDraft[] = [];
+  let current: ImportedHostDraft | null = null;
+
+  const flush = () => {
+    if (current && current.label !== "*" && !current.label.includes("*")) {
+      drafts.push({
+        ...current,
+        address: current.address || current.label,
+      });
+    }
+    current = null;
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.replace(/#.*$/, "").trim();
+    if (!trimmed) continue;
+
+    const eqIdx = trimmed.indexOf("=");
+    const spaceMatch = /^(\S+)\s+(.+)$/.exec(trimmed);
+    let key = "";
+    let value = "";
+    if (eqIdx > 0 && (!spaceMatch || eqIdx < trimmed.indexOf(" "))) {
+      key = trimmed.slice(0, eqIdx).trim().toLowerCase();
+      value = trimmed.slice(eqIdx + 1).trim();
+    } else if (spaceMatch) {
+      key = spaceMatch[1].toLowerCase();
+      value = spaceMatch[2].trim();
+    } else {
+      continue;
+    }
+
+    if (key === "host") {
+      flush();
+      const firstAlias = value.split(/\s+/)[0] ?? "";
+      current = {
+        label: firstAlias,
+        address: "",
+        port: 22,
+        localForwards: [],
+      };
+      continue;
+    }
+
+    if (!current) continue;
+
+    switch (key) {
+      case "hostname":
+        current.address = value;
+        break;
+      case "user":
+        current.username = value;
+        break;
+      case "port": {
+        const parsed = Number.parseInt(value, 10);
+        if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
+          current.port = parsed;
+        }
+        break;
+      }
+      case "identityfile":
+        current.identityFile = value.replace(/^["']|["']$/g, "");
+        break;
+      case "proxyjump":
+        current.proxyJump = value;
+        break;
+      case "localforward": {
+        // Format: [bind_address:]port host:hostport
+        const parts = value.split(/\s+/);
+        if (parts.length >= 2) {
+          const left = parts[0].split(":");
+          const right = parts[1].split(":");
+          const localPort = Number.parseInt(left[left.length - 1], 10);
+          const bindAddress = left.length > 1 ? left[0] : "127.0.0.1";
+          const targetHost = right[0] || "127.0.0.1";
+          const targetPort = Number.parseInt(right[1] ?? "0", 10);
+          if (localPort > 0 && targetPort > 0) {
+            current.localForwards.push({
+              bindAddress,
+              localPort,
+              targetHost,
+              targetPort,
+            });
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  flush();
+  return drafts;
+}
+
+/**
+ * Parses exported PuTTY .reg session files into host drafts.
+ */
+export function parsePuttyReg(regText: string): ImportedHostDraft[] {
+  const sections = regText.split(/\r?\n\[/);
+  const drafts: ImportedHostDraft[] = [];
+
+  for (const sec of sections) {
+    const headerEnd = sec.indexOf("]");
+    if (headerEnd === -1) continue;
+    const header = sec.slice(0, headerEnd);
+    const marker = "\\Sessions\\";
+    const idx = header.indexOf(marker);
+    if (idx === -1) continue;
+    const rawName = decodeURIComponent(header.slice(idx + marker.length));
+    if (!rawName || rawName === "Default%20Settings") continue;
+
+    const body = sec.slice(headerEnd + 1);
+    const hostMatch = /"HostName"="([^"]+)"/.exec(body);
+    const userMatch = /"UserName"="([^"]+)"/.exec(body);
+    const portMatch = /"PortNumber"=dword:([0-9a-fA-F]+)/.exec(body);
+    const address = hostMatch?.[1];
+    if (!address) continue;
+
+    drafts.push({
+      label: rawName,
+      address,
+      port: portMatch ? Number.parseInt(portMatch[1], 16) : 22,
+      username: userMatch?.[1] || undefined,
+      localForwards: [],
+    });
+  }
+
+  return drafts;
+}
+
+/**
+ * Parses quick-connect strings like:
+ * - "ssh -p 2222 deploy@10.24.0.10 -i ~/.ssh/id_ed25519"
+ * - "root@192.168.1.50:2222"
+ * - "10.0.0.5"
+ * - "local" / "pwsh" / "zsh"
+ */
+export function parseQuickConnect(rawInput: string): QuickConnectTarget | null {
+  const input = rawInput.trim();
+  if (!input) return null;
+
+  if (["local", "pwsh", "powershell", "cmd", "wsl", "bash", "zsh"].includes(input.toLowerCase())) {
+    return {
+      protocol: "local",
+      address: input,
+      port: 0,
+    };
+  }
+
+  const tokens = input.split(/\s+/);
+  let i = 0;
+  if (tokens[0].toLowerCase() === "ssh") {
+    i = 1;
+  }
+
+  let port = 22;
+  let username: string | undefined;
+  let identityFile: string | undefined;
+  let targetToken = "";
+
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (tok === "-p" && tokens[i + 1]) {
+      const p = Number.parseInt(tokens[i + 1], 10);
+      if (Number.isInteger(p) && p > 0 && p <= 65535) port = p;
+      i += 2;
+      continue;
+    }
+    if (tok === "-i" && tokens[i + 1]) {
+      identityFile = tokens[i + 1];
+      i += 2;
+      continue;
+    }
+    if (tok === "-l" && tokens[i + 1]) {
+      username = tokens[i + 1];
+      i += 2;
+      continue;
+    }
+    if (!tok.startsWith("-")) {
+      targetToken = tok;
+    }
+    i += 1;
+  }
+
+  if (!targetToken) return null;
+
+  const atIdx = targetToken.indexOf("@");
+  let hostPart = targetToken;
+  if (atIdx !== -1) {
+    username = targetToken.slice(0, atIdx) || username;
+    hostPart = targetToken.slice(atIdx + 1);
+  }
+
+  // Handle host:port (excluding IPv6 literals without brackets)
+  const colonIdx = hostPart.lastIndexOf(":");
+  if (colonIdx > 0 && hostPart.indexOf(":") === colonIdx) {
+    const maybePort = Number.parseInt(hostPart.slice(colonIdx + 1), 10);
+    if (Number.isInteger(maybePort) && maybePort > 0 && maybePort <= 65535) {
+      port = maybePort;
+      hostPart = hostPart.slice(0, colonIdx);
+    }
+  }
+
+  if (!hostPart || hostPart.includes(" ")) return null;
+  const looksLikeHost =
+    hostPart === "localhost" ||
+    /^[a-zA-Z0-9.-]+\.[a-zA-Z0-9.-]+$/.test(hostPart) ||
+    /^\d{1,3}(\.\d{1,3}){3}$/.test(hostPart);
+
+  if (!looksLikeHost && tokens[0].toLowerCase() !== "ssh" && atIdx === -1) {
+    return null;
+  }
+
+  return {
+    protocol: "ssh",
+    username,
+    address: hostPart,
+    port,
+    identityFile,
+  };
+}
+
+export function buildImportedEntities(
+  drafts: ImportedHostDraft[],
+  vaultId: string,
+  groupId: string | null = null
+): { hosts: HostConfig[]; tunnels: PortForwardRule[] } {
+  const now = Date.now();
+  const hosts: HostConfig[] = [];
+  const tunnels: PortForwardRule[] = [];
+
+  for (const draft of drafts) {
+    const hostId = `host_${crypto.randomUUID().slice(0, 8)}`;
+    hosts.push({
+      id: hostId,
+      vaultId,
+      groupId,
+      label: draft.label,
+      address: draft.address,
+      port: draft.port,
+      protocol: "ssh",
+      environment: "dev",
+      tags: ["imported"],
+      notes: draft.identityFile ? `Imported IdentityFile: ${draft.identityFile}` : "",
+      username: draft.username,
+      legacyKex: false,
+      agentForwarding: false,
+      keepAliveSec: 15,
+      updatedAt: now,
+      hlc: `${now}:0:local`,
+    });
+
+    for (const fwd of draft.localForwards) {
+      tunnels.push({
+        id: `tun_${crypto.randomUUID().slice(0, 8)}`,
+        vaultId,
+        label: `${draft.label} :${fwd.localPort}`,
+        hostId,
+        direction: "local",
+        bindAddress: fwd.bindAddress,
+        localPort: fwd.localPort,
+        targetHost: fwd.targetHost,
+        targetPort: fwd.targetPort,
+        autoStart: false,
+        updatedAt: now,
+        hlc: `${now}:0:local`,
+      });
+    }
+  }
+
+  return { hosts, tunnels };
+}

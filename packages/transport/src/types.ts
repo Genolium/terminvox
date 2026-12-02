@@ -1,0 +1,184 @@
+import type {
+  EncryptedBlob,
+  HostConfig,
+  PortForwardRule,
+  SshKeyAlgorithm,
+  SyncEnvelope,
+} from "@terminvox/core";
+
+export interface SshConnectRequest {
+  sessionId: string;
+  host: {
+    address: string;
+    port: number;
+    username: string;
+    password?: string;
+    privateKeyPem?: string;
+    passphrase?: string;
+    legacyKex?: boolean;
+    agentForwarding?: boolean;
+    keepAliveSec?: number;
+    expectedFingerprintSha256?: string;
+    trustOnFirstUse?: boolean;
+    jumpHost?: {
+      address: string;
+      port: number;
+      username: string;
+      password?: string;
+      privateKeyPem?: string;
+      passphrase?: string;
+    };
+  };
+  cols?: number;
+  rows?: number;
+}
+
+export interface LocalShellRequest {
+  sessionId: string;
+  shell?: "auto" | "pwsh" | "powershell" | "cmd" | "wsl" | "bash" | "zsh";
+  cwd?: string;
+}
+
+export interface SshSessionInfo {
+  sessionId: string;
+  kind: "ssh" | "local";
+  fingerprintSha256?: string;
+  keyType?: string;
+  rttMs?: number;
+  osHint?: string;
+}
+
+export interface SftpEntry {
+  name: string;
+  path: string;
+  isDirectory: boolean;
+  isSymlink: boolean;
+  size: number;
+  mode: number;
+  modeOctal: string;
+  uid: number;
+  gid: number;
+  mtimeMs: number;
+}
+
+export interface ActiveTunnelInfo {
+  ruleId: string;
+  label: string;
+  direction: PortForwardRule["direction"];
+  bindAddress: string;
+  localPort: number;
+  targetHost: string;
+  targetPort: number;
+  status: "active" | "error";
+  activeConnections: number;
+  bytesRx: number;
+  bytesTx: number;
+  error?: string;
+}
+
+export interface GeneratedKeyPairResult {
+  algorithm: SshKeyAlgorithm;
+  publicKey: string;
+  privateKeyPem: string;
+  fingerprintSha256: string;
+}
+
+export interface MultiExecItemResult {
+  hostId: string;
+  label: string;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  error?: string;
+}
+
+export interface VoxPulseMetrics {
+  cpuPercent: number;
+  memUsedMb: number;
+  memTotalMb: number;
+  diskUsedPercent: number;
+  diskMount: string;
+  uptimeText: string;
+  containers: Array<{ name: string; status: string; image: string }>;
+  collectedAt: number;
+}
+
+export type TerminalServerEvent =
+  | { type: "data"; sessionId: string; data: string }
+  | { type: "exit"; sessionId: string; code: number | null }
+  | { type: "error"; sessionId: string; message: string; code?: string; fingerprintSha256?: string }
+  | { type: "transfer"; transferId: string; fileName: string; bytesSent: number; totalBytes: number; status: "running" | "done" | "error" }
+  | { type: "sync-update"; vaultId: string; revision: number }
+  | { type: "multiplayer-data"; roomId: string; data: string };
+
+export interface StoredVaultPayload {
+  saltB64: string;
+  blob: EncryptedBlob;
+  updatedAt: number;
+}
+
+export interface TerminvoxBackend {
+  getBaseUrl(): string;
+  setBaseUrl(url: string): void;
+  health(): Promise<{ ok: boolean; version: string; platform: string; cwd: string }>;
+
+  openSsh(req: SshConnectRequest): Promise<SshSessionInfo>;
+  openLocalShell(req: LocalShellRequest): Promise<SshSessionInfo>;
+  writeTerminal(sessionId: string, data: string): void;
+  resizeTerminal(sessionId: string, cols: number, rows: number): void;
+  closeSession(sessionId: string): Promise<void>;
+  onEvent(listener: (ev: TerminalServerEvent) => void): () => void;
+
+  sftpList(sessionId: string, remotePath: string): Promise<{ path: string; entries: SftpEntry[] }>;
+  sftpReadFile(sessionId: string, remotePath: string): Promise<{ path: string; content: string }>;
+  sftpWriteFile(sessionId: string, remotePath: string, content: string, useSudo?: boolean): Promise<void>;
+  sftpMkdir(sessionId: string, remotePath: string): Promise<void>;
+  sftpDelete(sessionId: string, remotePath: string, isDir: boolean): Promise<void>;
+  sftpRename(sessionId: string, oldPath: string, newPath: string): Promise<void>;
+  sftpChmod(sessionId: string, remotePath: string, octalMode: string): Promise<void>;
+  sftpUploadLocal(sessionId: string, localPath: string, remotePath: string): Promise<{ bytes: number }>;
+  sftpDownloadLocal(sessionId: string, remotePath: string, localPath: string): Promise<{ bytes: number }>;
+  sftpTransferRemoteToRemote(
+    srcSessionId: string,
+    srcPath: string,
+    dstSessionId: string,
+    dstPath: string
+  ): Promise<{ bytes: number }>;
+  localFsList(localPath?: string): Promise<{ path: string; entries: SftpEntry[] }>;
+
+  startTunnel(rule: PortForwardRule, host: SshConnectRequest["host"]): Promise<ActiveTunnelInfo>;
+  stopTunnel(ruleId: string): Promise<void>;
+  listTunnels(): Promise<ActiveTunnelInfo[]>;
+
+  generateSshKey(algorithm: "ed25519" | "rsa" | "ecdsa", comment?: string): Promise<GeneratedKeyPairResult>;
+  exportPublicKeyToHost(host: SshConnectRequest["host"], publicKey: string): Promise<void>;
+  importLocalSshConfig(): Promise<{ raw: string; path: string }>;
+
+  runMultiExec(
+    targets: Array<{ hostId: string; label: string; host: SshConnectRequest["host"] }>,
+    command: string
+  ): Promise<MultiExecItemResult[]>;
+  fetchVoxPulse(sessionId: string): Promise<VoxPulseMetrics>;
+
+  loadEncryptedVault(): Promise<StoredVaultPayload | null>;
+  saveEncryptedVault(payload: StoredVaultPayload): Promise<void>;
+
+  syncPush(vaultId: string, envelope: SyncEnvelope): Promise<{ revision: number }>;
+  syncPull(vaultId: string, sinceRevision: number): Promise<{ envelopes: SyncEnvelope[]; latestRevision: number }>;
+  createMultiplayerRoom(sessionId: string, mode: "read-only" | "read-write"): Promise<{ roomId: string }>;
+  joinMultiplayerRoom(roomId: string): void;
+  sendMultiplayerInput(roomId: string, data: string): void;
+
+  askVoxAi(params: {
+    provider: "gemini" | "openai" | "ollama";
+    apiKey?: string;
+    endpoint?: string;
+    model?: string;
+    prompt: string;
+    osHint?: string;
+    terminalTail?: string;
+  }): Promise<{ command: string; explanation: string; risk: "safe" | "modifies" | "destructive" }>;
+}
+
+export type HostConnectionFields = Pick<HostConfig, "address" | "port" | "username" | "password">;

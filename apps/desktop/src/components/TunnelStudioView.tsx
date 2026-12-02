@@ -1,0 +1,177 @@
+import { useState } from "react";
+import { Button, Input, Select, Switch } from "glisse";
+import type { TunnelDirection } from "@terminvox/core";
+import { useTerminvoxStore } from "../store/useTerminvoxStore";
+
+export function TunnelStudioView() {
+  const snapshot = useTerminvoxStore((s) => s.snapshot);
+  const activeTunnels = useTerminvoxStore((s) => s.activeTunnels);
+  const addTunnelRule = useTerminvoxStore((s) => s.addTunnelRule);
+  const toggleTunnel = useTerminvoxStore((s) => s.toggleTunnel);
+
+  const hosts = snapshot.hosts.filter((h) => !h.deleted);
+  const [label, setLabel] = useState("Internal DB Tunnel");
+  const [hostId, setHostId] = useState(hosts[0]?.id ?? "");
+  const [direction, setDirection] = useState<TunnelDirection>("local");
+  const [localPort, setLocalPort] = useState("15432");
+  const [targetHost, setTargetHost] = useState("127.0.0.1");
+  const [targetPort, setTargetPort] = useState("5432");
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const handleCreate = async () => {
+    if (!label.trim() || !hostId) return;
+    setErrorMsg(null);
+    await addTunnelRule({
+      vaultId: snapshot.vaults[0].id,
+      label: label.trim(),
+      hostId,
+      direction,
+      bindAddress: "127.0.0.1",
+      localPort: Number.parseInt(localPort, 10) || 15432,
+      targetHost: targetHost.trim() || "127.0.0.1",
+      targetPort: direction === "dynamic" ? 0 : Number.parseInt(targetPort, 10) || 5432,
+      autoStart: false,
+    });
+  };
+
+  return (
+    <div
+      style={{
+        height: "100%",
+        padding: "70px 24px 24px",
+        display: "flex",
+        flexDirection: "column",
+        gap: 18,
+        overflowY: "auto",
+      }}
+    >
+      <div>
+        <h2 style={{ fontSize: 17, fontWeight: 600 }}>VoxTunnel · Проброс портов (-L / -R / -D SOCKS5)</h2>
+        <p style={{ fontSize: 13, color: "#9CA3AF" }}>
+          Туннели работают в фоне через шифрованный SSH-канал без необходимости держать открытым окно терминала.
+        </p>
+      </div>
+
+      {/* Builder Bar */}
+      <div
+        style={{
+          padding: 14,
+          borderRadius: 14,
+          border: "1px solid var(--tvx-border)",
+          background: "var(--tvx-surface)",
+          display: "grid",
+          gridTemplateColumns: "1.3fr 1fr 0.8fr 0.7fr 1fr 0.7fr auto",
+          gap: 10,
+          alignItems: "end",
+        }}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <label htmlFor="tun-lbl" style={{ fontSize: 11.5, color: "#9CA3AF" }}>Название</label>
+          <Input id="tun-lbl" size="sm" value={label} onValueChange={setLabel} />
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <label htmlFor="tun-host" style={{ fontSize: 11.5, color: "#9CA3AF" }}>SSH-хост</label>
+          <Select
+            id="tun-host"
+            aria-label="SSH-хост туннеля"
+            size="sm"
+            value={hostId}
+            onValueChange={setHostId}
+            items={hosts.map((h) => ({ value: h.id, label: h.label }))}
+          />
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <label htmlFor="tun-dir" style={{ fontSize: 11.5, color: "#9CA3AF" }}>Режим</label>
+          <Select
+            id="tun-dir"
+            aria-label="Режим туннеля"
+            size="sm"
+            value={direction}
+            onValueChange={(v) => setDirection(v as TunnelDirection)}
+            items={[
+              { value: "local", label: "Local (-L)" },
+              { value: "remote", label: "Remote (-R)" },
+              { value: "dynamic", label: "SOCKS5 (-D)" },
+            ]}
+          />
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <label htmlFor="tun-lp" style={{ fontSize: 11.5, color: "#9CA3AF" }}>Лок. порт</label>
+          <Input id="tun-lp" size="sm" value={localPort} onValueChange={setLocalPort} />
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <label htmlFor="tun-th" style={{ fontSize: 11.5, color: "#9CA3AF" }}>Цель</label>
+          <Input id="tun-th" size="sm" value={targetHost} onValueChange={setTargetHost} disabled={direction === "dynamic"} />
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <label htmlFor="tun-tp" style={{ fontSize: 11.5, color: "#9CA3AF" }}>Цел. порт</label>
+          <Input id="tun-tp" size="sm" value={targetPort} onValueChange={setTargetPort} disabled={direction === "dynamic"} />
+        </div>
+        <Button size="sm" variant="filled" onClick={() => void handleCreate()}>
+          Создать
+        </Button>
+      </div>
+
+      {errorMsg && <div style={{ fontSize: 12.5, color: "#FCA5A5" }}>{errorMsg}</div>}
+
+      {/* Rules Table */}
+      <div
+        style={{
+          border: "1px solid var(--tvx-border)",
+          borderRadius: 14,
+          background: "var(--tvx-surface)",
+          overflow: "hidden",
+        }}
+      >
+        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+          <thead>
+            <tr style={{ color: "#9CA3AF", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
+              <th style={{ padding: "12px 16px", fontWeight: 500 }}>Правило</th>
+              <th style={{ padding: "12px 16px", fontWeight: 500 }}>Тип</th>
+              <th style={{ padding: "12px 16px", fontWeight: 500 }}>Маршрут</th>
+              <th style={{ padding: "12px 16px", fontWeight: 500, textAlign: "right" }}>Соединения / Трафик</th>
+              <th style={{ padding: "12px 16px", fontWeight: 500, textAlign: "right" }}>Включён</th>
+            </tr>
+          </thead>
+          <tbody>
+            {snapshot.tunnels
+              .filter((t) => !t.deleted)
+              .map((rule) => {
+                const live = activeTunnels.find((a) => a.ruleId === rule.id);
+                const hostLabel = hosts.find((h) => h.id === rule.hostId)?.label || rule.hostId;
+                return (
+                  <tr key={rule.id} style={{ borderBottom: "1px solid rgba(255,255,255,0.05)" }}>
+                    <td style={{ padding: "12px 16px", fontWeight: 600 }}>{rule.label}</td>
+                    <td style={{ padding: "12px 16px", fontFamily: "var(--tvx-mono)", color: "#38BDF8" }}>
+                      {rule.direction === "local" ? "-L Local" : rule.direction === "remote" ? "-R Remote" : "-D SOCKS5"}
+                    </td>
+                    <td style={{ padding: "12px 16px", fontFamily: "var(--tvx-mono)", fontSize: 12.5 }}>
+                      {rule.bindAddress}:{rule.localPort} ──▶ {hostLabel}
+                      {rule.direction !== "dynamic" ? ` ──▶ ${rule.targetHost}:${rule.targetPort}` : " (SOCKS5)"}
+                    </td>
+                    <td style={{ padding: "12px 16px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "#9CA3AF" }}>
+                      {live ? `${live.activeConnections} conn · ${live.bytesRx + live.bytesTx} Б` : "Остановлен"}
+                    </td>
+                    <td style={{ padding: "12px 16px", textAlign: "right" }}>
+                      <Switch
+                        aria-label={`Переключить ${rule.label}`}
+                        checked={Boolean(live)}
+                        onCheckedChange={async () => {
+                          setErrorMsg(null);
+                          try {
+                            await toggleTunnel(rule);
+                          } catch (err) {
+                            setErrorMsg(err instanceof Error ? err.message : String(err));
+                          }
+                        }}
+                      />
+                    </td>
+                  </tr>
+                );
+              })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}

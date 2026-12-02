@@ -1,0 +1,20 @@
+{
+  "name": "@terminvox/cli",
+  "version": "1.0.0",
+  "type": "module",
+  "bin": {
+    "tvx": "./dist/tvx.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@terminvox/core": "*",
+    "@terminvox/transport": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "typescript": "^5.7.3"
+  }
+}

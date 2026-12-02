@@ -1,0 +1,13 @@
+node_modules/
+target/
+dist/
+build/
+.turbo/
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.*
+!.env.example
+*.local
+src-tauri/gen/
