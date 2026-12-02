@@ -97,6 +97,22 @@ const FONT_SIZE_KEY = "terminvox_font_size";
 const CURSOR_BLINK_KEY = "terminvox_cursor_blink";
 const AUTOLOCK_KEY = "terminvox_autolock_minutes";
 const VOXAI_STORAGE_KEY = "terminvox_voxai_config";
+const CMD_HISTORY_KEY = "terminvox_cmd_history";
+const MAX_CMD_HISTORY = 300;
+
+function loadSavedCommandHistory(): string[] {
+  try {
+    const raw = localStorage.getItem(CMD_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 1).slice(0, MAX_CMD_HISTORY);
+    }
+  } catch {
+    // Fallback cleanly
+  }
+  return [];
+}
 
 export function createEmptySnapshot(): VaultSnapshot {
   const now = Date.now();
@@ -114,6 +130,7 @@ export function createEmptySnapshot(): VaultSnapshot {
     workspaces: [],
     customThemes: [],
     defaultThemeId: "terminvox-aether",
+    commandHistory: [],
   };
 }
 
@@ -305,6 +322,7 @@ export interface TerminvoxState {
   masterKey: Uint8Array | null;
   vaultSaltB64: string | null;
   snapshot: VaultSnapshot;
+  commandHistory: string[];
 
   tabs: WorkspaceTab[];
   activeTabId: string | null;
@@ -369,6 +387,8 @@ export interface TerminvoxState {
   deleteWorkspacePreset: (presetId: string) => Promise<void>;
   addCustomTheme: (theme: TerminalTheme) => Promise<void>;
   setDefaultTheme: (themeId: string) => Promise<void>;
+  recordCommand: (rawCmd: string) => void;
+  clearCommandHistory: () => void;
 
   openLocalShell: (
     shell?: "auto" | "pwsh" | "cmd" | "wsl" | "bash" | "zsh",
@@ -617,6 +637,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     masterKey: null,
     vaultSaltB64: null,
     snapshot: createEmptySnapshot(),
+    commandHistory: loadSavedCommandHistory(),
 
     tabs: [],
     activeTabId: null,
@@ -692,6 +713,10 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
               }
               set({
                 snapshot: nextSnap,
+                commandHistory:
+                  nextSnap.commandHistory && nextSnap.commandHistory.length > 0
+                    ? nextSnap.commandHistory
+                    : loadSavedCommandHistory(),
                 accountMode: loggedUser ? "cloud" : "local",
                 lifecycle: "ready",
                 section: "hosts",
@@ -916,6 +941,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         masterKey: key,
         vaultSaltB64: stored.saltB64,
         snapshot: snap,
+        commandHistory: snap.commandHistory ?? [],
         hasEncryptedVaultOnDisk: true,
         lifecycle: "ready",
       });
@@ -951,6 +977,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       set({
         masterKey: null,
         snapshot: createEmptySnapshot(),
+        commandHistory: [],
         lifecycle: "locked",
         paletteOpen: false,
         settingsOpen: false,
@@ -974,6 +1001,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       }
       localStorage.removeItem(ONBOARDING_DONE_KEY);
       localStorage.removeItem(PLAIN_VAULT_KEY);
+      localStorage.removeItem(CMD_HISTORY_KEY);
       localStorage.setItem(ACCOUNT_MODE_KEY, "unconfigured");
       set({
         lifecycle: "onboarding",
@@ -984,6 +1012,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         masterKey: null,
         vaultSaltB64: null,
         snapshot: createEmptySnapshot(),
+        commandHistory: [],
         tabs: [],
         activeTabId: null,
         sessions: {},
@@ -1206,6 +1235,30 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         };
       });
       await get().persistSnapshot({ ...snap, defaultThemeId: themeId });
+    },
+
+    recordCommand: (rawCmd) => {
+      const cmd = rawCmd.trim();
+      if (cmd.length < 2 || cmd.includes("\n") || cmd.includes("\r")) return;
+      const prev = get().commandHistory;
+      const next = [cmd, ...prev.filter((c) => c !== cmd)].slice(0, MAX_CMD_HISTORY);
+      if (!get().masterKey) {
+        try {
+          localStorage.setItem(CMD_HISTORY_KEY, JSON.stringify(next));
+        } catch {
+          // Ignore quota errors
+        }
+      }
+      const nextSnap = { ...get().snapshot, commandHistory: next };
+      set({ commandHistory: next, snapshot: nextSnap });
+      void get().persistSnapshot(nextSnap).catch(() => {});
+    },
+
+    clearCommandHistory: () => {
+      localStorage.removeItem(CMD_HISTORY_KEY);
+      const nextSnap = { ...get().snapshot, commandHistory: [] };
+      set({ commandHistory: [], snapshot: nextSnap });
+      void get().persistSnapshot(nextSnap).catch(() => {});
     },
 
     openLocalShell: async (shell = "auto", opts) => {

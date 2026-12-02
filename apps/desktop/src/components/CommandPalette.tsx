@@ -27,6 +27,7 @@ export function CommandPalette() {
   const activeTabId = useTerminvoxStore((s) => s.activeTabId);
   const sendTerminalInput = useTerminvoxStore((s) => s.sendTerminalInput);
   const setDefaultTheme = useTerminvoxStore((s) => s.setDefaultTheme);
+  const commandHistory = useTerminvoxStore((s) => s.commandHistory);
 
   const [query, setQuery] = useState("");
   const [importMessage, setImportMessage] = useState<string | null>(null);
@@ -86,8 +87,14 @@ export function CommandPalette() {
   const filteredThemes = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return [];
-    return TERMIUS_THEMES.filter((t) => t.name.toLowerCase().includes(q)).slice(0, 3);
+    return TERMIUS_THEMES.filter((t) => t.name.toLowerCase().includes(q) || t.id.toLowerCase().includes(q)).slice(0, 3);
   }, [query]);
+
+  const filteredHistory = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    return commandHistory.filter((cmd) => cmd.toLowerCase().includes(q)).slice(0, 3);
+  }, [commandHistory, query]);
 
   if (!paletteOpen) return null;
 
@@ -301,6 +308,52 @@ export function CommandPalette() {
                   </div>
                 </div>
                 <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-text-secondary)" }}>Вставить</span>
+              </button>
+            ))}
+
+            {/* Matching Command History */}
+            {filteredHistory.map((cmd) => (
+              <button
+                key={cmd}
+                type="button"
+                onClick={() => {
+                  if (activeLeafSessionId) {
+                    sendTerminalInput(activeLeafSessionId, "\x15" + cmd);
+                    setSection("shell");
+                  }
+                  setPaletteOpen(false);
+                }}
+                style={{
+                  textAlign: "left",
+                  width: "100%",
+                  padding: "8px 12px",
+                  borderRadius: 12,
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--tvx-text)",
+                  cursor: "pointer",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+                  <span style={{ width: 58, fontSize: 11.5, color: "var(--tvx-muted)", flexShrink: 0 }}>История</span>
+                  <span
+                    style={{
+                      fontFamily: "var(--tvx-mono)",
+                      fontSize: 12.5,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {cmd}
+                  </span>
+                </div>
+                <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-text-secondary)" }}>
+                  В шелл
+                </span>
               </button>
             ))}
 

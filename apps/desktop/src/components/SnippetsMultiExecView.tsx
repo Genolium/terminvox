@@ -13,6 +13,8 @@ export function SnippetsMultiExecView() {
   const sendTerminalInput = useTerminvoxStore((s) => s.sendTerminalInput);
   const setSection = useTerminvoxStore((s) => s.setSection);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
+  const commandHistory = useTerminvoxStore((s) => s.commandHistory);
+  const recordCommand = useTerminvoxStore((s) => s.recordCommand);
 
   const hosts = snapshot.hosts.filter((h) => !h.deleted && h.protocol === "ssh");
   const snippets = snapshot.snippets.filter((s) => !s.deleted);
@@ -31,6 +33,7 @@ export function SnippetsMultiExecView() {
 
   const handleRunMultiExec = async () => {
     if (!multiCmd.trim() || selectedHostIds.length === 0) return;
+    recordCommand(multiCmd);
     setRunning(true);
     try {
       const groupsMap = new Map(snapshot.groups.map((g) => [g.id, g]));
@@ -239,6 +242,35 @@ export function SnippetsMultiExecView() {
             Выполнить ({selectedHostIds.length})
           </Button>
         </div>
+
+        {commandHistory.length > 0 && (
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            <span style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Недавние:</span>
+            {commandHistory.slice(0, 5).map((cmd) => (
+              <button
+                key={cmd}
+                type="button"
+                onClick={() => setMultiCmd(cmd)}
+                style={{
+                  border: "1px solid var(--tvx-border)",
+                  background: "var(--tvx-subtle)",
+                  color: "var(--tvx-text-secondary)",
+                  fontFamily: "var(--tvx-mono)",
+                  fontSize: 11,
+                  padding: "3px 8px",
+                  borderRadius: 6,
+                  cursor: "pointer",
+                  maxWidth: 200,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {cmd}
+              </button>
+            ))}
+          </div>
+        )}
 
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           {multiResults.map((r) => (

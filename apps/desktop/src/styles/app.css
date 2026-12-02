@@ -92,6 +92,10 @@ textarea:focus-visible {
   max-width: none;
 }
 
+.lg-button[data-variant="filled"] {
+  color: var(--tvx-on-accent, #ffffff);
+}
+
 .tvx-no-scrollbar {
   scrollbar-width: none;
 }

@@ -222,6 +222,7 @@ export interface VaultSnapshot {
   workspaces: WorkspacePreset[];
   customThemes: TerminalTheme[];
   defaultThemeId: string;
+  commandHistory?: string[];
 }
 
 export interface EncryptedBlob {
@@ -272,6 +273,7 @@ export const VaultSnapshotSchema = z.object({
   workspaces: z.array(WorkspacePresetSchema).max(500),
   customThemes: z.array(TerminalThemeSchema).max(200),
   defaultThemeId: z.string().min(1).max(128),
+  commandHistory: z.array(z.string().max(4096)).max(500).optional(),
 });
 
 const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);

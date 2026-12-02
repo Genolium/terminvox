@@ -50,6 +50,11 @@ function contrastRatio(hexA: string, hexB: string): number {
   return (hi + 0.05) / (lo + 0.05);
 }
 
+function colorChroma(hex: string): number {
+  const [r, g, b] = parseHex(hex);
+  return Math.max(r, g, b) - Math.min(r, g, b);
+}
+
 function ensureReadableColor(candidate: string, bg: string, fg: string, minRatio = 3.5): string {
   if (contrastRatio(candidate, bg) >= minRatio) return candidate;
   for (let step = 0.25; step <= 0.9; step += 0.2) {
@@ -75,8 +80,12 @@ export function applyAppTheme(theme: TerminalTheme): void {
   const secondaryText = mixHex(fg, bg, 0.18);
   const mutedText = mixHex(fg, bg, isDark ? 0.36 : 0.40);
 
-  const rawAccent = theme.brightCyan || theme.cyan || theme.blue;
+  const rawAccent =
+    theme.id !== "terminvox-aether" && colorChroma(theme.cursor) >= 48
+      ? theme.cursor
+      : theme.brightCyan || theme.cyan || theme.blue;
   const accent = ensureReadableColor(rawAccent, bg, isDark ? "#38BDF8" : "#0284C7", 3.6);
+  const onAccent = contrastRatio("#FFFFFF", accent) >= 3.2 ? "#FFFFFF" : "#111318";
   const emerald = ensureReadableColor(theme.brightGreen || theme.green, bg, isDark ? "#34D399" : "#059669", 3.4);
   const danger = ensureReadableColor(theme.brightRed || theme.red, bg, isDark ? "#FCA5A5" : "#DC2626", 3.5);
   const warning = ensureReadableColor(theme.brightYellow || theme.yellow, bg, isDark ? "#FBBF24" : "#B45309", 3.4);
@@ -95,6 +104,7 @@ export function applyAppTheme(theme: TerminalTheme): void {
   root.style.setProperty("--tvx-text-secondary", secondaryText);
   root.style.setProperty("--tvx-muted", mutedText);
   root.style.setProperty("--tvx-accent", accent);
+  root.style.setProperty("--tvx-on-accent", onAccent);
   root.style.setProperty("--tvx-accent-soft", rgba(accent, isDark ? 0.16 : 0.14));
   root.style.setProperty("--tvx-accent-border", rgba(accent, isDark ? 0.45 : 0.40));
   root.style.setProperty("--tvx-emerald", emerald);

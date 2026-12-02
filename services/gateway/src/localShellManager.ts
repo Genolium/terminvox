@@ -153,6 +153,11 @@ export class LocalShellManager {
           s.lineBuffer = s.lineBuffer.slice(0, -1);
           this.emit({ type: "data", sessionId, data: "\b \b" });
         }
+      } else if (ch === "\x15") {
+        if (s.lineBuffer.length > 0) {
+          this.emit({ type: "data", sessionId, data: "\b \b".repeat(s.lineBuffer.length) });
+          s.lineBuffer = "";
+        }
       } else if (ch === "\x03") {
         s.lineBuffer = "";
         this.emit({ type: "data", sessionId, data: "^C\r\n" });

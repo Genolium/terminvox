@@ -1,12 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Button, Checkbox, Dialog, Glass, Input, Modal, Select } from "glisse";
-import { FolderOpen } from "lucide-react";
-import { TERMIUS_THEMES, getThemeById } from "@terminvox/core";
+import { FolderOpen, History } from "lucide-react";
+import { renderSnippet, TERMIUS_THEMES, getThemeById } from "@terminvox/core";
 import type { VoxPulseMetrics } from "@terminvox/transport";
 import {
   backend,
@@ -18,6 +18,24 @@ import {
   type SplitNode,
 } from "../store/useTerminvoxStore";
 import { TouchTerminalBar } from "./TouchTerminalBar";
+
+const STARTER_COMMANDS = [
+  "docker ps",
+  "docker compose logs -f",
+  "systemctl status ",
+  "journalctl -xeu ",
+  "ss -tulpn",
+  "df -h",
+  "git status",
+  "kubectl get pods -A",
+  "ls -la",
+];
+
+interface CommandSuggestion {
+  cmd: string;
+  source: "history" | "snippet" | "starter";
+  label?: string;
+}
 
 function TerminalPane({
   tabId,
@@ -49,6 +67,9 @@ function TerminalPane({
   const broadcastEnabled = useTerminvoxStore((s) => s.broadcastEnabled);
   const setSessionTheme = useTerminvoxStore((s) => s.setSessionTheme);
   const customThemes = useTerminvoxStore((s) => s.snapshot.customThemes);
+  const snippets = useTerminvoxStore((s) => s.snapshot.snippets);
+  const commandHistory = useTerminvoxStore((s) => s.commandHistory);
+  const clearCommandHistory = useTerminvoxStore((s) => s.clearCommandHistory);
   const keys = useTerminvoxStore((s) => s.snapshot.keys);
   const openHostSession = useTerminvoxStore((s) => s.openHostSession);
   const voxAiConfig = useTerminvoxStore((s) => s.voxAiConfig);
@@ -63,6 +84,21 @@ function TerminalPane({
   const [aiPrompt, setAiPrompt] = useState("");
   const [aiResult, setAiResult] = useState<{ command: string; explanation: string; risk: string } | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
+
+  // Command history & live autosuggestion state
+  const [typedLine, setTypedLine] = useState("");
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [selectedSuggestionIdx, setSelectedSuggestionIdx] = useState(0);
+  const [dismissedPrefix, setDismissedPrefix] = useState<string | null>(null);
+  const [isAltBuffer, setIsAltBuffer] = useState(false);
+
+  const currentLineRef = useRef("");
+  const suggestionsRef = useRef<CommandSuggestion[]>([]);
+  const selectedIdxRef = useRef(0);
+  const hasMovedSelectionRef = useRef(false);
+  const historyOpenRef = useRef(false);
+  const popupVisibleRef = useRef(false);
+  const applySuggestionRef = useRef<(cmd: string, executeNow: boolean) => void>(() => {});
 
   const [pulseOpen, setPulseOpen] = useState(false);
   const [pulseData, setPulseData] = useState<VoxPulseMetrics | null>(null);
@@ -96,6 +132,105 @@ function TerminalPane({
 
   const theme = getThemeById(session.themeId, customThemes);
   const isFocused = activePaneId === paneId;
+
+  const suggestions = useMemo<CommandSuggestion[]>(() => {
+    const q = typedLine.trim();
+    const qLower = q.toLowerCase();
+    const seen = new Set<string>();
+    const prefixMatches: CommandSuggestion[] = [];
+    const subMatches: CommandSuggestion[] = [];
+
+    if (historyOpen && q.length === 0) {
+      for (const cmd of commandHistory) {
+        if (seen.has(cmd)) continue;
+        seen.add(cmd);
+        prefixMatches.push({ cmd, source: "history" });
+        if (prefixMatches.length >= 6) break;
+      }
+      return prefixMatches;
+    }
+
+    if (q.length === 0) return [];
+
+    for (const cmd of commandHistory) {
+      if (seen.has(cmd)) continue;
+      if (cmd.startsWith(typedLine) || cmd.toLowerCase().startsWith(qLower)) {
+        seen.add(cmd);
+        prefixMatches.push({ cmd, source: "history" });
+      } else if (cmd.toLowerCase().includes(qLower)) {
+        seen.add(cmd);
+        subMatches.push({ cmd, source: "history" });
+      }
+    }
+
+    for (const snip of snippets) {
+      if (snip.deleted) continue;
+      const rendered = renderSnippet(snip.script, {}).trim();
+      if (!rendered || seen.has(rendered)) continue;
+      if (rendered.toLowerCase().startsWith(qLower)) {
+        seen.add(rendered);
+        prefixMatches.push({ cmd: rendered, source: "snippet", label: snip.name });
+      } else if (rendered.toLowerCase().includes(qLower) || snip.name.toLowerCase().includes(qLower)) {
+        seen.add(rendered);
+        subMatches.push({ cmd: rendered, source: "snippet", label: snip.name });
+      }
+    }
+
+    if (q.length >= 2 && prefixMatches.length + subMatches.length < 6) {
+      for (const starter of STARTER_COMMANDS) {
+        if (seen.has(starter)) continue;
+        if (starter.toLowerCase().startsWith(qLower)) {
+          seen.add(starter);
+          subMatches.push({ cmd: starter, source: "starter" });
+        }
+      }
+    }
+
+    const combined = [...prefixMatches, ...subMatches].slice(0, 6);
+    if (!historyOpen && combined.length === 1 && combined[0].cmd === typedLine) {
+      return [];
+    }
+    return combined;
+  }, [commandHistory, snippets, typedLine, historyOpen]);
+
+  const showSuggestionPopup =
+    isFocused &&
+    suggestions.length > 0 &&
+    !aiOpen &&
+    !searchOpen &&
+    (historyOpen || (!isAltBuffer && typedLine.trim().length > 0 && dismissedPrefix !== typedLine));
+
+  const applySuggestion = (cmd: string, executeNow: boolean) => {
+    const cur = currentLineRef.current;
+    const suffix = executeNow ? "\r" : "";
+    if (cmd.startsWith(cur)) {
+      sendTerminalInput(session.id, cmd.slice(cur.length) + suffix);
+    } else {
+      sendTerminalInput(session.id, "\x15" + cmd + suffix);
+    }
+
+    if (executeNow) {
+      useTerminvoxStore.getState().recordCommand(cmd);
+      currentLineRef.current = "";
+      setTypedLine("");
+      setHistoryOpen(false);
+      setDismissedPrefix(null);
+    } else {
+      currentLineRef.current = cmd;
+      setTypedLine(cmd);
+      setDismissedPrefix(null);
+    }
+    selectedIdxRef.current = 0;
+    setSelectedSuggestionIdx(0);
+    hasMovedSelectionRef.current = false;
+    termRef.current?.focus();
+  };
+
+  suggestionsRef.current = suggestions;
+  selectedIdxRef.current = Math.min(selectedSuggestionIdx, Math.max(suggestions.length - 1, 0));
+  historyOpenRef.current = historyOpen;
+  popupVisibleRef.current = showSuggestionPopup;
+  applySuggestionRef.current = applySuggestion;
 
   useEffect(() => {
     const el = containerRef.current;
@@ -179,8 +314,94 @@ function TerminalPane({
     };
     el.addEventListener("paste", onDomPaste, true);
 
+    term.attachCustomKeyEventHandler((ev) => {
+      if (ev.type !== "keydown") return true;
+      const list = suggestionsRef.current;
+      const visible = popupVisibleRef.current && list.length > 0;
+      if (!visible) return true;
+
+      if (ev.key === "Tab" && !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+        ev.preventDefault();
+        const item = list[Math.min(selectedIdxRef.current, list.length - 1)];
+        if (item) applySuggestionRef.current(item.cmd, false);
+        return false;
+      }
+      if (ev.key === "ArrowRight" && !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+        const item = list[Math.min(selectedIdxRef.current, list.length - 1)];
+        if (item && currentLineRef.current.length > 0 && item.cmd.startsWith(currentLineRef.current)) {
+          ev.preventDefault();
+          applySuggestionRef.current(item.cmd, false);
+          return false;
+        }
+      }
+      if ((ev.key === "ArrowDown" || ev.key === "ArrowUp") && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+        ev.preventDefault();
+        const nextIdx =
+          ev.key === "ArrowDown"
+            ? (selectedIdxRef.current + 1) % list.length
+            : (selectedIdxRef.current - 1 + list.length) % list.length;
+        selectedIdxRef.current = nextIdx;
+        hasMovedSelectionRef.current = true;
+        setSelectedSuggestionIdx(nextIdx);
+        return false;
+      }
+      if (ev.key === "Enter" && (hasMovedSelectionRef.current || historyOpenRef.current)) {
+        ev.preventDefault();
+        const item = list[Math.min(selectedIdxRef.current, list.length - 1)];
+        if (item) applySuggestionRef.current(item.cmd, historyOpenRef.current);
+        hasMovedSelectionRef.current = false;
+        return false;
+      }
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        setDismissedPrefix(currentLineRef.current);
+        setHistoryOpen(false);
+        return false;
+      }
+      return true;
+    });
+
     const dataSub = term.onData((data) => {
       sendTerminalInput(session.id, data);
+      if (data.startsWith("\x1b")) return;
+
+      let line = currentLineRef.current;
+      let changed = false;
+      for (const ch of data) {
+        if (ch === "\r" || ch === "\n") {
+          const submitted = line.trim();
+          if (submitted && term.buffer.active.type !== "alternate") {
+            useTerminvoxStore.getState().recordCommand(submitted);
+          }
+          line = "";
+          changed = true;
+        } else if (ch === "\x7f" || ch === "\b") {
+          if (line.length > 0) {
+            line = line.slice(0, -1);
+            changed = true;
+          }
+        } else if (ch === "\x15" || ch === "\x03" || ch === "\x04" || ch === "\x0c") {
+          line = "";
+          changed = true;
+        } else if (ch === "\x17") {
+          line = line.replace(/\s*\S+\s*$/, "");
+          changed = true;
+        } else if (ch >= " ") {
+          line += ch;
+          changed = true;
+        }
+      }
+      if (changed) {
+        currentLineRef.current = line;
+        hasMovedSelectionRef.current = false;
+        setDismissedPrefix(null);
+        setSelectedSuggestionIdx(0);
+        setTypedLine(line);
+      }
+    });
+
+    const bufferSub = term.buffer.onBufferChange((buf) => {
+      setIsAltBuffer(buf.type === "alternate");
     });
 
     const unsubStream = subscribeSessionData(session.id, (chunk) => {
@@ -206,6 +427,7 @@ function TerminalPane({
       el.removeEventListener("paste", onDomPaste, true);
       resizeObs.disconnect();
       unsubStream();
+      bufferSub.dispose();
       dataSub.dispose();
       term.dispose();
     };
@@ -419,6 +641,19 @@ function TerminalPane({
             onValueChange={(val) => setSessionTheme(session.id, val)}
             items={[...TERMIUS_THEMES, ...customThemes].map((t) => ({ value: t.id, label: t.name }))}
           />
+          <Button
+            size="sm"
+            variant={historyOpen ? "filled" : "glass"}
+            icon={<History size={12} strokeWidth={1.7} />}
+            onClick={() => {
+              setHistoryOpen((v) => !v);
+              setSelectedSuggestionIdx(0);
+              termRef.current?.focus();
+            }}
+            title="История и подсказки предыдущих команд"
+          >
+            История
+          </Button>
           <Button size="sm" onClick={() => setAiOpen((v) => !v)}>
             VoxAI
           </Button>
@@ -612,6 +847,143 @@ function TerminalPane({
         className="tvx-xterm-host"
         style={{ flex: 1, minHeight: 0, width: "100%", overflow: "hidden" }}
       />
+
+      {/* Live Command History & Autosuggestions Popover */}
+      {showSuggestionPopup && (
+        <div
+          role="listbox"
+          aria-label="Подсказки команд"
+          style={{
+            position: "absolute",
+            left: 14,
+            bottom: (isMobileViewport || touchBarForced) && isFocused ? 58 : 14,
+            width: 560,
+            maxWidth: "calc(100% - 28px)",
+            zIndex: 22,
+            background: "var(--tvx-surface)",
+            border: "1px solid var(--tvx-border)",
+            borderRadius: 12,
+            padding: 6,
+            boxShadow: "0 12px 32px rgba(0, 0, 0, 0.35)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 2,
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              padding: "3px 8px 5px",
+              fontSize: 11,
+              color: "var(--tvx-muted)",
+            }}
+          >
+            <span>
+              {historyOpen
+                ? `Недавние команды (${suggestions.length})`
+                : "Подсказки из истории · Tab / → дополнить · ↑↓ выбор · Esc скрыть"}
+            </span>
+            {historyOpen && commandHistory.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  clearCommandHistory();
+                  setHistoryOpen(false);
+                }}
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--tvx-danger)",
+                  fontSize: 11,
+                  cursor: "pointer",
+                }}
+              >
+                Очистить
+              </button>
+            )}
+          </div>
+          {suggestions.map((item, idx) => {
+            const active = idx === Math.min(selectedSuggestionIdx, suggestions.length - 1);
+            return (
+              <div
+                key={`${item.source}-${item.cmd}`}
+                role="option"
+                aria-selected={active}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  padding: "5px 8px",
+                  borderRadius: 8,
+                  background: active ? "var(--tvx-accent-soft)" : "transparent",
+                  border: active ? "1px solid var(--tvx-accent-border)" : "1px solid transparent",
+                }}
+              >
+                <button
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applySuggestion(item.cmd, false);
+                  }}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    border: "none",
+                    background: "transparent",
+                    textAlign: "left",
+                    cursor: "pointer",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    color: "var(--tvx-text)",
+                    fontFamily: "var(--tvx-mono)",
+                    fontSize: 12,
+                  }}
+                >
+                  <span
+                    style={{
+                      fontFamily: "var(--tvx-sans)",
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      padding: "1px 6px",
+                      borderRadius: 5,
+                      background: "var(--tvx-subtle)",
+                      color: item.source === "history" ? "var(--tvx-accent)" : "var(--tvx-muted)",
+                      flexShrink: 0,
+                    }}
+                  >
+                    {item.source === "history" ? "История" : item.source === "snippet" ? item.label || "Сниппет" : "Шаблон"}
+                  </span>
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{item.cmd}</span>
+                </button>
+                <button
+                  type="button"
+                  title="Выполнить сразу"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applySuggestion(item.cmd, true);
+                  }}
+                  style={{
+                    border: "1px solid var(--tvx-border)",
+                    background: "var(--tvx-elevated)",
+                    color: "var(--tvx-text-secondary)",
+                    borderRadius: 6,
+                    padding: "2px 7px",
+                    fontSize: 11,
+                    cursor: "pointer",
+                    flexShrink: 0,
+                  }}
+                >
+                  ↵
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* Touch Accessory Bar on mobile or forced */}
       {(isMobileViewport || touchBarForced) && isFocused && <TouchTerminalBar sessionId={session.id} />}

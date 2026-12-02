@@ -87,7 +87,9 @@ export function SettingsAccountModal() {
   const filteredThemes = useMemo(() => {
     const q = themeQuery.trim().toLowerCase();
     if (!q) return allThemes;
-    return allThemes.filter((t) => t.name.toLowerCase().includes(q) || t.category.includes(q));
+    return allThemes.filter(
+      (t) => t.name.toLowerCase().includes(q) || t.category.includes(q) || t.id.toLowerCase().includes(q)
+    );
   }, [allThemes, themeQuery]);
 
   const handleAuth = async (e: React.FormEvent) => {
@@ -238,22 +240,25 @@ export function SettingsAccountModal() {
       }}
       title="Профиль, VoxSync и Настройки"
       size="lg"
-      style={{ width: 680, maxWidth: "calc(100vw - 32px)" }}
+      style={{ "--lg-modal-width": "640px" } as React.CSSProperties}
       footer={<Button onClick={closeSettings}>Готово</Button>}
     >
       <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-        <SegmentedControl
-          aria-label="Разделы настроек"
-          size="sm"
-          value={settingsTab}
-          onValueChange={(v) => openSettings(v as SettingsTab)}
-          items={[
-            { value: "account", label: "Аккаунт" },
-            { value: "security", label: "Безопасность" },
-            { value: "themes", label: `Темы (${allThemes.length})` },
-            { value: "ai", label: "VoxAI" },
-          ]}
-        />
+        <div className="tvx-no-scrollbar" style={{ display: "flex", overflowX: "auto", paddingBottom: 2 }}>
+          <SegmentedControl
+            aria-label="Разделы настроек"
+            size="sm"
+            style={{ "--lg-tab-width": "126px" } as React.CSSProperties}
+            value={settingsTab}
+            onValueChange={(v) => openSettings(v as SettingsTab)}
+            items={[
+              { value: "account", label: "Аккаунт" },
+              { value: "security", label: "Безопасность" },
+              { value: "themes", label: `Темы (${allThemes.length})` },
+              { value: "ai", label: "VoxAI" },
+            ]}
+          />
+        </div>
 
         {feedback && <div style={{ fontSize: 12.5, color: "var(--tvx-emerald)" }}>{feedback}</div>}
 
@@ -333,7 +338,7 @@ export function SettingsAccountModal() {
                     ]}
                   />
                 </div>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto", gap: 8, alignItems: "end" }}>
+                <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr) auto", gap: 8, alignItems: "end" }}>
                   <Input
                     aria-label="Email"
                     size="sm"

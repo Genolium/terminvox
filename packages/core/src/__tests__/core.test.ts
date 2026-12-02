@@ -24,6 +24,7 @@ import {
   verifyEnvelopeDigest,
   wrapVaultKeyForMember,
   zeroizeBytes,
+  TerminalThemeSchema,
   VaultSnapshotSchema,
   type HostConfig,
   type HostGroup,
@@ -346,5 +347,23 @@ Host v6-node
       defaultThemeId: "terminvox-aether",
     };
     expect(VaultSnapshotSchema.parse(validSnap).version).toBe(1);
+
+    // 6. All 60 built-in themes pass schema and new specialty themes avoid literal game titles
+    expect(TERMIUS_THEMES.length).toBeGreaterThanOrEqual(60);
+    const expectedSpecialtyIds = [
+      "liberty-overcast",
+      "vinewood-sunburst",
+      "leonida-vice",
+      "tartarus-midnight",
+      "inaba-broadcast",
+      "shibuya-phantom",
+    ];
+    for (const id of expectedSpecialtyIds) {
+      const th = getThemeById(id);
+      expect(th.id).toBe(id);
+      expect(TerminalThemeSchema.parse(th).id).toBe(id);
+      expect(th.name.toLowerCase()).not.toContain("gta");
+      expect(th.name.toLowerCase()).not.toContain("persona");
+    }
   });
 });
