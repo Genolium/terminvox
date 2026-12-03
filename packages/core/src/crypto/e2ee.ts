@@ -51,9 +51,6 @@ export function generateVaultKey(): Uint8Array {
  * where `crypto.randomUUID` is unavailable, using CSPRNG `randomBytes` (`crypto.getRandomValues`).
  */
 export function randomUuid(): string {
-  if (typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.randomUUID === "function") {
-    return globalThis.crypto.randomUUID();
-  }
   const bytes = randomBytes(16);
   bytes[6] = (bytes[6] & 0x0f) | 0x40;
   bytes[8] = (bytes[8] & 0x3f) | 0x80;

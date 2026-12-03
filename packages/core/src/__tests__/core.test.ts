@@ -389,9 +389,14 @@ Host v6-node
 
     const desc = Object.getOwnPropertyDescriptor(globalThis.crypto, "randomUUID");
     try {
-      Object.defineProperty(globalThis.crypto, "randomUUID", { value: undefined, configurable: true });
+      Object.defineProperty(globalThis.crypto, "randomUUID", { value: undefined, configurable: true, writable: true });
       const fallback = randomUuid();
       expect(fallback).toMatch(uuidRe);
+
+      // Simulate main.tsx HTTP polyfill: assigning randomUuid directly onto crypto.randomUUID must not recurse
+      Object.defineProperty(globalThis.crypto, "randomUUID", { value: randomUuid, configurable: true, writable: true });
+      expect(randomUuid()).toMatch(uuidRe);
+      expect(globalThis.crypto.randomUUID()).toMatch(uuidRe);
     } finally {
       if (desc) Object.defineProperty(globalThis.crypto, "randomUUID", desc);
     }
