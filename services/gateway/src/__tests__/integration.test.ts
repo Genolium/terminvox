@@ -597,4 +597,12 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
     await expect(userB.stopTunnel("tun-rbac-owned")).rejects.toThrow(/Доступ|чужому|403/i);
     await userA.stopTunnel("tun-rbac-owned");
   });
+
+  it("always generates parseable Ed25519 OpenSSH private keys across 500 iterations", () => {
+    for (let i = 0; i < 500; i++) {
+      const kp = generateOpenSshKeypair("ed25519", "stress");
+      const parsed = sshUtils.parseKey(kp.privateKeyPem);
+      expect(parsed instanceof Error).toBe(false);
+    }
+  });
 });
