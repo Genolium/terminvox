@@ -18,10 +18,15 @@ import type {
 } from "./types.js";
 
 const AUTH_TOKEN_KEY = "terminvox_auth_token";
-const MAX_PENDING_WS_MESSAGES = 256;
-const HTTP_TIMEOUT_MS = 25_000;
+const MAX_PENDING_WS_MESSAGES = 64;
+const PENDING_MSG_TTL_MS = 5_000;
+const HTTP_DEFAULT_TIMEOUT_MS = 25_000;
+const HTTP_HEALTH_TIMEOUT_MS = 5_000;
+const HTTP_LONG_TIMEOUT_MS = 120_000;
+const WS_RECONNECT_BASE_MS = 500;
+const WS_RECONNECT_MAX_MS = 15_000;
 
-function isTauriRuntime(): boolean {
+export function isTauriRuntime(): boolean {
   if (typeof window === "undefined") return false;
   if ("__TAURI_INTERNALS__" in window) return true;
   const proto = window.location?.protocol ?? "";
@@ -34,12 +39,43 @@ export function normalizeGatewayUrl(raw: string): string {
   if (!trimmed) {
     throw new Error("Укажите URL шлюза");
   }
-  const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ? trimmed : `http://${trimmed}`;
+
+  // Reject explicit non-http(s) schemes (e.g. javascript:80, data:123, file://, ftp://)
+  const FORBIDDEN_SCHEMES = new Set(["javascript", "data", "vbscript", "file", "blob", "about"]);
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmed);
+  let withScheme: string;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    withScheme = trimmed;
+  } else if (
+    schemeMatch &&
+    (FORBIDDEN_SCHEMES.has(schemeMatch[1].toLowerCase()) ||
+      !/^(\d{1,5})(?:\/|$)/.test(trimmed.slice(schemeMatch[0].length)))
+  ) {
+    // Allow host:port (where part after colon starts with digits) and bracketed IPv6 ([::1]:47821), reject unknown/forbidden schemes
+    throw new Error("URL шлюза должен использовать протокол http:// или https://");
+  } else {
+    withScheme = `http://${trimmed}`;
+  }
+
   const parsed = new URL(withScheme);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("URL шлюза должен использовать протокол http:// или https://");
   }
-  return parsed.toString().replace(/\/+$/, "");
+  if (parsed.username || parsed.password) {
+    throw new Error("URL шлюза не должен содержать встроенные учётные данные");
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${cleanPath === "/" ? "" : cleanPath}`;
+}
+
+function isLoopbackHost(host: string): boolean {
+  return (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "::1" ||
+    host === "[::1]" ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
+  );
 }
 
 function isMixedContentUrl(url: string): boolean {
@@ -48,22 +84,36 @@ function isMixedContentUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
     if (parsed.protocol !== "http:" && parsed.protocol !== "ws:") return false;
-    const host = parsed.hostname.toLowerCase();
-    return host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]";
+    return !isLoopbackHost(parsed.hostname.toLowerCase());
   } catch {
     return false;
   }
+}
+
+interface QueuedWsMessage {
+  raw: string;
+  queuedAt: number;
 }
 
 export class WsBridgeTransport implements TerminvoxBackend {
   private baseUrl: string;
   private authToken: string | null;
   private ws: WebSocket | null = null;
+  private wsAuthenticated = false;
   private listeners = new Set<(ev: TerminalServerEvent) => void>();
-  private pendingMessages: string[] = [];
+  private authWaiters = new Set<(ok: boolean) => void>();
+  private pendingMessages: QueuedWsMessage[] = [];
+  private activeControllers = new Set<AbortController>();
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+  private disposed = false;
 
   constructor(baseUrl = "http://127.0.0.1:47821", initialToken?: string | null) {
-    this.baseUrl = baseUrl.replace(/\/+$/, "");
+    try {
+      this.baseUrl = normalizeGatewayUrl(baseUrl);
+    } catch {
+      this.baseUrl = "http://127.0.0.1:47821";
+    }
     if (initialToken !== undefined) {
       this.authToken = initialToken;
     } else if (typeof localStorage !== "undefined") {
@@ -81,11 +131,87 @@ export class WsBridgeTransport implements TerminvoxBackend {
     return this.baseUrl;
   }
 
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private abortAllRequests(): void {
+    for (const ctrl of this.activeControllers) {
+      try {
+        ctrl.abort();
+      } catch {
+        // Ignore
+      }
+    }
+    this.activeControllers.clear();
+  }
+
+  private resolveAuthWaiters(ok: boolean): void {
+    for (const fn of this.authWaiters) {
+      try {
+        fn(ok);
+      } catch {
+        // Ignore
+      }
+    }
+    this.authWaiters.clear();
+  }
+
+  private teardownWs(): void {
+    const old = this.ws;
+    this.ws = null;
+    this.wsAuthenticated = false;
+    this.resolveAuthWaiters(false);
+    if (old) {
+      try {
+        old.close();
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.disposed || this.listeners.size === 0 || this.reconnectTimer !== null) return;
+    if (isMixedContentUrl(this.baseUrl)) return;
+    const base = Math.min(WS_RECONNECT_MAX_MS, WS_RECONNECT_BASE_MS * Math.pow(2, this.reconnectAttempt));
+    const jitter = Math.floor(base * Math.random() * 0.25);
+    this.reconnectAttempt = Math.min(this.reconnectAttempt + 1, 6);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.disposed && this.listeners.size > 0) {
+        this.ensureWs();
+      }
+    }, base + jitter);
+  }
+
   setBaseUrl(url: string): void {
-    this.baseUrl = normalizeGatewayUrl(url);
-    if (this.ws) {
-      this.ws.close();
-      this.ws = null;
+    const nextUrl = normalizeGatewayUrl(url);
+    const prevOrigin = new URL(this.baseUrl).origin;
+    const nextOrigin = new URL(nextUrl).origin;
+    this.baseUrl = nextUrl;
+
+    if (prevOrigin !== nextOrigin) {
+      // Never leak previous gateway Bearer token, queued stdin, or sockets to another origin
+      this.pendingMessages = [];
+      this.clearReconnectTimer();
+      this.reconnectAttempt = 0;
+      this.abortAllRequests();
+      this.teardownWs();
+      this.authToken = null;
+      if (typeof localStorage !== "undefined") {
+        try {
+          localStorage.removeItem(AUTH_TOKEN_KEY);
+        } catch {
+          // Ignore
+        }
+      }
+      if (!this.disposed && this.listeners.size > 0) {
+        this.ensureWs();
+      }
     }
   }
 
@@ -104,114 +230,182 @@ export class WsBridgeTransport implements TerminvoxBackend {
       }
     }
     if (!token) {
+      // On logout/de-auth: flush queue, close active WS cleanly so server clears room subscriptions
       this.pendingMessages = [];
+      this.clearReconnectTimer();
+      this.teardownWs();
+      return;
     }
+
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.wsAuthenticated = false;
       try {
         this.ws.send(JSON.stringify({ type: "auth", token }));
       } catch {
-        if (this.ws) {
-          this.ws.close();
-          this.ws = null;
-        }
+        this.teardownWs();
       }
     } else if (this.ws) {
-      this.ws.close();
-      this.ws = null;
+      this.teardownWs();
     }
   }
 
-  private ensureWs(): WebSocket | null {
+  private ensureWs(allowWhileDisconnectedBackoff = false): WebSocket | null {
+    if (this.disposed) return null;
     if (typeof WebSocket === "undefined") return null;
     if (isMixedContentUrl(this.baseUrl)) return null;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return this.ws;
     }
+    if (!allowWhileDisconnectedBackoff && this.reconnectTimer !== null) {
+      return null;
+    }
 
-    // Never place Bearer tokens inside query strings (prevents leakage into proxy/server logs)
+    this.clearReconnectTimer();
     const wsUrl = this.baseUrl.replace(/^http/i, "ws") + "/ws";
     let sock: WebSocket;
     try {
       sock = new WebSocket(wsUrl);
     } catch {
+      this.scheduleReconnect();
       return null;
     }
     this.ws = sock;
+    this.wsAuthenticated = false;
 
     sock.addEventListener("open", () => {
+      if (this.ws !== sock) {
+        try {
+          sock.close();
+        } catch {
+          // Ignore
+        }
+        return;
+      }
+      this.reconnectAttempt = 0;
       try {
         if (this.authToken) {
           sock.send(JSON.stringify({ type: "auth", token: this.authToken }));
+        } else {
+          this.wsAuthenticated = true;
+          this.resolveAuthWaiters(true);
         }
+        const now = Date.now();
         while (this.pendingMessages.length > 0 && sock.readyState === WebSocket.OPEN) {
-          const msg = this.pendingMessages.shift();
-          if (msg) sock.send(msg);
+          const item = this.pendingMessages.shift();
+          if (item && now - item.queuedAt <= PENDING_MSG_TTL_MS) {
+            sock.send(item.raw);
+          }
         }
       } catch {
-        if (this.ws === sock) this.ws = null;
+        if (this.ws === sock) this.teardownWs();
       }
     });
 
     sock.addEventListener("message", (evt) => {
+      if (this.ws !== sock) return;
       try {
         const parsed = parseSafeJson<TerminalServerEvent>(String(evt.data));
-        for (const cb of this.listeners) cb(parsed);
+        if (parsed.type === "auth-ok") {
+          this.wsAuthenticated = true;
+          this.resolveAuthWaiters(true);
+          return;
+        }
+        if (parsed.type === "auth-error") {
+          this.wsAuthenticated = false;
+          this.resolveAuthWaiters(false);
+          return;
+        }
+        for (const cb of this.listeners) {
+          try {
+            cb(parsed);
+          } catch {
+            // Isolate failing UI listener from sibling subscribers
+          }
+        }
       } catch {
         // Ignore malformed frame
       }
     });
 
     sock.addEventListener("error", () => {
-      if (this.ws === sock) this.ws = null;
+      if (this.ws !== sock) return;
+      this.ws = null;
+      this.wsAuthenticated = false;
+      this.resolveAuthWaiters(false);
     });
 
     sock.addEventListener("close", () => {
-      if (this.ws === sock) this.ws = null;
+      if (this.ws !== sock) return;
+      this.ws = null;
+      this.wsAuthenticated = false;
+      this.resolveAuthWaiters(false);
+      if (this.listeners.size > 0 && !this.disposed) {
+        this.scheduleReconnect();
+      }
     });
 
     return sock;
   }
 
-  private async ensureConnected(timeoutMs = 1500): Promise<void> {
-    const sock = this.ensureWs();
-    if (!sock || sock.readyState === WebSocket.OPEN) return;
+  private async ensureConnected(timeoutMs = 2000): Promise<void> {
+    const sock = this.ensureWs(true);
+    if (!sock) return;
+    if (sock.readyState === WebSocket.OPEN && (!this.authToken || this.wsAuthenticated)) return;
+
     await new Promise<void>((resolve) => {
       let done = false;
       const finish = () => {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        sock.removeEventListener("open", finish);
+        this.authWaiters.delete(onAuth);
+        sock.removeEventListener("open", onOpen);
         sock.removeEventListener("error", finish);
         sock.removeEventListener("close", finish);
         resolve();
       };
+      const onAuth = () => finish();
+      const onOpen = () => {
+        if (!this.authToken || this.wsAuthenticated) {
+          finish();
+        }
+      };
       const timer = setTimeout(finish, timeoutMs);
-      sock.addEventListener("open", finish, { once: true });
+      this.authWaiters.add(onAuth);
+      sock.addEventListener("open", onOpen, { once: true });
       sock.addEventListener("error", finish, { once: true });
       sock.addEventListener("close", finish, { once: true });
     });
   }
 
-  private sendWs(payload: unknown): void {
+  private sendWs(payload: { type?: string } & Record<string, unknown>, queueIfConnecting = false): void {
     const raw = JSON.stringify(payload);
-    const sock = this.ensureWs();
+    const sock = this.ensureWs(false);
     if (!sock) return;
     if (sock.readyState === WebSocket.OPEN) {
       try {
         sock.send(raw);
         return;
       } catch {
-        if (this.ws === sock) this.ws = null;
+        if (this.ws === sock) this.teardownWs();
       }
     }
+    if (!queueIfConnecting) return;
     if (this.pendingMessages.length >= MAX_PENDING_WS_MESSAGES) {
       this.pendingMessages.shift();
     }
-    this.pendingMessages.push(raw);
+    this.pendingMessages.push({ raw, queuedAt: Date.now() });
   }
 
-  private async request<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+  private async request<T>(
+    path: string,
+    method = "GET",
+    body?: unknown,
+    timeoutMs = HTTP_DEFAULT_TIMEOUT_MS
+  ): Promise<T> {
+    if (this.disposed) {
+      throw new Error("Transport disposed");
+    }
     if (isMixedContentUrl(this.baseUrl)) {
       const err = new Error(
         "Блокировка Mixed Content: со страницы HTTPS браузер запрещает запросы к HTTP-шлюзу. Откройте напрямую URL вашего сервера или настройте HTTPS."
@@ -219,17 +413,39 @@ export class WsBridgeTransport implements TerminvoxBackend {
       err.code = "MIXED_CONTENT";
       throw err;
     }
+
     const headers: Record<string, string> = {};
     if (body !== undefined) headers["Content-Type"] = "application/json";
     if (this.authToken) headers["Authorization"] = `Bearer ${this.authToken}`;
 
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      method,
-      headers: Object.keys(headers).length > 0 ? headers : undefined,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: typeof AbortSignal !== "undefined" && "timeout" in AbortSignal ? AbortSignal.timeout(HTTP_TIMEOUT_MS) : undefined,
-    });
-    const text = await res.text();
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    if (ctrl) this.activeControllers.add(ctrl);
+    const timer =
+      ctrl && timeoutMs > 0
+        ? setTimeout(() => {
+            try {
+              ctrl.abort();
+            } catch {
+              // Ignore
+            }
+          }, timeoutMs)
+        : null;
+
+    let res: Response;
+    let text: string;
+    try {
+      res = await fetch(`${this.baseUrl}${path}`, {
+        method,
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: ctrl?.signal,
+      });
+      text = await res.text();
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (ctrl) this.activeControllers.delete(ctrl);
+    }
+
     let data: Record<string, unknown> = {};
     let jsonValid = true;
     if (text) {
@@ -266,18 +482,36 @@ export class WsBridgeTransport implements TerminvoxBackend {
     return data as T;
   }
 
+  dispose(): void {
+    this.disposed = true;
+    this.clearReconnectTimer();
+    this.abortAllRequests();
+    this.pendingMessages = [];
+    this.listeners.clear();
+    this.teardownWs();
+  }
+
   onEvent(listener: (ev: TerminalServerEvent) => void): () => void {
     this.listeners.add(listener);
-    this.ensureWs();
+    this.ensureWs(true);
     return () => {
       this.listeners.delete(listener);
+      if (this.listeners.size === 0) {
+        this.clearReconnectTimer();
+        this.teardownWs();
+      }
     };
   }
 
   async health() {
-    const res = await this.request<{ ok: boolean; version: string; platform: string; cwd: string }>("/api/health");
+    const res = await this.request<{ ok: boolean; version: string; platform: string; cwd: string }>(
+      "/api/health",
+      "GET",
+      undefined,
+      HTTP_HEALTH_TIMEOUT_MS
+    );
     if (res.ok && this.listeners.size > 0) {
-      this.ensureWs();
+      this.ensureWs(true);
     }
     return res;
   }
@@ -321,7 +555,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
 
   async openSsh(req: SshConnectRequest): Promise<SshSessionInfo> {
     await this.ensureConnected();
-    return this.request<SshSessionInfo>("/api/sessions/ssh", "POST", req);
+    return this.request<SshSessionInfo>("/api/sessions/ssh", "POST", req, HTTP_LONG_TIMEOUT_MS);
   }
 
   async openLocalShell(req: LocalShellRequest): Promise<SshSessionInfo> {
@@ -330,11 +564,13 @@ export class WsBridgeTransport implements TerminvoxBackend {
   }
 
   writeTerminal(sessionId: string, data: string): void {
-    this.sendWs({ type: "stdin", sessionId, data });
+    // Never replay stale stdin keystrokes if the WS was disconnected; queue only while actively connecting
+    const connecting = this.ws?.readyState === WebSocket.CONNECTING;
+    this.sendWs({ type: "stdin", sessionId, data }, Boolean(connecting));
   }
 
   resizeTerminal(sessionId: string, cols: number, rows: number): void {
-    this.sendWs({ type: "resize", sessionId, cols, rows });
+    this.sendWs({ type: "resize", sessionId, cols, rows }, true);
   }
 
   async closeSession(sessionId: string): Promise<void> {
@@ -350,7 +586,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
     remotePath: string,
     encoding: "utf8" | "base64" = "utf8"
   ): Promise<{ path: string; content: string; encoding?: "utf8" | "base64" }> {
-    return this.request("/api/sftp/read", "POST", { sessionId, path: remotePath, encoding });
+    return this.request("/api/sftp/read", "POST", { sessionId, path: remotePath, encoding }, HTTP_LONG_TIMEOUT_MS);
   }
 
   async sftpWriteFile(
@@ -360,7 +596,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
     useSudo = false,
     encoding: "utf8" | "base64" = "utf8"
   ): Promise<void> {
-    await this.request("/api/sftp/write", "POST", { sessionId, path: remotePath, content, useSudo, encoding });
+    await this.request("/api/sftp/write", "POST", { sessionId, path: remotePath, content, useSudo, encoding }, HTTP_LONG_TIMEOUT_MS);
   }
 
   async sftpMkdir(sessionId: string, remotePath: string): Promise<void> {
@@ -380,11 +616,11 @@ export class WsBridgeTransport implements TerminvoxBackend {
   }
 
   sftpUploadLocal(sessionId: string, localPath: string, remotePath: string): Promise<{ bytes: number }> {
-    return this.request("/api/sftp/upload-local", "POST", { sessionId, localPath, remotePath });
+    return this.request("/api/sftp/upload-local", "POST", { sessionId, localPath, remotePath }, HTTP_LONG_TIMEOUT_MS);
   }
 
   sftpDownloadLocal(sessionId: string, remotePath: string, localPath: string): Promise<{ bytes: number }> {
-    return this.request("/api/sftp/download-local", "POST", { sessionId, remotePath, localPath });
+    return this.request("/api/sftp/download-local", "POST", { sessionId, remotePath, localPath }, HTTP_LONG_TIMEOUT_MS);
   }
 
   sftpTransferRemoteToRemote(
@@ -393,12 +629,12 @@ export class WsBridgeTransport implements TerminvoxBackend {
     dstSessionId: string,
     dstPath: string
   ): Promise<{ bytes: number }> {
-    return this.request("/api/sftp/remote-to-remote", "POST", {
-      srcSessionId,
-      srcPath,
-      dstSessionId,
-      dstPath,
-    });
+    return this.request(
+      "/api/sftp/remote-to-remote",
+      "POST",
+      { srcSessionId, srcPath, dstSessionId, dstPath },
+      HTTP_LONG_TIMEOUT_MS
+    );
   }
 
   localFsList(localPath?: string): Promise<{ path: string; entries: SftpEntry[] }> {
@@ -406,7 +642,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
   }
 
   startTunnel(rule: PortForwardRule, host: SshConnectRequest["host"]): Promise<ActiveTunnelInfo> {
-    return this.request("/api/tunnels/start", "POST", { rule, host });
+    return this.request("/api/tunnels/start", "POST", { rule, host }, HTTP_LONG_TIMEOUT_MS);
   }
 
   async stopTunnel(ruleId: string): Promise<void> {
@@ -433,7 +669,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
     targets: Array<{ hostId: string; label: string; host: SshConnectRequest["host"] }>,
     command: string
   ): Promise<MultiExecItemResult[]> {
-    return this.request("/api/multiexec", "POST", { targets, command });
+    return this.request("/api/multiexec", "POST", { targets, command }, HTTP_LONG_TIMEOUT_MS);
   }
 
   fetchVoxPulse(sessionId: string): Promise<VoxPulseMetrics> {
@@ -458,7 +694,8 @@ export class WsBridgeTransport implements TerminvoxBackend {
   }
 
   syncPull(vaultId: string, sinceRevision: number): Promise<{ envelopes: SyncEnvelope[]; latestRevision: number }> {
-    return this.request(`/api/sync/${encodeURIComponent(vaultId)}/pull?since=${sinceRevision}`);
+    const safeSince = Number.isInteger(sinceRevision) && sinceRevision >= 0 ? sinceRevision : 0;
+    return this.request(`/api/sync/${encodeURIComponent(vaultId)}/pull?since=${safeSince}`);
   }
 
   createMultiplayerRoom(sessionId: string, mode: "read-only" | "read-write"): Promise<{ roomId: string }> {
@@ -466,11 +703,11 @@ export class WsBridgeTransport implements TerminvoxBackend {
   }
 
   joinMultiplayerRoom(roomId: string): void {
-    this.sendWs({ type: "multiplayer-join", roomId });
+    this.sendWs({ type: "multiplayer-join", roomId }, true);
   }
 
   sendMultiplayerInput(roomId: string, data: string): void {
-    this.sendWs({ type: "multiplayer-stdin", roomId, data });
+    this.sendWs({ type: "multiplayer-stdin", roomId, data }, false);
   }
 
   askVoxAi(params: {
@@ -485,7 +722,8 @@ export class WsBridgeTransport implements TerminvoxBackend {
     return this.request<{ command: string; explanation: string; risk: "safe" | "modifies" | "destructive" }>(
       "/api/ai/command",
       "POST",
-      params
+      params,
+      HTTP_LONG_TIMEOUT_MS
     );
   }
 }

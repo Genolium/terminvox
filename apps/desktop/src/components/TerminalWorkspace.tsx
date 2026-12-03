@@ -6,7 +6,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Button, Checkbox, Dialog, Glass, Input, Modal, Select } from "glisse";
 import { FolderOpen, History, X } from "lucide-react";
-import { renderSnippet, TERMINVOX_THEMES, getThemeById } from "@terminvox/core";
+import { renderSnippet, TerminalSyntaxHighlighter, TERMINVOX_THEMES, getThemeById } from "@terminvox/core";
 import type { VoxPulseMetrics } from "@terminvox/transport";
 import { useIsMobile } from "../hooks/useIsMobile";
 import {
@@ -18,7 +18,7 @@ import {
   type LiveSession,
   type SplitNode,
 } from "../store/useTerminvoxStore";
-import { TouchTerminalBar } from "./TouchTerminalBar";
+import { TouchTerminalBar, applyTouchModifiers } from "./TouchTerminalBar";
 
 const STARTER_COMMANDS = [
   "docker ps",
@@ -52,15 +52,18 @@ const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   environment,
   title,
   routeLabel,
+  latencyMs,
   cwd,
   kind,
   themeId,
   themeItems,
+  syntaxHighlight,
   historyOpen,
   recording,
   broadcastEnabled,
   onOpenSftp,
   onChangeTheme,
+  onToggleSyntaxHighlight,
   onToggleHistory,
   onToggleAi,
   onTogglePulse,
@@ -75,15 +78,18 @@ const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   environment: LiveSession["environment"];
   title: string;
   routeLabel: string;
+  latencyMs?: number;
   cwd?: string;
   kind: LiveSession["kind"];
   themeId: string;
   themeItems: Array<{ value: string; label: string }>;
+  syntaxHighlight: boolean;
   historyOpen: boolean;
   recording: boolean;
   broadcastEnabled: boolean;
   onOpenSftp: () => void;
   onChangeTheme: (val: string) => void;
+  onToggleSyntaxHighlight: () => void;
   onToggleHistory: () => void;
   onToggleAi: () => void;
   onTogglePulse: () => void;
@@ -120,6 +126,22 @@ const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
         )}
         <span style={{ color: "var(--tvx-text)", fontWeight: 600 }}>{title}</span>
         {!isMobile && <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11 }}>{routeLabel}</span>}
+        {latencyMs != null && (
+          <span
+            style={{
+              fontFamily: "var(--tvx-mono)",
+              fontSize: 10.5,
+              padding: "1px 6px",
+              borderRadius: 999,
+              background: "var(--tvx-subtle)",
+              color: latencyMs < 120 ? "var(--tvx-emerald)" : latencyMs < 350 ? "var(--tvx-amber)" : "var(--tvx-danger)",
+              fontWeight: 600,
+            }}
+            title="Время отклика (RTT)"
+          >
+            {latencyMs} мс
+          </span>
+        )}
         {cwd && (
           <button
             type="button"
@@ -160,6 +182,14 @@ const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
           onValueChange={onChangeTheme}
           items={themeItems}
         />
+        <Button
+          size="sm"
+          variant={syntaxHighlight ? "filled" : "glass"}
+          onClick={onToggleSyntaxHighlight}
+          title="Умная подсветка синтаксиса вывода в цвета текущей темы"
+        >
+          Синтаксис
+        </Button>
         <Button
           size="sm"
           variant={historyOpen ? "filled" : "glass"}
@@ -203,7 +233,7 @@ const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   );
 });
 
-function TerminalPane({
+const TerminalPane = memo(function TerminalPane({
   tabId,
   paneId,
   activePaneId,
@@ -217,10 +247,13 @@ function TerminalPane({
   isVisible: boolean;
 }) {
   const paneRef = useRef<HTMLElement | null>(null);
+  const searchBoxRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
+  const highlighterRef = useRef<TerminalSyntaxHighlighter | null>(null);
+  const appliedSyntaxRef = useRef<boolean | null>(null);
 
   const setActivePane = useTerminvoxStore((s) => s.setActivePane);
   const sendTerminalInput = useTerminvoxStore((s) => s.sendTerminalInput);
@@ -241,7 +274,10 @@ function TerminalPane({
   const openHostSession = useTerminvoxStore((s) => s.openHostSession);
   const voxAiConfig = useTerminvoxStore((s) => s.voxAiConfig);
   const terminalFontSize = useTerminvoxStore((s) => s.terminalFontSize);
+  const setTerminalFontSize = useTerminvoxStore((s) => s.setTerminalFontSize);
   const cursorBlink = useTerminvoxStore((s) => s.cursorBlink);
+  const terminalSyntaxHighlight = useTerminvoxStore((s) => s.terminalSyntaxHighlight);
+  const setTerminalSyntaxHighlight = useTerminvoxStore((s) => s.setTerminalSyntaxHighlight);
   const touchBarForced = useTerminvoxStore((s) => s.touchBarForced);
   const setTouchBarForced = useTerminvoxStore((s) => s.setTouchBarForced);
 
@@ -250,6 +286,7 @@ function TerminalPane({
   const [aiOpen, setAiOpen] = useState(false);
   const [aiPrompt, setAiPrompt] = useState("");
   const [aiResult, setAiResult] = useState<{ command: string; explanation: string; risk: string } | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
 
   // Command history & live autosuggestion state
@@ -281,11 +318,14 @@ function TerminalPane({
 
   const [shareOpen, setShareOpen] = useState(false);
   const [shareLink, setShareLink] = useState<string | null>(null);
+  const [shareError, setShareError] = useState<string | null>(null);
 
   // Interactive pending credentials state
   const [promptPassword, setPromptPassword] = useState("");
   const [promptKeyId, setPromptKeyId] = useState("");
   const [saveCredentials, setSaveCredentials] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
 
   // Dangerous multiline paste protection
   const [dangerousPaste, setDangerousPaste] = useState<string | null>(null);
@@ -559,12 +599,17 @@ function TerminalPane({
     term.loadAddon(links);
     term.open(el);
 
+    let webglAddon: WebglAddon | null = null;
     try {
-      const webgl = new WebglAddon();
-      webgl.onContextLoss(() => webgl.dispose());
-      term.loadAddon(webgl);
+      webglAddon = new WebglAddon();
+      webglAddon.onContextLoss(() => {
+        webglAddon?.dispose();
+        webglAddon = null;
+      });
+      term.loadAddon(webglAddon);
     } catch {
-      // Graceful Canvas2D fallback when WebGL2 contexts are exhausted
+      webglAddon?.dispose();
+      webglAddon = null;
     }
 
     fit.fit();
@@ -572,10 +617,15 @@ function TerminalPane({
     fitRef.current = fit;
     searchRef.current = search;
 
+    const initialSyntax = useTerminvoxStore.getState().terminalSyntaxHighlight;
+    const highlighter = new TerminalSyntaxHighlighter({ enabled: initialSyntax });
+    highlighterRef.current = highlighter;
+    appliedSyntaxRef.current = initialSyntax;
+
     // Replay captured output (banner, initial prompt, prior scrollback across split remounts)
     const existingOutput = getSessionBuffer(session.id);
     if (existingOutput) {
-      term.write(existingOutput);
+      term.write(highlighter.processChunk(existingOutput, false));
     }
 
     const onDomPaste = (e: ClipboardEvent) => {
@@ -635,7 +685,8 @@ function TerminalPane({
       return true;
     });
 
-    const dataSub = term.onData((data) => {
+    const dataSub = term.onData((rawData) => {
+      const data = applyTouchModifiers(session.id, rawData);
       sendTerminalInput(session.id, data);
       if (data.startsWith("\x1b")) return;
 
@@ -696,26 +747,33 @@ function TerminalPane({
     const cursorSub = term.onCursorMove(scheduleAnchorUpdate);
 
     const unsubStream = subscribeSessionData(session.id, (chunk) => {
-      term.write(chunk);
+      term.write(highlighter.processChunk(chunk, term.buffer.active.type === "alternate"));
       if (recordingRef.current) {
         const dt = (performance.now() - castStartRef.current) / 1000;
         castEventsRef.current.push([Number(dt.toFixed(4)), "o", chunk]);
       }
     });
 
+    let resizeRaf: number | null = null;
     const resizeObs = new ResizeObserver(() => {
       if (el.clientWidth === 0 || el.clientHeight === 0) return;
-      try {
-        fit.fit();
-        backend.resizeTerminal(session.id, term.cols, term.rows);
-        scheduleAnchorUpdate();
-      } catch {
-        // Ignore transient zero-size layout ticks
-      }
+      if (resizeRaf !== null) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = null;
+        if (el.clientWidth === 0 || el.clientHeight === 0) return;
+        try {
+          fit.fit();
+          backend.resizeTerminal(session.id, term.cols, term.rows);
+          scheduleAnchorUpdate();
+        } catch {
+          // Ignore transient zero-size layout ticks
+        }
+      });
     });
     resizeObs.observe(el);
 
     return () => {
+      if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
       if (anchorRaf !== null) cancelAnimationFrame(anchorRaf);
       el.removeEventListener("paste", onDomPaste, true);
       resizeObs.disconnect();
@@ -723,9 +781,36 @@ function TerminalPane({
       cursorSub.dispose();
       bufferSub.dispose();
       dataSub.dispose();
+      highlighter.reset();
+      highlighterRef.current = null;
+      appliedSyntaxRef.current = null;
+      webglAddon?.dispose();
+      webglAddon = null;
+      termRef.current = null;
+      fitRef.current = null;
+      searchRef.current = null;
+      castEventsRef.current = [];
       term.dispose();
     };
   }, [session.id]);
+
+  // Live syntax-highlighting toggle without losing session or scrollback
+  useEffect(() => {
+    const highlighter = highlighterRef.current;
+    const term = termRef.current;
+    if (!highlighter || !term) return;
+    if (appliedSyntaxRef.current === terminalSyntaxHighlight) return;
+    appliedSyntaxRef.current = terminalSyntaxHighlight;
+    highlighter.setEnabled(terminalSyntaxHighlight);
+    if (term.buffer.active.type !== "alternate") {
+      term.reset();
+      highlighter.reset();
+      const existingOutput = getSessionBuffer(session.id);
+      if (existingOutput) {
+        term.write(highlighter.processChunk(existingOutput, false));
+      }
+    }
+  }, [terminalSyntaxHighlight, session.id]);
 
   // Refit & sync PTY geometry when hidden keep-alive tab/section becomes visible again
   useEffect(() => {
@@ -776,21 +861,40 @@ function TerminalPane({
     fitRef.current?.fit();
   }, [theme, terminalFontSize, cursorBlink]);
 
-  // Pane keyboard shortcuts (Ctrl+F search, Ctrl+I VoxAI)
+  // Pane keyboard shortcuts (Ctrl+F search, Ctrl+I VoxAI, Ctrl++/-/0 zoom)
   useEffect(() => {
-    if (!isFocused) return;
+    if (!isFocused || !isVisible) return;
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const lower = e.key.toLowerCase();
+      if (lower === "f") {
         e.preventDefault();
         setSearchOpen((v) => !v);
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "i") {
+      } else if (lower === "i") {
         e.preventDefault();
         setAiOpen((v) => !v);
+      } else if (e.key === "=" || e.key === "+") {
+        e.preventDefault();
+        setTerminalFontSize(useTerminvoxStore.getState().terminalFontSize + 1);
+      } else if (e.key === "-") {
+        e.preventDefault();
+        setTerminalFontSize(useTerminvoxStore.getState().terminalFontSize - 1);
+      } else if (e.key === "0") {
+        e.preventDefault();
+        setTerminalFontSize(14);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [isFocused]);
+  }, [isFocused, isVisible, setTerminalFontSize]);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const raf = requestAnimationFrame(() => {
+      searchBoxRef.current?.querySelector("input")?.focus();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [searchOpen]);
 
   const toggleRecording = () => {
     if (!recording) {
@@ -815,7 +919,7 @@ function TerminalPane({
       a.href = url;
       a.download = `${session.title.replace(/[^a-zA-Z0-9_-]/g, "_")}.cast`;
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
   };
 
@@ -836,6 +940,7 @@ function TerminalPane({
   const handleAskAi = async () => {
     if (!aiPrompt.trim()) return;
     setAiBusy(true);
+    setAiError(null);
     try {
       const res = await backend.askVoxAi({
         provider: voxAiConfig.provider,
@@ -845,18 +950,29 @@ function TerminalPane({
         prompt: aiPrompt,
       });
       setAiResult(res);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : String(err));
     } finally {
       setAiBusy(false);
     }
   };
 
   const handleCreateShare = async (mode: "read-only" | "read-write") => {
-    const res = await backend.createMultiplayerRoom(session.id, mode);
-    setShareLink(`${window.location.origin}/?room=${res.roomId}#e2ee`);
+    setShareError(null);
+    try {
+      const res = await backend.createMultiplayerRoom(session.id, mode);
+      setShareLink(`${window.location.origin}/?room=${encodeURIComponent(res.roomId)}`);
+    } catch (err) {
+      setShareError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleOpenSftp = useCallback(() => openLocationInSftp(session.id), [openLocationInSftp, session.id]);
   const handleChangeTheme = useCallback((val: string) => setSessionTheme(session.id, val), [setSessionTheme, session.id]);
+  const handleToggleSyntaxHighlight = useCallback(
+    () => setTerminalSyntaxHighlight(!useTerminvoxStore.getState().terminalSyntaxHighlight),
+    [setTerminalSyntaxHighlight]
+  );
   const handleToggleHistory = useCallback(() => {
     setHistoryOpen((v) => !v);
     setSelectedSuggestionIdx(0);
@@ -890,7 +1006,7 @@ function TerminalPane({
         display: "flex",
         flexDirection: "column",
         background: theme.background,
-        borderTop: session.environment === "prod" ? "2px solid #EF4444" : "2px solid transparent",
+        borderTop: session.environment === "prod" ? "2px solid var(--tvx-danger)" : "2px solid transparent",
         minWidth: 0,
         minHeight: 0,
       }}
@@ -900,15 +1016,18 @@ function TerminalPane({
         environment={session.environment}
         title={session.title}
         routeLabel={session.routeLabel}
+        latencyMs={session.rttMs}
         cwd={session.cwd}
         kind={session.kind}
         themeId={session.themeId}
         themeItems={themeItems}
+        syntaxHighlight={terminalSyntaxHighlight}
         historyOpen={historyOpen}
         recording={recording}
         broadcastEnabled={broadcastEnabled}
         onOpenSftp={handleOpenSftp}
         onChangeTheme={handleChangeTheme}
+        onToggleSyntaxHighlight={handleToggleSyntaxHighlight}
         onToggleHistory={handleToggleHistory}
         onToggleAi={handleToggleAi}
         onTogglePulse={handleTogglePulse}
@@ -971,6 +1090,21 @@ function TerminalPane({
       {/* Optional Ctrl+F Search Bar */}
       {searchOpen && (
         <div
+          ref={searchBoxRef}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              setSearchOpen(false);
+              termRef.current?.focus();
+            } else if (e.key === "Enter" && searchTerm) {
+              e.preventDefault();
+              if (e.shiftKey) {
+                searchRef.current?.findPrevious(searchTerm);
+              } else {
+                searchRef.current?.findNext(searchTerm);
+              }
+            }
+          }}
           style={{
             padding: "6px 14px",
             background: "var(--tvx-surface)",
@@ -988,15 +1122,21 @@ function TerminalPane({
               setSearchTerm(v);
               if (v) searchRef.current?.findNext(v);
             }}
-            placeholder="Поиск по выводу терминала (Regex)..."
+            placeholder="Поиск по выводу терминала (Enter / Shift+Enter / Esc)..."
           />
-          <Button size="sm" onClick={() => searchRef.current?.findPrevious(searchTerm)}>
+          <Button size="sm" onClick={() => searchTerm && searchRef.current?.findPrevious(searchTerm)}>
             Назад
           </Button>
-          <Button size="sm" onClick={() => searchRef.current?.findNext(searchTerm)}>
+          <Button size="sm" onClick={() => searchTerm && searchRef.current?.findNext(searchTerm)}>
             Далее
           </Button>
-          <Button size="sm" onClick={() => setSearchOpen(false)}>
+          <Button
+            size="sm"
+            onClick={() => {
+              setSearchOpen(false);
+              termRef.current?.focus();
+            }}
+          >
             Закрыть
           </Button>
         </div>
@@ -1044,10 +1184,13 @@ function TerminalPane({
               onValueChange={setPromptPassword}
               placeholder="Пароль или passphrase..."
             />
-            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--tvx-text-secondary)", cursor: "pointer" }}>
-              <Checkbox checked={saveCredentials} onCheckedChange={setSaveCredentials} />
-              <span>Сохранить в зашифрованном сейфе для этого хоста</span>
-            </label>
+            {session.hostId && (
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--tvx-text-secondary)", cursor: "pointer" }}>
+                <Checkbox checked={saveCredentials} onCheckedChange={setSaveCredentials} />
+                <span>Сохранить в зашифрованном сейфе для этого хоста</span>
+              </label>
+            )}
+            {authError && <div style={{ fontSize: 12, color: "var(--tvx-danger)" }}>{authError}</div>}
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <Button size="sm" onClick={() => void closePane(paneId)}>
                 Отмена
@@ -1055,13 +1198,23 @@ function TerminalPane({
               <Button
                 size="sm"
                 variant="filled"
-                onClick={() =>
-                  void submitPendingCredentials(paneId, {
-                    password: promptPassword || undefined,
-                    keyId: promptKeyId || undefined,
-                    saveToHost: saveCredentials,
-                  })
-                }
+                loading={authBusy}
+                onClick={async () => {
+                  setAuthBusy(true);
+                  setAuthError(null);
+                  try {
+                    await submitPendingCredentials(paneId, {
+                      password: promptPassword || undefined,
+                      keyId: promptKeyId || undefined,
+                      saveToHost: Boolean(session.hostId) && saveCredentials,
+                    });
+                    setPromptPassword("");
+                  } catch (err) {
+                    setAuthError(err instanceof Error ? err.message : String(err));
+                  } finally {
+                    setAuthBusy(false);
+                  }
+                }}
               >
                 Войти
               </Button>
@@ -1274,6 +1427,7 @@ function TerminalPane({
                 Скрыть
               </Button>
             </div>
+            {aiError && <div style={{ fontSize: 12, color: "var(--tvx-danger)" }}>{aiError}</div>}
             {aiResult && (
               <div
                 style={{
@@ -1338,10 +1492,10 @@ function TerminalPane({
                 </div>
                 <div style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Uptime: {pulseData.uptimeText}</div>
                 {pulseData.containers.length > 0 && (
-                  <div style={{ borderTop: "1px solid rgba(255,255,255,0.12)", paddingTop: 8 }}>
+                  <div style={{ borderTop: "1px solid var(--tvx-border)", paddingTop: 8 }}>
                     <div style={{ fontWeight: 600, marginBottom: 4 }}>Docker ({pulseData.containers.length})</div>
                     {pulseData.containers.map((c) => (
-                      <div key={c.name} style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "#D1D5DB" }}>
+                      <div key={c.name} style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-text-secondary)" }}>
                         {c.name} — {c.status}
                       </div>
                     ))}
@@ -1427,11 +1581,30 @@ function TerminalPane({
               Ссылка (Co-Pilot ввод)
             </Button>
           </div>
+          {shareError && <div style={{ fontSize: 12, color: "var(--tvx-danger)" }}>{shareError}</div>}
           {shareLink && <Input aria-label="Ссылка на комнату" value={shareLink} readOnly />}
         </div>
       </Modal>
     </section>
   );
+});
+
+function SplitLeafRenderer({
+  tabId,
+  paneId,
+  activePaneId,
+  sessionId,
+  isVisible,
+}: {
+  tabId: string;
+  paneId: string;
+  activePaneId: string;
+  sessionId: string;
+  isVisible: boolean;
+}) {
+  const session = useTerminvoxStore((s) => s.sessions[sessionId]);
+  if (!session) return null;
+  return <TerminalPane tabId={tabId} paneId={paneId} activePaneId={activePaneId} session={session} isVisible={isVisible} />;
 }
 
 function SplitTreeRenderer({
@@ -1445,18 +1618,32 @@ function SplitTreeRenderer({
   node: SplitNode;
   isVisible: boolean;
 }) {
-  const sessions = useTerminvoxStore((s) => s.sessions);
   const updateSplitRatio = useTerminvoxStore((s) => s.updateSplitRatio);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   if (node.kind === "leaf") {
-    const session = sessions[node.sessionId];
-    if (!session) return null;
-    return <TerminalPane tabId={tabId} paneId={node.paneId} activePaneId={activePaneId} session={session} isVisible={isVisible} />;
+    return (
+      <SplitLeafRenderer
+        tabId={tabId}
+        paneId={node.paneId}
+        activePaneId={activePaneId}
+        sessionId={node.sessionId}
+        isVisible={isVisible}
+      />
+    );
   }
 
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
+    dragCleanupRef.current?.();
     const box = containerRef.current;
     if (!box) return;
     const rect = box.getBoundingClientRect();
@@ -1467,12 +1654,14 @@ function SplitTreeRenderer({
           : (mv.clientY - rect.top) / Math.max(rect.height, 1);
       updateSplitRatio(tabId, node.id, ratio);
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", cleanup);
+      dragCleanupRef.current = null;
     };
+    dragCleanupRef.current = cleanup;
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", cleanup);
   };
 
   const isVertical = node.direction === "vertical";

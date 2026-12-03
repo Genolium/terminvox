@@ -13,13 +13,22 @@ COPY services/gateway/src services/gateway/src
 COPY apps/desktop/src apps/desktop/src
 COPY apps/desktop/public apps/desktop/public
 COPY apps/cli/src apps/cli/src
-RUN npm run build
+RUN npm run build && npm prune --omit=dev
 
 FROM node:22-alpine
 WORKDIR /app
-RUN mkdir -p /data && chown -R node:node /data /app
+RUN mkdir -p /data && chown -R node:node /data
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=47821 TERMINVOX_DATA_DIR=/data TERMINVOX_DISABLE_HOST_LOCAL=1
-COPY --from=builder --chown=node:node /app ./
+# Keep runtime code read-only (root-owned); only /data is writable by node
+COPY --from=builder --chown=root:root /app/package.json /app/package-lock.json ./
+COPY --from=builder --chown=root:root /app/node_modules ./node_modules
+COPY --from=builder --chown=root:root /app/packages/core/package.json ./packages/core/
+COPY --from=builder --chown=root:root /app/packages/core/dist ./packages/core/dist
+COPY --from=builder --chown=root:root /app/packages/transport/package.json ./packages/transport/
+COPY --from=builder --chown=root:root /app/packages/transport/dist ./packages/transport/dist
+COPY --from=builder --chown=root:root /app/services/gateway/package.json ./services/gateway/
+COPY --from=builder --chown=root:root /app/services/gateway/dist ./services/gateway/dist
+COPY --from=builder --chown=root:root /app/apps/desktop/dist ./apps/desktop/dist
 USER node
 EXPOSE 47821
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

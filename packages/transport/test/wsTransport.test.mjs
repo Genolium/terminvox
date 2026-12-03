@@ -182,10 +182,89 @@ test("WsBridgeTransport allows http://<VPS> from Tauri WebView (https://tauri.lo
   );
 });
 
-test("normalizeGatewayUrl normalizes bare host:port and rejects non-HTTP schemes", () => {
+test("normalizeGatewayUrl normalizes bare host:port and rejects non-HTTP schemes, credentials, and control chars", () => {
   assert.equal(normalizeGatewayUrl("5.42.220.14:47821/"), "http://5.42.220.14:47821");
-  assert.equal(normalizeGatewayUrl("  https://vox.example.com/  "), "https://vox.example.com");
+  assert.equal(normalizeGatewayUrl("  https://vox.example.com/path?foo=1#hash  "), "https://vox.example.com/path");
   assert.throws(() => normalizeGatewayUrl("javascript:alert(1)"));
+  assert.throws(() => normalizeGatewayUrl("javascript:80"));
+  assert.throws(() => normalizeGatewayUrl("https://user:pass@vox.example.com"));
   assert.throws(() => normalizeGatewayUrl("ftp://5.42.220.14"));
   assert.throws(() => normalizeGatewayUrl("   "));
+});
+
+test("WsBridgeTransport clears authToken when switching baseUrl origin and handles WS auth-ok handshake", async () => {
+  const sentMessages = [];
+  const sockets = [];
+
+  class MockWebSocket {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    readyState = 0;
+    listeners = new Map();
+    closed = false;
+
+    constructor(url) {
+      this.url = url;
+      sockets.push(this);
+    }
+
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+
+    removeEventListener(type, fn) {
+      const list = this.listeners.get(type);
+      if (!list) return;
+      this.listeners.set(type, list.filter((item) => item !== fn));
+    }
+
+    emit(type, payload) {
+      for (const fn of [...(this.listeners.get(type) ?? [])]) {
+        fn(payload);
+      }
+    }
+
+    send(raw) {
+      sentMessages.push(JSON.parse(raw));
+    }
+
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+      this.emit("close", { code: 1000, reason: "normal" });
+    }
+  }
+
+  await withGlobals(
+    {
+      window: { location: { protocol: "http:" } },
+      WebSocket: MockWebSocket,
+    },
+    async () => {
+      const transport = new WsBridgeTransport("http://127.0.0.1:47821", "secret-token-a");
+      const events = [];
+      const off = transport.onEvent((ev) => events.push(ev));
+
+      assert.equal(sockets.length, 1);
+      // Queued while CONNECTING
+      transport.writeTerminal("s1", "ls\r");
+      assert.equal(sentMessages.length, 0);
+
+      sockets[0].readyState = 1;
+      sockets[0].emit("open", {});
+      assert.deepEqual(sentMessages[0], { type: "auth", token: "secret-token-a" });
+      assert.deepEqual(sentMessages[1], { type: "stdin", sessionId: "s1", data: "ls\r" });
+
+      sockets[0].emit("message", { data: JSON.stringify({ type: "auth-ok" }) });
+
+      // Switching baseUrl to another origin must wipe authToken & close the old socket
+      transport.setBaseUrl("http://127.0.0.2:47821");
+      assert.equal(transport.getAuthToken(), null);
+      assert.equal(sockets[0].closed, true);
+
+      off();
+      transport.dispose();
+    }
+  );
 });

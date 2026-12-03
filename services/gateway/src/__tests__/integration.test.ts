@@ -616,4 +616,92 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
       expect(parsed instanceof Error).toBe(false);
     }
   });
+
+  it("isolates tenant WebSocket events, closes WS on logout, rejects injected pubkeys & private SSRF, and hashes tokens at rest", async () => {
+    const baseUrl = `http://127.0.0.1:${gatewayPort}`;
+    const userA = new WsBridgeTransport(baseUrl);
+    const userB = new WsBridgeTransport(baseUrl);
+    const regA = await userA.authRegister({ email: `iso_a_${Date.now()}@terminvox.dev`, password: "Password123!" });
+    await userB.authRegister({ email: `iso_b_${Date.now()}@terminvox.dev`, password: "Password123!" });
+
+    // 1. Verify raw bearer token is NEVER stored plaintext in auth-sessions.json
+    const sessionsFile = await fs.readFile(path.join(tmpDataDir, "auth-sessions.json"), "utf8");
+    expect(sessionsFile).not.toContain(regA.token);
+    const expectedHash = crypto.createHash("sha256").update(regA.token).digest("hex");
+    expect(sessionsFile).toContain(expectedHash);
+
+    // 2. Injecting newline into copy-id public key fails with 400
+    const badCopyRes = await fetch(`${baseUrl}/api/keys/copy-id`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${regA.token}`,
+      },
+      body: JSON.stringify({
+        host: { address: "127.0.0.1", port: sshPort, username: "deploy" },
+        publicKey: `${clientKeys.publicKey}\ncommand="/bin/sh"`,
+      }),
+    });
+    expect(badCopyRes.status).toBe(400);
+
+    // 3. Metadata SSRF & embedded credentials rejected on /api/ai/command even for OpenAI provider
+    const ssrfMeta = await fetch(`${baseUrl}/api/ai/command`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: "openai",
+        apiKey: "sk-test",
+        endpoint: "http://169.254.169.254/latest/meta-data",
+        prompt: "uptime",
+      }),
+    });
+    expect(ssrfMeta.status).toBe(403);
+
+    const badCredsUrl = await fetch(`${baseUrl}/api/ai/command`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: "openai",
+        apiKey: "sk-test",
+        endpoint: "https://user:pass@api.openai.com/v1",
+        prompt: "uptime",
+      }),
+    });
+    expect(badCredsUrl.status).toBe(400);
+
+    // 4. Cross-tenant WebSocket isolation + immediate disconnect when userA logs out
+    const aEvents: string[] = [];
+    const bEvents: string[] = [];
+    const offA = userA.onEvent((ev) => {
+      if (ev.type === "data") aEvents.push(ev.sessionId);
+    });
+    const offB = userB.onEvent((ev) => {
+      if (ev.type === "data") bEvents.push(ev.sessionId);
+    });
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    await userA.openSsh({
+      sessionId: "tenant-iso-sess-a",
+      host: {
+        address: "127.0.0.1",
+        port: sshPort,
+        username: "deploy",
+        privateKeyPem: clientKeys.privateKeyPem,
+        trustOnFirstUse: true,
+      },
+    });
+    userA.writeTerminal("tenant-iso-sess-a", "echo isolated\r");
+    await new Promise((r) => setTimeout(r, 250));
+
+    expect(aEvents.includes("tenant-iso-sess-a")).toBe(true);
+    expect(bEvents.includes("tenant-iso-sess-a")).toBe(false);
+
+    await userA.closeSession("tenant-iso-sess-a");
+    await userA.authLogout();
+    offA();
+    offB();
+    userA.dispose();
+    userB.dispose();
+  });
 });

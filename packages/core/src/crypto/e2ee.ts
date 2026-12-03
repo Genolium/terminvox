@@ -2,12 +2,15 @@ import { xchacha20poly1305 } from "@noble/ciphers/chacha";
 import { randomBytes } from "@noble/ciphers/webcrypto";
 import { ed25519, x25519 } from "@noble/curves/ed25519";
 import { hkdf } from "@noble/hashes/hkdf";
-import { scrypt } from "@noble/hashes/scrypt";
+import { scrypt, scryptAsync } from "@noble/hashes/scrypt";
 import { sha256 } from "@noble/hashes/sha256";
+import type { z } from "zod";
 import { parseSafeJson, type EncryptedBlob } from "../models/vault.js";
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+const decoder = new TextDecoder("utf-8", { fatal: true });
+const MIN_SALT_BYTES = 16;
+const MIN_SCRYPT_N = 1024;
 
 /**
  * Zeroizes sensitive byte buffers in memory (best-effort wipe for JS typed arrays).
@@ -66,6 +69,12 @@ export function deriveMasterKey(
   salt: Uint8Array,
   costN = 32768
 ): Uint8Array {
+  if (!(salt instanceof Uint8Array) || salt.length < MIN_SALT_BYTES) {
+    throw new Error(`deriveMasterKey requires a salt of at least ${MIN_SALT_BYTES} bytes`);
+  }
+  if (!Number.isInteger(costN) || costN < MIN_SCRYPT_N || (costN & (costN - 1)) !== 0) {
+    throw new Error(`deriveMasterKey requires a power-of-two costN >= ${MIN_SCRYPT_N}`);
+  }
   const pwBytes = encoder.encode(password);
   try {
     return scrypt(pwBytes, salt, {
@@ -79,6 +88,84 @@ export function deriveMasterKey(
   }
 }
 
+/**
+ * Asynchronous non-blocking Scrypt KDF that yields to the event loop between blocks.
+ */
+export async function deriveMasterKeyAsync(
+  password: string,
+  salt: Uint8Array,
+  costN = 32768
+): Promise<Uint8Array> {
+  if (!(salt instanceof Uint8Array) || salt.length < MIN_SALT_BYTES) {
+    throw new Error(`deriveMasterKeyAsync requires a salt of at least ${MIN_SALT_BYTES} bytes`);
+  }
+  if (!Number.isInteger(costN) || costN < MIN_SCRYPT_N || (costN & (costN - 1)) !== 0) {
+    throw new Error(`deriveMasterKeyAsync requires a power-of-two costN >= ${MIN_SCRYPT_N}`);
+  }
+  const pwBytes = encoder.encode(password);
+  try {
+    return await scryptAsync(pwBytes, salt, {
+      N: costN,
+      r: 8,
+      p: 1,
+      dkLen: 32,
+      asyncTick: 8,
+    });
+  } finally {
+    zeroizeBytes(pwBytes);
+  }
+}
+
+export function encryptBytes(
+  key: Uint8Array,
+  plaintextBytes: Uint8Array,
+  aadContext: string
+): EncryptedBlob {
+  if (key.length !== 32) {
+    throw new Error("encryptBytes requires a 32-byte key");
+  }
+  const nonce = randomBytes(24);
+  const aad = encoder.encode(aadContext);
+  const cipher = xchacha20poly1305(key, nonce, aad);
+  const ciphertext = cipher.encrypt(plaintextBytes);
+  return {
+    v: 1,
+    alg: "xchacha20-poly1305",
+    nonceB64: toBase64(nonce),
+    ciphertextB64: toBase64(ciphertext),
+  };
+}
+
+export function decryptBytes(
+  key: Uint8Array,
+  blob: EncryptedBlob,
+  aadContext: string
+): Uint8Array {
+  if (key.length !== 32) {
+    throw new Error("decryptBytes requires a 32-byte key");
+  }
+  if (
+    !blob ||
+    blob.v !== 1 ||
+    blob.alg !== "xchacha20-poly1305" ||
+    typeof blob.nonceB64 !== "string" ||
+    typeof blob.ciphertextB64 !== "string"
+  ) {
+    throw new Error("Unsupported or malformed encrypted blob envelope");
+  }
+  const nonce = fromBase64(blob.nonceB64);
+  if (nonce.length !== 24) {
+    throw new Error("Invalid XChaCha20-Poly1305 nonce length");
+  }
+  const ciphertext = fromBase64(blob.ciphertextB64);
+  if (ciphertext.length < 16) {
+    throw new Error("Malformed XChaCha20-Poly1305 ciphertext");
+  }
+  const aad = encoder.encode(aadContext);
+  const cipher = xchacha20poly1305(key, nonce, aad);
+  return cipher.decrypt(ciphertext);
+}
+
 export function encryptPayload(
   key: Uint8Array,
   plaintext: unknown,
@@ -87,18 +174,13 @@ export function encryptPayload(
   if (key.length !== 32) {
     throw new Error("encryptPayload requires a 32-byte key");
   }
-  const nonce = randomBytes(24);
-  const aad = encoder.encode(aadContext);
-  const data = encoder.encode(JSON.stringify(plaintext));
+  const serialized = JSON.stringify(plaintext);
+  if (serialized === undefined) {
+    throw new Error("encryptPayload cannot encrypt undefined values");
+  }
+  const data = encoder.encode(serialized);
   try {
-    const cipher = xchacha20poly1305(key, nonce, aad);
-    const ciphertext = cipher.encrypt(data);
-    return {
-      v: 1,
-      alg: "xchacha20-poly1305",
-      nonceB64: toBase64(nonce),
-      ciphertextB64: toBase64(ciphertext),
-    };
+    return encryptBytes(key, data, aadContext);
   } finally {
     zeroizeBytes(data);
   }
@@ -107,24 +189,12 @@ export function encryptPayload(
 export function decryptPayload<T>(
   key: Uint8Array,
   blob: EncryptedBlob,
-  aadContext: string
+  aadContext: string,
+  schema?: z.ZodType<T>
 ): T {
-  if (key.length !== 32) {
-    throw new Error("decryptPayload requires a 32-byte key");
-  }
-  if (!blob || blob.v !== 1 || blob.alg !== "xchacha20-poly1305") {
-    throw new Error("Unsupported or malformed encrypted blob envelope");
-  }
-  const nonce = fromBase64(blob.nonceB64);
-  if (nonce.length !== 24) {
-    throw new Error("Invalid XChaCha20-Poly1305 nonce length");
-  }
-  const ciphertext = fromBase64(blob.ciphertextB64);
-  const aad = encoder.encode(aadContext);
-  const cipher = xchacha20poly1305(key, nonce, aad);
-  const plaintext = cipher.decrypt(ciphertext);
+  const plaintext = decryptBytes(key, blob, aadContext);
   try {
-    return parseSafeJson<T>(decoder.decode(plaintext));
+    return parseSafeJson<T>(decoder.decode(plaintext), schema);
   } finally {
     zeroizeBytes(plaintext);
   }
@@ -158,26 +228,50 @@ export function generateTeamKeypair(): TeamKeypair {
 export interface WrappedTeamVaultKey {
   ephemeralPubB64: string;
   blob: EncryptedBlob;
+  version?: 1 | 2;
+}
+
+function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
 }
 
 /**
- * Seals a 256-bit Team Vault Key for a recipient's X25519 public key using ephemeral ECDH + HKDF-SHA256.
+ * Seals a 256-bit Team Vault Key for a recipient's X25519 public key using ephemeral ECDH + HKDF-SHA256
+ * with full KEM context binding (ephemeralPub || recipientPub in HKDF info and AEAD AAD).
  */
 export function wrapVaultKeyForMember(
   vaultKey: Uint8Array,
   recipientX25519PubB64: string,
   vaultId: string
 ): WrappedTeamVaultKey {
+  if (!(vaultKey instanceof Uint8Array) || vaultKey.length !== 32) {
+    throw new Error("wrapVaultKeyForMember requires a 32-byte vaultKey");
+  }
+  if (!vaultId || typeof vaultId !== "string") {
+    throw new Error("wrapVaultKeyForMember requires a non-empty vaultId");
+  }
+  const recipientPub = fromBase64(recipientX25519PubB64);
+  if (recipientPub.length !== 32) {
+    throw new Error("wrapVaultKeyForMember requires a 32-byte X25519 recipient public key");
+  }
   const ephPriv = x25519.utils.randomPrivateKey();
   const ephPub = x25519.getPublicKey(ephPriv);
   let shared: Uint8Array | undefined;
   let wrappingKey: Uint8Array | undefined;
   try {
-    shared = x25519.getSharedSecret(ephPriv, fromBase64(recipientX25519PubB64));
-    wrappingKey = hkdf(sha256, shared, encoder.encode(vaultId), encoder.encode("terminvox-team-key-v1"), 32);
-    const blob = encryptPayload(wrappingKey, { vaultKeyB64: toBase64(vaultKey) }, `team-wrap:${vaultId}`);
+    shared = x25519.getSharedSecret(ephPriv, recipientPub);
+    const kemContext = concatBytes(ephPub, recipientPub);
+    const info = concatBytes(encoder.encode("terminvox-team-key-v2:"), kemContext);
+    wrappingKey = hkdf(sha256, shared, encoder.encode(vaultId), info, 32);
+    const ephPubB64 = toBase64(ephPub);
+    const aadContext = `team-wrap-v2:${vaultId}:${ephPubB64}:${recipientX25519PubB64}`;
+    const blob = encryptBytes(wrappingKey, vaultKey, aadContext);
     return {
-      ephemeralPubB64: toBase64(ephPub),
+      version: 2,
+      ephemeralPubB64: ephPubB64,
       blob,
     };
   } finally {
@@ -192,14 +286,48 @@ export function unwrapVaultKeyForMember(
   recipientX25519PrivB64: string,
   vaultId: string
 ): Uint8Array {
+  if (!wrapped || typeof wrapped.ephemeralPubB64 !== "string" || !wrapped.blob) {
+    throw new Error("Malformed wrapped team vault key");
+  }
+  if (!vaultId || typeof vaultId !== "string") {
+    throw new Error("unwrapVaultKeyForMember requires a non-empty vaultId");
+  }
   const privBytes = fromBase64(recipientX25519PrivB64);
+  const ephPub = fromBase64(wrapped.ephemeralPubB64);
+  if (privBytes.length !== 32 || ephPub.length !== 32) {
+    zeroizeBytes(privBytes);
+    throw new Error("Invalid X25519 key length");
+  }
   let shared: Uint8Array | undefined;
   let wrappingKey: Uint8Array | undefined;
   try {
-    shared = x25519.getSharedSecret(privBytes, fromBase64(wrapped.ephemeralPubB64));
+    shared = x25519.getSharedSecret(privBytes, ephPub);
+    if (wrapped.version === 2) {
+      const recipientPub = x25519.getPublicKey(privBytes);
+      const kemContext = concatBytes(ephPub, recipientPub);
+      const info = concatBytes(encoder.encode("terminvox-team-key-v2:"), kemContext);
+      wrappingKey = hkdf(sha256, shared, encoder.encode(vaultId), info, 32);
+      const aadContext = `team-wrap-v2:${vaultId}:${wrapped.ephemeralPubB64}:${toBase64(recipientPub)}`;
+      const keyBytes = decryptBytes(wrappingKey, wrapped.blob, aadContext);
+      if (keyBytes.length !== 32) {
+        zeroizeBytes(keyBytes);
+        throw new Error("Unwrapped team vault key has invalid length");
+      }
+      return keyBytes;
+    }
+
+    // Legacy v1 compatibility unwrap
     wrappingKey = hkdf(sha256, shared, encoder.encode(vaultId), encoder.encode("terminvox-team-key-v1"), 32);
-    const decoded = decryptPayload<{ vaultKeyB64: string }>(wrappingKey, wrapped.blob, `team-wrap:${vaultId}`);
-    return fromBase64(decoded.vaultKeyB64);
+    const decoded = decryptPayload<{ vaultKeyB64?: string }>(wrappingKey, wrapped.blob, `team-wrap:${vaultId}`);
+    if (!decoded || typeof decoded.vaultKeyB64 !== "string") {
+      throw new Error("Malformed legacy wrapped vault key payload");
+    }
+    const keyBytes = fromBase64(decoded.vaultKeyB64);
+    if (keyBytes.length !== 32) {
+      zeroizeBytes(keyBytes);
+      throw new Error("Unwrapped legacy team vault key has invalid length");
+    }
+    return keyBytes;
   } finally {
     zeroizeBytes(privBytes);
     zeroizeBytes(shared);
@@ -208,8 +336,17 @@ export function unwrapVaultKeyForMember(
 }
 
 export function signEnvelopeDigest(ed25519PrivB64: string, digestInput: string): string {
-  const sig = ed25519.sign(encoder.encode(digestInput), fromBase64(ed25519PrivB64));
-  return toBase64(sig);
+  const priv = fromBase64(ed25519PrivB64);
+  if (priv.length !== 32) {
+    zeroizeBytes(priv);
+    throw new Error("signEnvelopeDigest requires a 32-byte Ed25519 private key");
+  }
+  try {
+    const sig = ed25519.sign(encoder.encode(digestInput), priv);
+    return toBase64(sig);
+  } finally {
+    zeroizeBytes(priv);
+  }
 }
 
 export function verifyEnvelopeDigest(
@@ -217,9 +354,15 @@ export function verifyEnvelopeDigest(
   digestInput: string,
   signatureB64: string
 ): boolean {
-  return ed25519.verify(
-    fromBase64(signatureB64),
-    encoder.encode(digestInput),
-    fromBase64(ed25519PubB64)
-  );
+  try {
+    if (typeof ed25519PubB64 !== "string" || typeof signatureB64 !== "string" || typeof digestInput !== "string") {
+      return false;
+    }
+    const sig = fromBase64(signatureB64);
+    const pub = fromBase64(ed25519PubB64);
+    if (sig.length !== 64 || pub.length !== 32) return false;
+    return ed25519.verify(sig, encoder.encode(digestInput), pub);
+  } catch {
+    return false;
+  }
 }

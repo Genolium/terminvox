@@ -9,9 +9,12 @@ import { writeJsonAtomic } from "./atomicFs.js";
 
 const scryptAsync = promisify(crypto.scrypt);
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const LAST_SEEN_FLUSH_MS = 5 * 60 * 1000;
+const MAX_SESSIONS_PER_USER = 25;
 const RATE_WINDOW_MS = 60_000;
 const MAX_AUTH_FAILURES_PER_WINDOW = 10;
 const MAX_RATE_BUCKETS = 10_000;
+const DUMMY_SALT_HEX = "00112233445566778899aabbccddeeff";
 
 interface StoredUserRecord {
   id: string;
@@ -23,11 +26,18 @@ interface StoredUserRecord {
 }
 
 interface StoredSessionRecord {
-  token: string;
+  tokenHash: string;
+  tokenPrefix: string;
   userId: string;
   deviceName: string;
   createdAt: number;
   lastSeenAt: number;
+  // Legacy field for seamless migration of pre-2.4.0 plaintext auth-sessions.json entries
+  token?: string;
+}
+
+function hashToken(rawToken: string): string {
+  return crypto.createHash("sha256").update(rawToken, "utf8").digest("hex");
 }
 
 export class AuthError extends Error {
@@ -42,9 +52,11 @@ export class AuthManager {
   private dataDir: string;
   private users = new Map<string, StoredUserRecord>();
   private usersByEmail = new Map<string, StoredUserRecord>();
+  // Keyed by SHA-256(token)
   private sessions = new Map<string, StoredSessionRecord>();
   private rateBuckets = new Map<string, { count: number; resetAt: number }>();
   private pendingRegistrations = new Set<string>();
+  private lastSessionsFlushAt = 0;
 
   constructor(dataDir = process.env.TERMINVOX_DATA_DIR || path.join(os.homedir(), ".terminvox")) {
     this.dataDir = dataDir;
@@ -76,16 +88,44 @@ export class AuthManager {
       const rawSessions = await fs.readFile(this.sessionsPath, "utf8");
       const list = parseSafeJson<StoredSessionRecord[]>(rawSessions);
       const now = Date.now();
+      let migratedLegacy = false;
       if (Array.isArray(list)) {
         for (const s of list) {
-          if (now - s.lastSeenAt <= SESSION_TTL_MS) {
-            this.sessions.set(s.token, s);
+          if (now - s.lastSeenAt > SESSION_TTL_MS) continue;
+          if (typeof s.token === "string" && s.token) {
+            migratedLegacy = true;
+            const digest = hashToken(s.token);
+            this.sessions.set(digest, {
+              tokenHash: digest,
+              tokenPrefix: s.tokenPrefix || `${s.token.slice(0, 12)}...`,
+              userId: s.userId,
+              deviceName: s.deviceName,
+              createdAt: s.createdAt,
+              lastSeenAt: s.lastSeenAt,
+            });
+          } else if (typeof s.tokenHash === "string" && s.tokenHash) {
+            this.sessions.set(s.tokenHash, {
+              tokenHash: s.tokenHash,
+              tokenPrefix: s.tokenPrefix || "tvx_...",
+              userId: s.userId,
+              deviceName: s.deviceName,
+              createdAt: s.createdAt,
+              lastSeenAt: s.lastSeenAt,
+            });
           }
         }
+      }
+      if (migratedLegacy) {
+        await this.persistSessions();
       }
     } catch {
       // Fresh sessions
     }
+  }
+
+  private async persistSessions(): Promise<void> {
+    this.lastSessionsFlushAt = Date.now();
+    await writeJsonAtomic(this.sessionsPath, Array.from(this.sessions.values()));
   }
 
   private checkRateLimit(bucketKey: string): void {
@@ -93,6 +133,15 @@ export class AuthManager {
     if (this.rateBuckets.size > 1000) {
       for (const [k, v] of this.rateBuckets.entries()) {
         if (now >= v.resetAt) this.rateBuckets.delete(k);
+      }
+      // Evict only non-locked entries first if still full so attackers cannot flush locked buckets
+      if (this.rateBuckets.size >= MAX_RATE_BUCKETS) {
+        for (const [k, v] of this.rateBuckets.entries()) {
+          if (v.count < MAX_AUTH_FAILURES_PER_WINDOW) {
+            this.rateBuckets.delete(k);
+            if (this.rateBuckets.size < MAX_RATE_BUCKETS) break;
+          }
+        }
       }
       if (this.rateBuckets.size >= MAX_RATE_BUCKETS) {
         const oldestKey = this.rateBuckets.keys().next().value;
@@ -159,7 +208,13 @@ export class AuthManager {
 
       this.users.set(userRecord.id, userRecord);
       this.usersByEmail.set(email, userRecord);
-      await writeJsonAtomic(this.usersPath, Array.from(this.users.values()));
+      try {
+        await writeJsonAtomic(this.usersPath, Array.from(this.users.values()));
+      } catch (err) {
+        this.users.delete(userRecord.id);
+        this.usersByEmail.delete(email);
+        throw err;
+      }
 
       this.clearRateLimit(`reg:${clientIp}`);
       const token = await this.createSession(userRecord.id, params.deviceName);
@@ -178,6 +233,8 @@ export class AuthManager {
 
     const userRecord = this.usersByEmail.get(email);
     if (!userRecord || !params.password) {
+      // Constant-work scrypt mitigation prevents email-enumeration timing side channel
+      await this.hashPassword(params.password || "dummy-password", DUMMY_SALT_HEX);
       throw new AuthError("Неверный email или пароль.", 401);
     }
 
@@ -196,21 +253,37 @@ export class AuthManager {
   private async createSession(userId: string, deviceName?: string): Promise<string> {
     const now = Date.now();
     // Prune expired sessions opportunistically
-    for (const [tok, sess] of this.sessions.entries()) {
+    for (const [hash, sess] of this.sessions.entries()) {
       if (now - sess.lastSeenAt > SESSION_TTL_MS) {
-        this.sessions.delete(tok);
+        this.sessions.delete(hash);
       }
     }
+    // Enforce per-user session cap by evicting oldest session(s)
+    const userSessions = Array.from(this.sessions.values())
+      .filter((s) => s.userId === userId)
+      .sort((a, b) => a.lastSeenAt - b.lastSeenAt);
+    while (userSessions.length >= MAX_SESSIONS_PER_USER) {
+      const oldest = userSessions.shift();
+      if (oldest) this.sessions.delete(oldest.tokenHash);
+    }
+
     const token = `tvx_${crypto.randomBytes(24).toString("hex")}`;
+    const tokenHash = hashToken(token);
     const sess: StoredSessionRecord = {
-      token,
+      tokenHash,
+      tokenPrefix: `${token.slice(0, 12)}...`,
       userId,
       deviceName: (deviceName?.trim() || `${os.hostname()} (${os.platform()})`).slice(0, 100),
       createdAt: now,
       lastSeenAt: now,
     };
-    this.sessions.set(token, sess);
-    await writeJsonAtomic(this.sessionsPath, Array.from(this.sessions.values()));
+    this.sessions.set(tokenHash, sess);
+    try {
+      await this.persistSessions();
+    } catch (err) {
+      this.sessions.delete(tokenHash);
+      throw err;
+    }
     return token;
   }
 
@@ -225,30 +298,36 @@ export class AuthManager {
   authenticate(authHeaderOrToken?: string): { user: AuthUser; token: string } | null {
     const token = this.extractToken(authHeaderOrToken);
     if (!token) return null;
-    const sess = this.sessions.get(token);
+    const tokenHash = hashToken(token);
+    const sess = this.sessions.get(tokenHash);
     if (!sess) return null;
     const now = Date.now();
     if (now - sess.lastSeenAt > SESSION_TTL_MS) {
-      this.sessions.delete(token);
+      this.sessions.delete(tokenHash);
       return null;
     }
     const user = this.users.get(sess.userId);
     if (!user) return null;
+    const prevSeen = sess.lastSeenAt;
     sess.lastSeenAt = now;
+    if (now - prevSeen > LAST_SEEN_FLUSH_MS && now - this.lastSessionsFlushAt > LAST_SEEN_FLUSH_MS) {
+      void this.persistSessions().catch(() => {});
+    }
     return { user: this.toPublicUser(user), token };
   }
 
   listUserDevices(userId: string, currentToken: string): DeviceSessionInfo[] {
+    const currentHash = hashToken(currentToken);
     const devices: DeviceSessionInfo[] = [];
     const now = Date.now();
     for (const s of this.sessions.values()) {
       if (s.userId === userId && now - s.lastSeenAt <= SESSION_TTL_MS) {
         devices.push({
-          tokenPrefix: `${s.token.slice(0, 12)}...`,
+          tokenPrefix: s.tokenPrefix,
           deviceName: s.deviceName,
           createdAt: s.createdAt,
           lastSeenAt: s.lastSeenAt,
-          current: s.token === currentToken,
+          current: s.tokenHash === currentHash,
         });
       }
     }
@@ -258,8 +337,8 @@ export class AuthManager {
   async logout(authHeaderOrToken?: string): Promise<void> {
     const token = this.extractToken(authHeaderOrToken);
     if (!token) return;
-    if (this.sessions.delete(token)) {
-      await writeJsonAtomic(this.sessionsPath, Array.from(this.sessions.values()));
+    if (this.sessions.delete(hashToken(token))) {
+      await this.persistSessions();
     }
   }
 }

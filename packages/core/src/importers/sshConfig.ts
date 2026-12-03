@@ -45,128 +45,231 @@ function stripUnquotedComment(line: string): string {
   return line.trim();
 }
 
+function stripSurroundingQuotes(val: string): string {
+  const t = val.trim();
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+    return t.slice(1, -1);
+  }
+  return t;
+}
+
+function stripIpv6Brackets(host: string): string {
+  return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+}
+
+function parseStrictPort(raw: string): number | undefined {
+  if (!/^\d{1,5}$/.test(raw.trim())) return undefined;
+  const p = Number(raw.trim());
+  return p >= 1 && p <= 65535 ? p : undefined;
+}
+
 function splitHostAndPort(token: string): { host: string; port?: number } {
   const bracketed = /^\[([^\]]+)\](?::(\d+))?$/.exec(token);
   if (bracketed) {
-    const p = bracketed[2] ? Number.parseInt(bracketed[2], 10) : undefined;
-    return {
-      host: bracketed[1],
-      port: p && p > 0 && p <= 65535 ? p : undefined,
-    };
+    const p = bracketed[2] ? parseStrictPort(bracketed[2]) : undefined;
+    return { host: bracketed[1], port: p };
   }
   const colonIdx = token.lastIndexOf(":");
   if (colonIdx > 0 && token.indexOf(":") === colonIdx) {
-    const p = Number.parseInt(token.slice(colonIdx + 1), 10);
-    if (Number.isInteger(p) && p > 0 && p <= 65535) {
+    const p = parseStrictPort(token.slice(colonIdx + 1));
+    if (p !== undefined) {
       return { host: token.slice(0, colonIdx), port: p };
     }
   }
   return { host: token };
 }
 
+function splitShellTokens(input: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let quote: '"' | "'" | null = null;
+  let inToken = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < input.length) {
+        cur += input[++i];
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      inToken = true;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+    } else if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(cur);
+        cur = "";
+        inToken = false;
+      }
+    } else {
+      cur += ch;
+      inToken = true;
+    }
+  }
+  if (inToken) tokens.push(cur);
+  return tokens;
+}
+
 /**
- * Parses standard OpenSSH ~/.ssh/config files into structured host drafts.
+ * Parses standard OpenSSH ~/.ssh/config files into structured host drafts
+ * (first-match-wins, Match isolation, Host * fallback, multi-alias support).
  */
 export function parseOpenSshConfig(configText: string): ImportedHostDraft[] {
   const lines = configText.split(/\r?\n/);
-  const drafts: ImportedHostDraft[] = [];
-  let current: ImportedHostDraft | null = null;
 
-  const flush = () => {
-    if (current && current.label !== "*" && !current.label.includes("*")) {
-      drafts.push({
-        ...current,
-        address: current.address || current.label,
-      });
-    }
-    current = null;
-  };
+  interface StanzaState {
+    aliases: string[];
+    isMatch: boolean;
+    seenKeys: Set<string>;
+    address?: string;
+    username?: string;
+    port?: number;
+    identityFile?: string;
+    proxyJump?: string;
+    localForwards: ImportedHostDraft["localForwards"];
+  }
+
+  const stanzas: StanzaState[] = [];
+  let current: StanzaState | null = null;
 
   for (const rawLine of lines) {
     const trimmed = stripUnquotedComment(rawLine);
     if (!trimmed) continue;
 
-    const eqIdx = trimmed.indexOf("=");
-    const spaceMatch = /^(\S+)\s+(.+)$/.exec(trimmed);
-    let key = "";
-    let value = "";
-    if (eqIdx > 0 && (!spaceMatch || eqIdx < trimmed.indexOf(" "))) {
-      key = trimmed.slice(0, eqIdx).trim().toLowerCase();
-      value = trimmed.slice(eqIdx + 1).trim();
-    } else if (spaceMatch) {
-      key = spaceMatch[1].toLowerCase();
-      value = spaceMatch[2].trim();
-    } else {
-      continue;
-    }
+    const kvMatch = /^([A-Za-z][A-Za-z0-9]*)(?:\s*=\s*|\s+)(.+)$/.exec(trimmed);
+    if (!kvMatch) continue;
+    const key = kvMatch[1].toLowerCase();
+    const rawVal = kvMatch[2].trim();
 
     if (key === "host") {
-      flush();
-      const firstAlias = value.split(/\s+/)[0] ?? "";
+      const aliases = splitShellTokens(rawVal);
       current = {
-        label: firstAlias,
-        address: "",
-        port: 22,
+        aliases,
+        isMatch: false,
+        seenKeys: new Set(),
         localForwards: [],
       };
+      stanzas.push(current);
       continue;
     }
 
-    if (!current) continue;
+    if (key === "match") {
+      current = {
+        aliases: [],
+        isMatch: true,
+        seenKeys: new Set(),
+        localForwards: [],
+      };
+      stanzas.push(current);
+      continue;
+    }
+
+    if (!current || current.isMatch) continue;
+
+    if (key === "localforward") {
+      const parts = splitShellTokens(rawVal);
+      if (parts.length >= 2) {
+        const leftParsed = splitHostAndPort(parts[0]);
+        const rightParsed = splitHostAndPort(parts[1]);
+        const localPort = leftParsed.port ?? parseStrictPort(parts[0]) ?? 0;
+        const bindAddress = leftParsed.port ? stripIpv6Brackets(leftParsed.host) : "127.0.0.1";
+        const targetHost = stripIpv6Brackets(rightParsed.host || "127.0.0.1");
+        const targetPort = rightParsed.port ?? 0;
+        if (localPort > 0 && localPort <= 65535 && targetPort > 0 && targetPort <= 65535) {
+          current.localForwards.push({ bindAddress, localPort, targetHost, targetPort });
+        }
+      }
+      continue;
+    }
+
+    // OpenSSH uses first-match-wins per option within a stanza
+    if (current.seenKeys.has(key)) continue;
 
     switch (key) {
       case "hostname":
-        current.address = value;
+        current.address = stripIpv6Brackets(stripSurroundingQuotes(rawVal));
+        current.seenKeys.add(key);
         break;
       case "user":
-        current.username = value;
+        current.username = stripSurroundingQuotes(rawVal);
+        current.seenKeys.add(key);
         break;
       case "port": {
-        const parsed = Number.parseInt(value, 10);
-        if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
+        const parsed = parseStrictPort(stripSurroundingQuotes(rawVal));
+        if (parsed !== undefined) {
           current.port = parsed;
+          current.seenKeys.add(key);
         }
         break;
       }
       case "identityfile":
-        current.identityFile = value.replace(/^["']|["']$/g, "");
+        current.identityFile = stripSurroundingQuotes(rawVal);
+        current.seenKeys.add(key);
         break;
       case "proxyjump":
-        current.proxyJump = value;
+        current.proxyJump = stripSurroundingQuotes(rawVal);
+        current.seenKeys.add(key);
         break;
-      case "localforward": {
-        // Format: [bind_address:]port host:hostport (supports [::1]:port)
-        const parts = value.split(/\s+/);
-        if (parts.length >= 2) {
-          const leftParsed = splitHostAndPort(parts[0]);
-          const rightParsed = splitHostAndPort(parts[1]);
-          const localPort = leftParsed.port ?? (Number.parseInt(parts[0], 10) || 0);
-          const bindAddress = leftParsed.port ? leftParsed.host : "127.0.0.1";
-          const targetHost = rightParsed.host || "127.0.0.1";
-          const targetPort = rightParsed.port ?? 0;
-          if (localPort > 0 && localPort <= 65535 && targetPort > 0 && targetPort <= 65535) {
-            current.localForwards.push({
-              bindAddress,
-              localPort,
-              targetHost,
-              targetPort,
-            });
-          }
-        }
-        break;
+    }
+  }
+
+  // Extract global Host * defaults
+  let defaultUser: string | undefined;
+  let defaultPort: number | undefined;
+  let defaultIdentityFile: string | undefined;
+  let defaultProxyJump: string | undefined;
+  for (const s of stanzas) {
+    if (!s.isMatch && s.aliases.includes("*")) {
+      if (!defaultUser && s.username) defaultUser = s.username;
+      if (!defaultPort && s.port) defaultPort = s.port;
+      if (!defaultIdentityFile && s.identityFile) defaultIdentityFile = s.identityFile;
+      if (!defaultProxyJump && s.proxyJump) defaultProxyJump = s.proxyJump;
+    }
+  }
+
+  const byAlias = new Map<string, ImportedHostDraft>();
+  for (const s of stanzas) {
+    if (s.isMatch) continue;
+    for (const alias of s.aliases) {
+      if (!alias || /[*?!]/.test(alias)) continue;
+      const existing = byAlias.get(alias);
+      if (existing) {
+        if (!existing.address && s.address) existing.address = s.address;
+        if (!existing.username && (s.username || defaultUser)) existing.username = s.username || defaultUser;
+        if (existing.port === 22 && s.port) existing.port = s.port;
+        if (!existing.identityFile && s.identityFile) existing.identityFile = s.identityFile;
+        if (!existing.proxyJump && s.proxyJump) existing.proxyJump = s.proxyJump;
+        existing.localForwards.push(...s.localForwards);
+      } else {
+        byAlias.set(alias, {
+          label: alias,
+          address: s.address || alias,
+          port: s.port ?? defaultPort ?? 22,
+          username: s.username ?? defaultUser,
+          identityFile: s.identityFile ?? defaultIdentityFile,
+          proxyJump: s.proxyJump ?? defaultProxyJump,
+          localForwards: [...s.localForwards],
+        });
       }
     }
   }
 
-  flush();
-  return drafts;
+  return Array.from(byAlias.values());
+}
+
+function unescapeRegString(raw: string): string {
+  return raw.replace(/\\(.)/g, "$1");
 }
 
 /**
  * Parses exported PuTTY .reg session files into host drafts (decoding invalid % escapes safely).
  */
 export function parsePuttyReg(regText: string): ImportedHostDraft[] {
-  const sections = regText.split(/\r?\n\[/);
+  const cleanText = regText.replace(/^\uFEFF/, "");
+  const sections = cleanText.split(/\r?\n\[/);
   const drafts: ImportedHostDraft[] = [];
 
   for (const sec of sections) {
@@ -182,17 +285,32 @@ export function parsePuttyReg(regText: string): ImportedHostDraft[] {
     if (!rawName || rawName === "Default Settings") continue;
 
     const body = sec.slice(headerEnd + 1);
-    const hostMatch = /"HostName"="([^"]+)"/.exec(body);
-    const userMatch = /"UserName"="([^"]+)"/.exec(body);
+    const protoMatch = /"Protocol"="((?:[^"\\]|\\.)*)"/.exec(body);
+    const proto = protoMatch ? unescapeRegString(protoMatch[1]).toLowerCase() : "ssh";
+    if (proto && proto !== "ssh") continue;
+
+    const hostMatch = /"HostName"="((?:[^"\\]|\\.)*)"/.exec(body);
+    const userMatch = /"UserName"="((?:[^"\\]|\\.)*)"/.exec(body);
     const portMatch = /"PortNumber"=dword:([0-9a-fA-F]+)/.exec(body);
-    const address = hostMatch?.[1];
+    let address = hostMatch?.[1] ? unescapeRegString(hostMatch[1]).trim() : "";
+    let username = userMatch?.[1] ? unescapeRegString(userMatch[1]).trim() : undefined;
     if (!address) continue;
+
+    const atIdx = address.lastIndexOf("@");
+    if (atIdx > 0) {
+      username = username || address.slice(0, atIdx);
+      address = address.slice(atIdx + 1);
+    }
+    address = stripIpv6Brackets(address);
+
+    const parsedPort = portMatch ? Number.parseInt(portMatch[1], 16) : 22;
+    const port = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 22;
 
     drafts.push({
       label: rawName,
       address,
-      port: portMatch ? Number.parseInt(portMatch[1], 16) : 22,
-      username: userMatch?.[1] || undefined,
+      port,
+      username: username || undefined,
       localForwards: [],
     });
   }
@@ -200,8 +318,16 @@ export function parsePuttyReg(regText: string): ImportedHostDraft[] {
   return drafts;
 }
 
+const SSH_ARG_FLAGS = new Set(["-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"]);
+
+function isValidIpv4(host: string): boolean {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  return parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255);
+}
+
 /**
- * Parses quick-connect strings including IPv4, domains, and bracketed IPv6 ([2001:db8::1]:2222).
+ * Parses quick-connect strings including IPv4, domains, quoted flags, and bracketed IPv6 ([2001:db8::1]:2222).
  */
 export function parseQuickConnect(rawInput: string): QuickConnectTarget | null {
   const input = rawInput.trim();
@@ -215,7 +341,8 @@ export function parseQuickConnect(rawInput: string): QuickConnectTarget | null {
     };
   }
 
-  const tokens = input.split(/\s+/);
+  const tokens = splitShellTokens(input);
+  if (tokens.length === 0) return null;
   let i = 0;
   if (tokens[0].toLowerCase() === "ssh") {
     i = 1;
@@ -229,8 +356,8 @@ export function parseQuickConnect(rawInput: string): QuickConnectTarget | null {
   while (i < tokens.length) {
     const tok = tokens[i];
     if (tok === "-p" && tokens[i + 1]) {
-      const p = Number.parseInt(tokens[i + 1], 10);
-      if (Number.isInteger(p) && p > 0 && p <= 65535) port = p;
+      const p = parseStrictPort(tokens[i + 1]);
+      if (p !== undefined) port = p;
       i += 2;
       continue;
     }
@@ -244,7 +371,15 @@ export function parseQuickConnect(rawInput: string): QuickConnectTarget | null {
       i += 2;
       continue;
     }
-    if (!tok.startsWith("-")) {
+    if (SSH_ARG_FLAGS.has(tok) && tokens[i + 1]) {
+      i += 2;
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      i += 1;
+      continue;
+    }
+    if (!targetToken) {
       targetToken = tok;
     }
     i += 1;
@@ -252,7 +387,7 @@ export function parseQuickConnect(rawInput: string): QuickConnectTarget | null {
 
   if (!targetToken) return null;
 
-  const atIdx = targetToken.indexOf("@");
+  const atIdx = targetToken.lastIndexOf("@");
   let hostPart = targetToken;
   if (atIdx !== -1) {
     username = targetToken.slice(0, atIdx) || username;
@@ -263,11 +398,11 @@ export function parseQuickConnect(rawInput: string): QuickConnectTarget | null {
   hostPart = parsedEndpoint.host;
   if (parsedEndpoint.port) port = parsedEndpoint.port;
 
-  if (!hostPart || hostPart.includes(" ")) return null;
+  if (!hostPart || /\s/.test(hostPart)) return null;
   const looksLikeHost =
     hostPart === "localhost" ||
-    /^[a-zA-Z0-9.-]+\.[a-zA-Z0-9.-]+$/.test(hostPart) ||
-    /^\d{1,3}(\.\d{1,3}){3}$/.test(hostPart) ||
+    isValidIpv4(hostPart) ||
+    /^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/.test(hostPart) ||
     hostPart.includes(":");
 
   if (!looksLikeHost && tokens[0].toLowerCase() !== "ssh" && atIdx === -1) {
@@ -293,7 +428,10 @@ export function buildImportedEntities(
   const tunnels: PortForwardRule[] = [];
 
   for (const draft of drafts) {
-    const hostId = `host_${randomUuid().slice(0, 8)}`;
+    const hostId = `host_${randomUuid()}`;
+    const noteParts: string[] = [];
+    if (draft.identityFile) noteParts.push(`Imported IdentityFile: ${draft.identityFile}`);
+    if (draft.proxyJump) noteParts.push(`ProxyJump: ${draft.proxyJump}`);
     hosts.push({
       id: hostId,
       vaultId,
@@ -304,7 +442,7 @@ export function buildImportedEntities(
       protocol: "ssh",
       environment: "dev",
       tags: ["imported"],
-      notes: draft.identityFile ? `Imported IdentityFile: ${draft.identityFile}` : "",
+      notes: noteParts.join("\n"),
       username: draft.username,
       legacyKex: false,
       agentForwarding: false,
@@ -315,7 +453,7 @@ export function buildImportedEntities(
 
     for (const fwd of draft.localForwards) {
       tunnels.push({
-        id: `tun_${randomUuid().slice(0, 8)}`,
+        id: `tun_${randomUuid()}`,
         vaultId,
         label: `${draft.label} :${fwd.localPort}`,
         hostId,

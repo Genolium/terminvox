@@ -11,13 +11,38 @@ import type {
 } from "@terminvox/transport";
 
 const MAX_EXEC_OUTPUT_BYTES = 2 * 1024 * 1024;
-const OPENSSH_PUBKEY_RE =
-  /^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/=]{16,16384}(?:\s+[A-Za-z0-9._@+\-=]{1,128})?$/;
+const MAX_EARLY_BUFFER_BYTES = 64 * 1024;
+const MAX_MULTIEXEC_TARGETS = 50;
+const MULTIEXEC_CONCURRENCY = 8;
+
+// Reject CR/LF/control chars strictly by matching only spaces [ ] instead of \s
+export const OPENSSH_PUBKEY_RE =
+  /^(ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[ ]+[A-Za-z0-9+/=]{16,16384}(?:[ ]+[A-Za-z0-9._@+\- ]{1,128})?$/;
+
+export function isValidOpenSshPublicKey(raw: string): boolean {
+  const trimmed = raw.trim();
+  return !/[\r\n\0]/.test(trimmed) && OPENSSH_PUBKEY_RE.test(trimmed);
+}
+
+function stripTerminalControlChars(raw: string): string {
+  return raw.replace(/[\x00-\x1f\x7f\x80-\x9f]/g, "");
+}
+
+function closeClientList(clients: Client[]): void {
+  for (let i = clients.length - 1; i >= 0; i--) {
+    try {
+      clients[i].end();
+    } catch {
+      // Ignore
+    }
+  }
+}
 
 export interface ManagedSshSession {
   id: string;
+  generation: number;
   client: Client;
-  jumpClient?: Client;
+  jumpClients: Client[];
   stream: ClientChannel;
   fingerprintSha256: string;
   keyType: string;
@@ -105,11 +130,11 @@ export function buildSshClientConfig(
 export async function connectSshClient(
   host: SshConnectRequest["host"],
   depth = 0
-): Promise<{ client: Client; jumpClient?: Client; fingerprintSha256: string; keyType: string }> {
+): Promise<{ client: Client; jumpClients: Client[]; fingerprintSha256: string; keyType: string }> {
   if (depth > 3) {
     throw new Error("Jump host chain depth exceeded (max 3 hops)");
   }
-  let jumpClient: Client | undefined;
+  const jumpClients: Client[] = [];
   let sockStream: NodeJS.ReadWriteStream | undefined;
 
   if (host.jumpHost) {
@@ -120,16 +145,16 @@ export async function connectSshClient(
       },
       depth + 1
     );
-    jumpClient = jumpConn.client;
+    jumpClients.push(...jumpConn.jumpClients, jumpConn.client);
     try {
       sockStream = await new Promise<NodeJS.ReadWriteStream>((resolve, reject) => {
-        jumpClient!.forwardOut("127.0.0.1", 0, host.address, host.port || 22, (err, stream) => {
+        jumpConn.client.forwardOut("127.0.0.1", 0, host.address, host.port || 22, (err, stream) => {
           if (err) reject(err);
           else resolve(stream);
         });
       });
     } catch (err) {
-      jumpClient.end();
+      closeClientList(jumpClients);
       throw err;
     }
   }
@@ -139,6 +164,18 @@ export async function connectSshClient(
     let seenFp = "";
     let seenType = "ssh-ed25519";
     let settled = false;
+
+    const cleanupFailure = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      try {
+        client.end();
+      } catch {
+        // Ignore
+      }
+      closeClientList(jumpClients);
+      reject(err);
+    };
 
     const cfg = buildSshClientConfig(host, (fp, kt) => {
       seenFp = fp;
@@ -153,19 +190,28 @@ export async function connectSshClient(
     });
 
     client.on("ready", () => {
+      if (settled) return;
       settled = true;
-      resolve({ client, jumpClient, fingerprintSha256: seenFp, keyType: seenType });
+      resolve({ client, jumpClients, fingerprintSha256: seenFp, keyType: seenType });
+    });
+
+    client.on("close", () => {
+      if (!settled) {
+        cleanupFailure(new Error(`SSH connection closed before ready (${host.address}:${host.port || 22})`));
+      }
+    });
+
+    client.on("end", () => {
+      if (!settled) {
+        cleanupFailure(new Error(`SSH connection ended before ready (${host.address}:${host.port || 22})`));
+      }
     });
 
     client.on("error", (err) => {
       if (settled) return;
-      settled = true;
-      client.end();
-      if (jumpClient) jumpClient.end();
-
       if (err.message.toLowerCase().includes("verification failed")) {
         const code = host.expectedFingerprintSha256 ? "HOST_KEY_MISMATCH" : "HOST_KEY_UNKNOWN";
-        reject(
+        cleanupFailure(
           new SshHostKeyError(
             code,
             seenFp,
@@ -176,7 +222,7 @@ export async function connectSshClient(
         );
         return;
       }
-      reject(err);
+      cleanupFailure(err);
     });
 
     client.connect(cfg);
@@ -194,53 +240,74 @@ export function execSshCommand(
     const errDecoder = new StringDecoder("utf8");
     let stdout = "";
     let stderr = "";
+    let outBytes = 0;
+    let errBytes = 0;
     let settled = false;
     let activeStream: ClientChannel | undefined;
 
-    const timer = setTimeout(() => {
+    const finishError = (err: Error) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
+      client.off("close", onClientClose);
       try {
         activeStream?.close();
         activeStream?.destroy();
       } catch {
         // Ignore
       }
-      reject(new Error(`Command timed out after ${safeTimeout}ms`));
+      reject(err);
+    };
+
+    const onClientClose = () => finishError(new Error("SSH client closed during command execution"));
+    client.on("close", onClientClose);
+
+    const timer = setTimeout(() => {
+      finishError(new Error(`Command timed out after ${safeTimeout}ms`));
     }, safeTimeout);
 
     client.exec(command, (err, stream) => {
+      if (settled) {
+        if (stream) {
+          try {
+            stream.close();
+            stream.destroy();
+          } catch {
+            // Ignore
+          }
+        }
+        return;
+      }
       if (err) {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(err);
+        finishError(err);
         return;
       }
       activeStream = stream;
 
       stream.on("data", (chunk: Buffer) => {
-        if (stdout.length < MAX_EXEC_OUTPUT_BYTES) {
+        if (outBytes < MAX_EXEC_OUTPUT_BYTES) {
+          outBytes += chunk.length;
           stdout += outDecoder.write(chunk);
         }
       });
       stream.stderr.on("data", (chunk: Buffer) => {
-        if (stderr.length < MAX_EXEC_OUTPUT_BYTES) {
+        if (errBytes < MAX_EXEC_OUTPUT_BYTES) {
+          errBytes += chunk.length;
           stderr += errDecoder.write(chunk);
         }
       });
       stream.on("error", (streamErr: Error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(streamErr);
+        finishError(streamErr);
       });
       stream.on("close", (code: number | null) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        stdout += outDecoder.end();
-        stderr += errDecoder.end();
+        client.off("close", onClientClose);
+        if (outBytes < MAX_EXEC_OUTPUT_BYTES) stdout += outDecoder.end();
+        else outDecoder.end();
+        if (errBytes < MAX_EXEC_OUTPUT_BYTES) stderr += errDecoder.end();
+        else errDecoder.end();
         resolve({ exitCode: code ?? 0, stdout, stderr });
       });
     });
@@ -249,6 +316,8 @@ export function execSshCommand(
 
 export class SshManager {
   private sessions = new Map<string, ManagedSshSession>();
+  private generationSeq = 0;
+  private latestGeneration = new Map<string, number>();
   private emit: (ev: TerminalServerEvent) => void;
 
   constructor(emit: (ev: TerminalServerEvent) => void) {
@@ -263,11 +332,21 @@ export class SshManager {
     if (typeof req.sessionId !== "string" || !req.sessionId.trim() || req.sessionId.length > 128) {
       throw new Error("Invalid SSH sessionId");
     }
+    const gen = ++this.generationSeq;
+    this.latestGeneration.set(req.sessionId, gen);
     if (this.sessions.has(req.sessionId)) {
       this.close(req.sessionId);
     }
+
     const start = Date.now();
-    const { client, jumpClient, fingerprintSha256, keyType } = await connectSshClient(req.host);
+    const { client, jumpClients, fingerprintSha256, keyType } = await connectSshClient(req.host);
+
+    // If a newer openSession or close() superseded us while connecting, abort cleanly
+    if (this.latestGeneration.get(req.sessionId) !== gen) {
+      client.end();
+      closeClientList(jumpClients);
+      throw new Error("SSH session was closed or superseded during connect");
+    }
     const rttMs = Date.now() - start;
 
     let cwd = "~";
@@ -288,6 +367,12 @@ export class SshManager {
       // Fallback safely when remote exec channel is restricted
     }
 
+    if (this.latestGeneration.get(req.sessionId) !== gen) {
+      client.end();
+      closeClientList(jumpClients);
+      throw new Error("SSH session was closed or superseded during probe");
+    }
+
     let stream: ClientChannel;
     try {
       stream = await new Promise<ClientChannel>((resolve, reject) => {
@@ -305,14 +390,26 @@ export class SshManager {
       });
     } catch (err) {
       client.end();
-      if (jumpClient) jumpClient.end();
+      closeClientList(jumpClients);
       throw err;
+    }
+
+    if (this.latestGeneration.get(req.sessionId) !== gen) {
+      try {
+        stream.end();
+      } catch {
+        // Ignore
+      }
+      client.end();
+      closeClientList(jumpClients);
+      throw new Error("SSH session was closed or superseded");
     }
 
     const managed: ManagedSshSession = {
       id: req.sessionId,
+      generation: gen,
       client,
-      jumpClient,
+      jumpClients,
       stream,
       fingerprintSha256,
       keyType,
@@ -324,21 +421,32 @@ export class SshManager {
     const outDecoder = new StringDecoder("utf8");
     const errDecoder = new StringDecoder("utf8");
 
-    const escPath = cwd.startsWith("/") ? cwd : "/";
+    const safeUser = stripTerminalControlChars(req.host.username);
+    const safeAddr = stripTerminalControlChars(req.host.address);
+    const safeOs = osHint ? stripTerminalControlChars(osHint) : "";
+    const safeCwd = stripTerminalControlChars(cwd);
+    const escPath = safeCwd.startsWith("/") ? safeCwd : "/";
     const banner =
-      `\x1b[38;5;75m● Terminvox SSH\x1b[0m · \x1b[1m${req.host.username}@${req.host.address}:${req.host.port || 22}\x1b[0m` +
-      `${osHint ? ` · ${osHint}` : ""} · ${rttMs} мс\r\n` +
-      `\x1b[90mНачальная директория:\x1b[0m \x1b[36m${cwd}\x1b[0m\r\n` +
-      `\x1b]7;file://${req.host.address}${encodeURI(escPath)}\x07`;
+      `\x1b[1;92m● Terminvox SSH\x1b[0m \x1b[90m·\x1b[0m \x1b[1;95m${safeUser}\x1b[90m@\x1b[1;96m${safeAddr}\x1b[90m:${req.host.port || 22}\x1b[0m` +
+      `${safeOs ? ` \x1b[90m·\x1b[0m \x1b[33m${safeOs}\x1b[0m` : ""} \x1b[90m·\x1b[0m \x1b[93m${rttMs} мс\x1b[0m\r\n` +
+      `\x1b[90mНачальная директория:\x1b[0m \x1b[1;94m${safeCwd}\x1b[0m\r\n` +
+      `\x1b]7;file://${safeAddr}${encodeURI(escPath)}\x07`;
 
     const earlyChunks: string[] = [banner];
+    let earlyBytes = banner.length;
     let capturingInitial = true;
     this.emit({ type: "data", sessionId: req.sessionId, data: banner });
+
+    const recordEarly = (text: string) => {
+      if (!capturingInitial || earlyBytes >= MAX_EARLY_BUFFER_BYTES) return;
+      earlyChunks.push(text);
+      earlyBytes += text.length;
+    };
 
     stream.on("data", (chunk: Buffer) => {
       const text = outDecoder.write(chunk);
       if (text) {
-        if (capturingInitial) earlyChunks.push(text);
+        recordEarly(text);
         this.emit({ type: "data", sessionId: req.sessionId, data: text });
       }
     });
@@ -346,9 +454,14 @@ export class SshManager {
     stream.stderr.on("data", (chunk: Buffer) => {
       const text = errDecoder.write(chunk);
       if (text) {
-        if (capturingInitial) earlyChunks.push(text);
+        recordEarly(text);
         this.emit({ type: "data", sessionId: req.sessionId, data: text });
       }
+    });
+
+    let exitCode: number | null = 0;
+    stream.on("exit", (code: number | null) => {
+      if (typeof code === "number") exitCode = code;
     });
 
     let finalized = false;
@@ -364,10 +477,14 @@ export class SshManager {
         this.sessions.delete(req.sessionId);
       }
       client.end();
-      if (jumpClient) jumpClient.end();
-      this.emit({ type: "exit", sessionId: req.sessionId, code: 0 });
+      closeClientList(jumpClients);
+      this.emit({ type: "exit", sessionId: req.sessionId, code: exitCode });
     };
 
+    stream.on("error", (err: Error) => {
+      this.emit({ type: "error", sessionId: req.sessionId, message: err.message });
+      finalize();
+    });
     stream.on("close", finalize);
     client.on("close", finalize);
 
@@ -407,12 +524,21 @@ export class SshManager {
   }
 
   close(sessionId: string): boolean {
+    this.latestGeneration.set(sessionId, ++this.generationSeq);
     const s = this.sessions.get(sessionId);
     if (!s) return false;
-    s.stream.end();
-    s.client.end();
-    if (s.jumpClient) s.jumpClient.end();
     this.sessions.delete(sessionId);
+    try {
+      s.stream.end();
+    } catch {
+      // Ignore
+    }
+    try {
+      s.client.end();
+    } catch {
+      // Ignore
+    }
+    closeClientList(s.jumpClients);
     return true;
   }
 
@@ -424,19 +550,19 @@ export class SshManager {
 
   async copyPublicKey(host: SshConnectRequest["host"], publicKey: string): Promise<void> {
     const trimmed = publicKey.trim();
-    if (!OPENSSH_PUBKEY_RE.test(trimmed)) {
+    if (/[\r\n\0]/.test(trimmed) || !OPENSSH_PUBKEY_RE.test(trimmed)) {
       throw new Error("Некорректный формат публичного OpenSSH-ключа (отклонено во избежание инъекции).");
     }
-    const { client, jumpClient } = await connectSshClient(host);
+    const { client, jumpClients } = await connectSshClient(host);
     try {
-      const cmd = `mkdir -p ~/.ssh && chmod 700 ~/.ssh && grep -qxF '${trimmed}' ~/.ssh/authorized_keys 2>/dev/null || echo '${trimmed}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys`;
+      const cmd = `mkdir -p ~/.ssh && chmod 700 ~/.ssh && { grep -qxF -- '${trimmed}' ~/.ssh/authorized_keys 2>/dev/null || printf '%s\\n' '${trimmed}' >> ~/.ssh/authorized_keys; } && chmod 600 ~/.ssh/authorized_keys`;
       const res = await execSshCommand(client, cmd);
       if (res.exitCode !== 0) {
         throw new Error(res.stderr || `ssh-copy-id failed with exit ${res.exitCode}`);
       }
     } finally {
       client.end();
-      if (jumpClient) jumpClient.end();
+      closeClientList(jumpClients);
     }
   }
 
@@ -444,14 +570,20 @@ export class SshManager {
     targets: Array<{ hostId: string; label: string; host: SshConnectRequest["host"] }>,
     command: string
   ): Promise<MultiExecItemResult[]> {
-    return await Promise.all(
-      targets.map(async (t) => {
+    const bounded = targets.slice(0, MAX_MULTIEXEC_TARGETS);
+    const results: MultiExecItemResult[] = new Array(bounded.length);
+    let nextIdx = 0;
+
+    const worker = async () => {
+      while (nextIdx < bounded.length) {
+        const idx = nextIdx++;
+        const t = bounded[idx];
         const started = Date.now();
         try {
-          const { client, jumpClient } = await connectSshClient(t.host);
+          const { client, jumpClients } = await connectSshClient(t.host);
           try {
             const res = await execSshCommand(client, command, 20000);
-            return {
+            results[idx] = {
               hostId: t.hostId,
               label: t.label,
               exitCode: res.exitCode,
@@ -461,10 +593,10 @@ export class SshManager {
             };
           } finally {
             client.end();
-            if (jumpClient) jumpClient.end();
+            closeClientList(jumpClients);
           }
         } catch (err) {
-          return {
+          results[idx] = {
             hostId: t.hostId,
             label: t.label,
             exitCode: -1,
@@ -474,8 +606,12 @@ export class SshManager {
             error: err instanceof Error ? err.message : String(err),
           };
         }
-      })
-    );
+      }
+    };
+
+    const poolSize = Math.min(MULTIEXEC_CONCURRENCY, bounded.length);
+    await Promise.all(Array.from({ length: poolSize }, () => worker()));
+    return results;
   }
 
   async fetchVoxPulse(sessionId: string): Promise<VoxPulseMetrics> {
@@ -483,9 +619,10 @@ export class SshManager {
     if (!s) {
       throw new Error("Active SSH session not found for VoxPulse telemetry");
     }
+    // Two /proc/stat samples 250ms apart give true live CPU% instead of cumulative boot average
     const probeScript = [
       "echo '===CPU==='",
-      "awk '/^cpu /{u=$2+$4; t=$2+$3+$4+$5+$6+$7+$8; if(t>0) printf \"%.1f\\n\", (u*100)/t; else print 0}' /proc/stat 2>/dev/null || top -bn1 2>/dev/null | head -n 5",
+      "{ read -r _ u1 n1 s1 i1 w1 q1 sq1 _ < /proc/stat && sleep 0.25 && read -r _ u2 n2 s2 i2 w2 q2 sq2 _ < /proc/stat && awk -v u1=\"$u1\" -v n1=\"$n1\" -v s1=\"$s1\" -v i1=\"$i1\" -v w1=\"$w1\" -v q1=\"$q1\" -v sq1=\"$sq1\" -v u2=\"$u2\" -v n2=\"$n2\" -v s2=\"$s2\" -v i2=\"$i2\" -v w2=\"$w2\" -v q2=\"$q2\" -v sq2=\"$sq2\" 'BEGIN{t1=u1+n1+s1+i1+w1+q1+sq1; t2=u2+n2+s2+i2+w2+q2+sq2; dt=t2-t1; di=(i2+w2)-(i1+w1); if(dt>0) printf \"%.1f\\n\", ((dt-di)*100)/dt; else print 0}'; } 2>/dev/null || top -bn1 2>/dev/null | head -n 5",
       "echo '===MEM==='",
       "free -m 2>/dev/null | awk '/Mem:/{print $3, $2}' || echo '0 0'",
       "echo '===DISK==='",
@@ -496,10 +633,11 @@ export class SshManager {
       "docker ps --format '{{.Names}}|{{.Status}}|{{.Image}}' 2>/dev/null | head -n 8 || true",
     ].join("; ");
 
-    const res = await execSshCommand(s.client, probeScript, 6000);
+    const res = await execSshCommand(s.client, probeScript, 7000);
     const lines = res.stdout.split(/\r?\n/);
     let section = "";
     let cpuPercent = 0;
+    let cpuParsed = false;
     let memUsedMb = 0;
     let memTotalMb = 0;
     let diskUsedPercent = 0;
@@ -514,9 +652,12 @@ export class SshManager {
         section = line;
         continue;
       }
-      if (section === "===CPU===" && cpuPercent === 0) {
+      if (section === "===CPU===" && !cpuParsed) {
         const val = Number.parseFloat(line);
-        if (!Number.isNaN(val)) cpuPercent = val;
+        if (Number.isFinite(val)) {
+          cpuPercent = Math.max(0, Math.min(100, val));
+          cpuParsed = true;
+        }
       } else if (section === "===MEM===") {
         const parts = line.split(/\s+/);
         memUsedMb = Number.parseInt(parts[0] ?? "0", 10) || 0;

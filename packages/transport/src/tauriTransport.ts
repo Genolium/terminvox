@@ -1,10 +1,10 @@
-import { WsBridgeTransport } from "./wsTransport.js";
+import { isTauriRuntime, normalizeGatewayUrl, WsBridgeTransport } from "./wsTransport.js";
 
 /**
  * Checks whether the UI is running inside a Tauri v2 Desktop/Mobile webview.
  */
 export function isTauriEnvironment(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  return isTauriRuntime();
 }
 
 function resolveDefaultGatewayUrl(): string {
@@ -30,7 +30,10 @@ export function createTransportBackend(defaultUrl?: string): WsBridgeTransport {
   let savedUrl: string | null = null;
   if (typeof localStorage !== "undefined") {
     try {
-      savedUrl = localStorage.getItem("terminvox_gateway_url");
+      const candidate = localStorage.getItem("terminvox_gateway_url");
+      if (candidate) {
+        savedUrl = normalizeGatewayUrl(candidate);
+      }
     } catch {
       savedUrl = null;
     }

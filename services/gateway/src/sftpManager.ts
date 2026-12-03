@@ -9,7 +9,9 @@ import type { SftpEntry, TerminalServerEvent } from "@terminvox/transport";
 import { execSshCommand, type SshManager } from "./sshManager.js";
 
 const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_LOCAL_ENTRIES = 5_000;
 const STAT_CONCURRENCY = 32;
+const PROGRESS_THROTTLE_MS = 150;
 
 function toOctal(mode: number): string {
   return "0" + (mode & 0o777).toString(8).padStart(3, "0");
@@ -25,6 +27,13 @@ function assertValidRemotePath(p: unknown, label = "remotePath"): string {
     throw new Error(`Некорректный путь SFTP (${label})`);
   }
   return p;
+}
+
+function assertValidLocalPath(p: unknown, label = "localPath"): string {
+  if (typeof p !== "string" || !p.trim() || p.length > 4096 || p.includes("\0")) {
+    throw new Error(`Некорректный локальный путь (${label})`);
+  }
+  return path.resolve(p);
 }
 
 export class SftpManager {
@@ -46,14 +55,21 @@ export class SftpManager {
       throw new Error(`Active SSH session not found: ${sessionId}`);
     }
 
-    const promise = new Promise<SFTPWrapper>((resolve, reject) => {
+    const promise: Promise<SFTPWrapper> = new Promise<SFTPWrapper>((resolve, reject) => {
       session.client.sftp((err, sftp) => {
         if (err) {
-          this.sftpCache.delete(sessionId);
+          if (this.sftpCache.get(sessionId) === promise) {
+            this.sftpCache.delete(sessionId);
+          }
           reject(err);
         } else {
-          sftp.on("close", () => this.sftpCache.delete(sessionId));
-          sftp.on("error", () => this.sftpCache.delete(sessionId));
+          const evict = () => {
+            if (this.sftpCache.get(sessionId) === promise) {
+              this.sftpCache.delete(sessionId);
+            }
+          };
+          sftp.on("close", evict);
+          sftp.on("error", evict);
           resolve(sftp);
         }
       });
@@ -161,6 +177,9 @@ export class SftpManager {
     encoding: "utf8" | "base64" = "utf8"
   ): Promise<void> {
     const safePath = assertValidRemotePath(remotePath);
+    if (typeof content !== "string") {
+      throw new Error("Содержимое файла должно быть строкой");
+    }
     if (encoding !== "utf8" && encoding !== "base64") {
       throw new Error(`Неподдерживаемая кодировка записи: ${String(encoding)}`);
     }
@@ -178,24 +197,24 @@ export class SftpManager {
 
     const session = this.sshManager.getSession(sessionId);
     if (!session) throw new Error("SSH session not found");
-    // Unpredictable temp filename + 0600 mode prevents /tmp symlink/race attacks
+    // Unpredictable temp filename + 0600 mode prevents /tmp symlink/race attacks;
+    // sudo tee preserves target root ownership & mode instead of transferring ownership to non-root user.
     const tmpPath = `/tmp/.tvx-${crypto.randomBytes(12).toString("hex")}`;
     const sftp = await this.getSftp(sessionId);
-    await new Promise<void>((resolve, reject) => {
-      const ws = sftp.createWriteStream(tmpPath, { mode: 0o600 });
-      ws.on("error", reject);
-      ws.on("close", () => resolve());
-      ws.end(buf);
-    });
-    const escapedTarget = safePath.replace(/'/g, "'\\''");
     try {
-      const res = await execSshCommand(session.client, `sudo mv '${tmpPath}' '${escapedTarget}'`);
+      await new Promise<void>((resolve, reject) => {
+        const ws = sftp.createWriteStream(tmpPath, { mode: 0o600 });
+        ws.on("error", reject);
+        ws.on("close", () => resolve());
+        ws.end(buf);
+      });
+      const escapedTarget = safePath.replace(/'/g, "'\\''");
+      const res = await execSshCommand(session.client, `sudo -n tee -- '${escapedTarget}' < '${tmpPath}' >/dev/null`);
       if (res.exitCode !== 0) {
-        throw new Error(res.stderr || `sudo mv failed with code ${res.exitCode}`);
+        throw new Error(res.stderr || `sudo tee failed with code ${res.exitCode}`);
       }
-    } catch (err) {
-      await execSshCommand(session.client, `rm -f '${tmpPath}'`).catch(() => {});
-      throw err;
+    } finally {
+      await execSshCommand(session.client, `rm -f -- '${tmpPath}'`).catch(() => {});
     }
   }
 
@@ -254,57 +273,65 @@ export class SftpManager {
     });
   }
 
-  async uploadLocal(sessionId: string, localPath: string, remotePath: string): Promise<{ bytes: number }> {
-    const safeRemote = assertValidRemotePath(remotePath);
-    const sftp = await this.getSftp(sessionId);
-    const stat = await fsp.stat(localPath);
+  private trackTransfer(
+    sessionId: string,
+    fileName: string,
+    totalBytes: number,
+    rs: NodeJS.ReadableStream,
+    ws: NodeJS.WritableStream
+  ): Promise<{ bytes: number }> {
     const transferId = `tx_${crypto.randomBytes(6).toString("hex")}`;
-    const fileName = path.basename(localPath);
     let bytesSent = 0;
+    let lastEmitAt = 0;
 
-    const rs = fs.createReadStream(localPath);
-    const ws = sftp.createWriteStream(safeRemote);
     rs.on("data", (chunk: string | Buffer) => {
       bytesSent += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
-      this.emit({ type: "transfer", transferId, fileName, bytesSent, totalBytes: stat.size, status: "running" });
+      const now = Date.now();
+      if (now - lastEmitAt >= PROGRESS_THROTTLE_MS) {
+        lastEmitAt = now;
+        this.emit({ type: "transfer", sessionId, transferId, fileName, bytesSent, totalBytes, status: "running" });
+      }
     });
 
-    try {
-      await pipeline(rs, ws);
-      this.emit({ type: "transfer", transferId, fileName, bytesSent: stat.size, totalBytes: stat.size, status: "done" });
-      return { bytes: stat.size };
-    } catch (err) {
-      this.emit({ type: "transfer", transferId, fileName, bytesSent, totalBytes: stat.size, status: "error" });
-      throw err;
+    return pipeline(rs, ws).then(
+      () => {
+        this.emit({ type: "transfer", sessionId, transferId, fileName, bytesSent: totalBytes, totalBytes, status: "done" });
+        return { bytes: totalBytes };
+      },
+      (err) => {
+        this.emit({ type: "transfer", sessionId, transferId, fileName, bytesSent, totalBytes, status: "error" });
+        throw err;
+      }
+    );
+  }
+
+  async uploadLocal(sessionId: string, localPath: string, remotePath: string): Promise<{ bytes: number }> {
+    const safeLocal = assertValidLocalPath(localPath);
+    const safeRemote = assertValidRemotePath(remotePath);
+    const sftp = await this.getSftp(sessionId);
+    const stat = await fsp.stat(safeLocal);
+    if (!stat.isFile()) {
+      throw new Error("Можно загружать только обычные файлы");
     }
+    const rs = fs.createReadStream(safeLocal);
+    const ws = sftp.createWriteStream(safeRemote);
+    return await this.trackTransfer(sessionId, path.basename(safeLocal), stat.size, rs, ws);
   }
 
   async downloadLocal(sessionId: string, remotePath: string, localPath: string): Promise<{ bytes: number }> {
     const safeRemote = assertValidRemotePath(remotePath);
+    const safeLocal = assertValidLocalPath(localPath);
     const sftp = await this.getSftp(sessionId);
-    const stat = await new Promise<{ size: number }>((resolve, reject) => {
+    const stat = await new Promise<{ size: number; mode: number }>((resolve, reject) => {
       sftp.stat(safeRemote, (err, st) => (err ? reject(err) : resolve(st)));
     });
-    const transferId = `tx_${crypto.randomBytes(6).toString("hex")}`;
-    const fileName = path.basename(safeRemote);
-    let bytesSent = 0;
-
-    await fsp.mkdir(path.dirname(localPath), { recursive: true });
-    const rs = sftp.createReadStream(safeRemote);
-    const ws = fs.createWriteStream(localPath);
-    rs.on("data", (chunk: string | Buffer) => {
-      bytesSent += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
-      this.emit({ type: "transfer", transferId, fileName, bytesSent, totalBytes: stat.size, status: "running" });
-    });
-
-    try {
-      await pipeline(rs, ws);
-      this.emit({ type: "transfer", transferId, fileName, bytesSent: stat.size, totalBytes: stat.size, status: "done" });
-      return { bytes: stat.size };
-    } catch (err) {
-      this.emit({ type: "transfer", transferId, fileName, bytesSent, totalBytes: stat.size, status: "error" });
-      throw err;
+    if ((stat.mode & 0o170000) === 0o040000) {
+      throw new Error("Нельзя скачать директорию как файл");
     }
+    await fsp.mkdir(path.dirname(safeLocal), { recursive: true });
+    const rs = sftp.createReadStream(safeRemote);
+    const ws = fs.createWriteStream(safeLocal);
+    return await this.trackTransfer(sessionId, path.posix.basename(safeRemote), stat.size, rs, ws);
   }
 
   async transferRemoteToRemote(
@@ -319,30 +346,14 @@ export class SftpManager {
     const stat = await new Promise<{ size: number }>((resolve, reject) => {
       srcSftp.stat(safeSrc, (err, st) => (err ? reject(err) : resolve(st)));
     });
-    const transferId = `tx_${crypto.randomBytes(6).toString("hex")}`;
-    const fileName = path.posix.basename(safeSrc);
-    let bytesSent = 0;
-
     const rs = srcSftp.createReadStream(safeSrc);
     const ws = dstSftp.createWriteStream(safeDst);
-    rs.on("data", (chunk: string | Buffer) => {
-      bytesSent += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
-      this.emit({ type: "transfer", transferId, fileName, bytesSent, totalBytes: stat.size, status: "running" });
-    });
-
-    try {
-      await pipeline(rs, ws);
-      this.emit({ type: "transfer", transferId, fileName, bytesSent: stat.size, totalBytes: stat.size, status: "done" });
-      return { bytes: stat.size };
-    } catch (err) {
-      this.emit({ type: "transfer", transferId, fileName, bytesSent, totalBytes: stat.size, status: "error" });
-      throw err;
-    }
+    return await this.trackTransfer(srcSessionId, path.posix.basename(safeSrc), stat.size, rs, ws);
   }
 
   async listLocal(localPath?: string): Promise<{ path: string; entries: SftpEntry[] }> {
     const target = localPath ? path.resolve(localPath) : os.homedir();
-    const dirents = await fsp.readdir(target, { withFileTypes: true });
+    const dirents = (await fsp.readdir(target, { withFileTypes: true })).slice(0, MAX_LOCAL_ENTRIES);
     const entries: SftpEntry[] = [];
 
     // Batched parallel stat calls reduce latency on large local directories
@@ -356,9 +367,9 @@ export class SftpManager {
             return {
               name: d.name,
               path: full,
-              isDirectory: d.isDirectory(),
+              isDirectory: st.isDirectory(),
               isSymlink: d.isSymbolicLink(),
-              size: st.size,
+              size: st.isDirectory() ? 0 : st.size,
               mode: st.mode,
               modeOctal: toOctal(st.mode),
               uid: st.uid,

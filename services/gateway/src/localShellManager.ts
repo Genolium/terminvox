@@ -11,10 +11,27 @@ interface LocalSession {
   lineBuffer: string;
   isWindowsShell: boolean;
   isPowershell: boolean;
+  pendingCr: boolean;
 }
 
 const ALLOWED_SHELLS = new Set(["auto", "pwsh", "powershell", "cmd", "wsl", "bash", "zsh"]);
 const MAX_LINE_BUFFER_CHARS = 65_536;
+
+function stripControlChars(raw: string): string {
+  return raw.replace(/[\x00-\x1f\x7f\x80-\x9f]/g, "");
+}
+
+function buildSafeChildEnv(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (typeof v !== "string") continue;
+    // Avoid leaking gateway service secrets into child shell environment
+    if (k.startsWith("TERMINVOX_") || k === "GITHUB_TOKEN" || k === "API_KEY") continue;
+    out[k] = v;
+  }
+  out.TERM = "xterm-256color";
+  return out;
+}
 
 export class LocalShellManager {
   private sessions = new Map<string, LocalSession>();
@@ -75,7 +92,7 @@ export class LocalShellManager {
 
     const proc = spawn(bin, args, {
       cwd,
-      env: { ...process.env, TERM: "xterm-256color" },
+      env: buildSafeChildEnv(),
       windowsHide: true,
     });
 
@@ -85,6 +102,7 @@ export class LocalShellManager {
       lineBuffer: "",
       isWindowsShell: isWin,
       isPowershell,
+      pendingCr: false,
     };
     this.sessions.set(req.sessionId, session);
 
@@ -107,7 +125,9 @@ export class LocalShellManager {
 
     proc.on("error", (err) => {
       if (this.sessions.get(req.sessionId) !== session) return;
+      this.sessions.delete(req.sessionId);
       this.emit({ type: "error", sessionId: req.sessionId, message: err.message });
+      this.emit({ type: "exit", sessionId: req.sessionId, code: -1 });
     });
 
     proc.on("close", (code) => {
@@ -121,10 +141,11 @@ export class LocalShellManager {
     });
 
     const label = isWin ? `${bin} (Local)` : `${bin}`;
-    const cwdUri = cwd.replace(/\\/g, "/");
+    const safeCwd = stripControlChars(cwd);
+    const cwdUri = safeCwd.replace(/\\/g, "/");
     const banner =
-      `\x1b[38;5;75m● Terminvox Local Shell\x1b[0m · ${label}\r\n` +
-      `\x1b[90mНачальная директория:\x1b[0m \x1b[36m${cwd}\x1b[0m\r\n` +
+      `\x1b[1;92m● Terminvox Local Shell\x1b[0m \x1b[90m·\x1b[0m \x1b[1;96m${stripControlChars(label)}\x1b[0m\r\n` +
+      `\x1b[90mНачальная директория:\x1b[0m \x1b[1;94m${safeCwd}\x1b[0m\r\n` +
       `\x1b]7;file://localhost/${encodeURI(cwdUri)}\x07`;
     this.emit({
       type: "data",
@@ -159,29 +180,53 @@ export class LocalShellManager {
       return true;
     }
 
-    for (const ch of data) {
-      if (ch === "\r" || ch === "\n") {
+    // Strip terminal escape sequences (arrows, function keys) so pipe-mode lineBuffer stays clean
+    const stripped = data.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1bO[ -~]?/g, "");
+    const chars = Array.from(stripped);
+
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i];
+      if (ch === "\r") {
+        s.pendingCr = true;
+        const line = s.lineBuffer;
+        s.lineBuffer = "";
+        this.emit({ type: "data", sessionId, data: "\r\n" });
+        if (!s.proc.killed && s.proc.stdin.writable) s.proc.stdin.write(line + "\n");
+      } else if (ch === "\n") {
+        if (s.pendingCr) {
+          s.pendingCr = false;
+          continue;
+        }
         const line = s.lineBuffer;
         s.lineBuffer = "";
         this.emit({ type: "data", sessionId, data: "\r\n" });
         if (!s.proc.killed && s.proc.stdin.writable) s.proc.stdin.write(line + "\n");
       } else if (ch === "\x7f" || ch === "\b") {
-        if (s.lineBuffer.length > 0) {
-          s.lineBuffer = s.lineBuffer.slice(0, -1);
+        s.pendingCr = false;
+        const bufChars = Array.from(s.lineBuffer);
+        if (bufChars.length > 0) {
+          bufChars.pop();
+          s.lineBuffer = bufChars.join("");
           this.emit({ type: "data", sessionId, data: "\b \b" });
         }
       } else if (ch === "\x15") {
-        if (s.lineBuffer.length > 0) {
-          this.emit({ type: "data", sessionId, data: "\b \b".repeat(s.lineBuffer.length) });
+        s.pendingCr = false;
+        const len = Array.from(s.lineBuffer).length;
+        if (len > 0) {
+          this.emit({ type: "data", sessionId, data: "\b \b".repeat(len) });
           s.lineBuffer = "";
         }
       } else if (ch === "\x03") {
+        s.pendingCr = false;
         s.lineBuffer = "";
         this.emit({ type: "data", sessionId, data: "^C\r\n" });
         if (!s.proc.killed && s.proc.stdin.writable) s.proc.stdin.write("\n");
       } else if (ch >= " " && s.lineBuffer.length < MAX_LINE_BUFFER_CHARS) {
+        s.pendingCr = false;
         s.lineBuffer += ch;
         this.emit({ type: "data", sessionId, data: ch });
+      } else {
+        s.pendingCr = false;
       }
     }
     return true;
@@ -190,8 +235,12 @@ export class LocalShellManager {
   close(sessionId: string): boolean {
     const s = this.sessions.get(sessionId);
     if (!s) return false;
-    s.proc.kill();
     this.sessions.delete(sessionId);
+    try {
+      s.proc.kill();
+    } catch {
+      // Ignore
+    }
     return true;
   }
 

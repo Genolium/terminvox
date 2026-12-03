@@ -1,4 +1,4 @@
-# Справочник модулей Terminvox (`v2.3.0`)
+# Справочник модулей Terminvox (`v2.4.0`)
 
 Документ описывает архитектуру, публичные интерфейсы, инварианты конкурентности и проверки каждого рабочего пространства (workspace) монорепозитория Terminvox.
 
@@ -21,18 +21,20 @@
 
 ### Экспортируемые подсистемы (`src/index.ts`)
 - **`crypto/e2ee.ts`**:
-  - `deriveMasterKey(password, salt, costN)` — KDF `Scrypt` (в браузере/рантайме с принудительной очисткой парольного буфера в `finally`).
-  - `encryptPayload(key, plaintext, aad)` / `decryptPayload(key, blob, aad)` — `XChaCha20-Poly1305` (24-байтный случайный nonce, привязка контекста `AAD`, затирание буферов через `zeroizeBytes`).
-  - `generateTeamKeypair()`, `wrapVaultKeyForMember()`, `unwrapVaultKeyForMember()`, `signEnvelopeDigest()`, `verifyEnvelopeDigest()` — командный обмен ключами через `X25519 + HKDF-SHA256` и подписи `Ed25519`.
+  - `deriveMasterKey()` и неблокирующий `deriveMasterKeyAsync()` — KDF `Scrypt` (в браузере/рантайме с принудительной очисткой парольного буфера в `finally`).
+  - `encryptPayload(key, plaintext, aad)` / `decryptPayload(key, blob, aad, schema?)` — `XChaCha20-Poly1305` (24-байтный случайный nonce, привязка контекста `AAD`, затирание буферов через `zeroizeBytes`).
+  - `generateTeamKeypair()`, `wrapVaultKeyForMember()` (v2 KEM с привязкой `ephemeralPub || recipientPub`), `unwrapVaultKeyForMember()`, `signEnvelopeDigest()`, `verifyEnvelopeDigest()` — командный обмен ключами через `X25519 + HKDF-SHA256` и подписи `Ed25519`.
   - `randomUuid()` — безопасный генератор UUID v4: использует `crypto.randomUUID()` или `randomBytes(16)` (`crypto.getRandomValues`) на незащищённых `http://<IP>` адресах.
 - **`models/vault.ts`**:
-  - Zod v4 схемы всех сущностей (`VaultSchema`, `HostConfigSchema`, `HostGroupSchema`, `IdentityRecordSchema`, `SshKeyRecordSchema`, `KnownHostRecordSchema`, `PortForwardRuleSchema`, `SnippetRecordSchema`, `WorkspacePresetSchema`, `TerminalThemeSchema`, `VaultSnapshotSchema`) с жёсткими лимитами массивов/строк.
-  - `parseSafeJson(raw, schema?)` — JSON-парсер с reviver-фильтром ключей `__proto__`, `constructor`, `prototype`.
+  - Zod v4 схемы всех сущностей (`VaultSchema`, `HostConfigSchema`, `HostGroupSchema`, `IdentityRecordSchema`, `SshKeyRecordSchema`, `KnownHostRecordSchema`, `PortForwardRuleSchema`, `SnippetRecordSchema`, `WorkspacePresetSchema`, `TerminalThemeSchema`, `VaultSnapshotSchema`) с лимитами массивов/строк и проверкой управляющих символов.
+  - `parseSafeJson(raw, schema?, maxBytes?)` — JSON-парсер с reviver-фильтром ключей `__proto__`, `constructor`, `prototype`.
 - **`vault/inheritance.ts`**:
-  - `resolveEffectiveHostConfig()` — каскадное разрешение настроек от корневой группы к дочерней и к хосту/идентификатору/ключу с защитой от циклов и пропуском удалённых (`deleted: true`) записей.
+  - `resolveEffectiveHostConfig()` — каскадное разрешение настроек от корневой группы к дочерней и к хосту/идентификатору/ключу с защитой от циклов (`jumpHostId === host.id`), изоляцией по `vaultId` и пропуском удалённых (`deleted: true`) записей.
 - **`sync/crdt.ts`**:
-  - `parseHlc()`, `compareHlc()`, `tickHlc()` — Hybrid Logical Clock с ограничением дрейфа часов в будущее (`MAX_FUTURE_DRIFT_MS = 5 мин`) и нормализацией некорректных значений.
-  - `mergeVaultSnapshots()` — детерминированное LWW-слияние записей, пользовательских тем и дедуплицированной истории команд (`commandHistory`, до 300 записей).
+  - `parseHlc()`, `compareHlc()`, `tickHlc()`, `clampRemoteHlc()`, `pruneTombstones()` — Hybrid Logical Clock с ограничением дрейфа часов в будущее (`MAX_FUTURE_DRIFT_MS = 5 мин`), санитизацией `nodeId` и очисткой устаревших tombstones.
+  - `mergeVaultSnapshots()` — строго коммутативное детерминированное LWW-слияние записей, пользовательских тем и истории команд (`commandHistory`, до 300 записей).
+- **`terminal/syntaxHighlighter.ts`**:
+  - `TerminalSyntaxHighlighter` и `highlightTerminalLine()` — потоковый конечный автомат `O(N)` VT/ANSI-парсер (`GROUND`, `ESC`, `CSI`, `OSC`, `DCS_STR`), темозависимая 16-цветная подсветка промптов, команд, `ls -la`, логов, `diff`, JSON, systemd и docker без 256/24-bit цветов и без искажения интерактивного вывода/alt-screen.
 - **`themes/terminvoxThemes.ts`**:
   - `TERMINVOX_THEMES` (63 встроенные темы) и `TERMINVOX_THEMES_MAP` для поиска по ID за `O(1)`, плюс парсер `.itermcolors` XML (`parseItermColorsXml`, лимит 512 КБ).
 - **`importers/sshConfig.ts`** и **`snippets/template.ts`**:
@@ -80,15 +82,10 @@
 
 ## 5. `@terminvox/desktop` (`apps/desktop/src/`)
 
-- **`store/useTerminvoxStore.ts`**: центральный Zustand-стор с жизненным циклом `booting -> onboarding | locked -> ready`, монотонным счётчиком изменений `localChangeSeq` / `lastSyncedChangeSeq` и проверками `lifecycle === "ready" && masterKey === currentKey` на каждом этапе `syncNow()` (исключает гонку с `lockVault()`), автосинхронизацией (`1.5s` debounce / `30s` polling / фокус), автоблокировкой по таймеру простоя и изоляцией `bootstrap()`.
-- **Интерфейс**: `React.lazy` разделение модулей + `WorkspaceErrorBoundary` (`App.tsx`), троттлинг таймера автоблокировки (`5s`), мобильная адаптация (`useIsMobile.ts`, нижний таб-бар, карточки, `TouchTerminalBar.tsx`), движок тем (`themeEngine.ts` + 63 темы), `TerminalWorkspace.tsx` (WebGL2 xterm.js, курсорные подсказки команд, `.cast`, VoxPulse, VoxAI), `DualPaneSftpView.tsx` (нативный Tauri IPC + облачная загрузка/Blob-скачивание, `loadSeqRef` + `CodeMirror 6`), `SnippetsMultiExecView.tsx` (проверка `knownHosts` в MultiExec), `TunnelStudioView.tsx` (валидация портов `1..65535`, мемоизированные `Map`), `KeychainSecurityView.tsx` (локальный timestamp и HTTP clipboard fallback), `SettingsAccountModal.tsx` (кнопка «Проверить», статус шлюза, красное отображение ошибок входа, `parseSafeJson` + локальный экспорт бэкапов).
-
----
-
-## 6. Нативный контейнер `src-tauri` (`apps/desktop/src-tauri/src/lib.rs`)
-
+- **`store/useTerminvoxStore.ts`**: центральный Zustand-стор с жизненным циклом `booting -> onboarding | locked -> ready`, монотонным счётчиком изменений `localChangeSeq` / `lastSyncedChangeSeq`, сериализованной очередью `persistQueue`, чанковым кольцевым буфером вывода терминалов, отложенным сбросом паролей в `LiveSession` и автосинхронизацией/автоблокировкой.
+- **Интерфейс**: `React.lazy` разделение модулей + `WorkspaceErrorBoundary` (`App.tsx`), мобильная адаптация (`useIsMobile.ts`, `TouchTerminalBar.tsx` с sticky `Ctrl`/`Alt`, `^L`, `^R`, `Home`, `End`), движок тем (`themeEngine.ts` с WCAG AA `4.5`), `TerminalWorkspace.tsx` (rAF ResizeObserver, быстрая кнопка `Синтаксис`, RTT-пилюля, `Ctrl++/-/0` зум, `.cast`, VoxPulse, VoxAI), `DualPaneSftpView.tsx` (санитизация имён, лимит 15 МБ в браузере, кликабельные breadcrumbs, фильтр файлов, `CodeMirror 6` под тему приложения и визуальный `chmod` `rwx`), `SnippetsMultiExecView.tsx`, `TunnelStudioView.tsx`, `KeychainSecurityView.tsx` (`knownHosts` MitM + CRDT-отзыв) и `SettingsAccountModal.tsx` (включая настраиваемый VoxAI Endpoint URL).
 - **Desktop (Windows / macOS / Linux)**:
-  - Системный `portable-pty` с пограничной буферизацией неполных UTF-8 последовательностей, поколенческим трекингом `AtomicU64`, принудительным `killer.kill()` при перезаписи или событии `RunEvent::Exit`.
+  - Системный `portable-pty` с вынесенным неблокирующим `Arc<Mutex<Box<dyn Write + Send>>>` писателем, корректным потоковым UTF-8 декодированием, поколенческим трекингом `AtomicU64`, `RunEvent::Exit` очисткой и строгим CSP.
   - Нативная локальная ФС для SFTP (`list_local_fs`, `read_local_file_base64`, `write_local_file_base64`): снятие префикса `\\?\` (`strip_windows_verbatim_prefix`), ограничение `5000` записей и `7 МБ`, чтение через `File::take`, строгий `base64_decode` и юнит-тесты `cargo test`.
 - **Mobile (Android / iOS)**: условная компиляция заглушек локального PTY/FS без потери функциональности SSH, SFTP, туннелей и VoxSync; единый набор нативных иконок `>_` + волна и разрешённое подключение к локальным/LAN шлюзам (`usesCleartextTraffic` / ATS); постоянный релизный keystore Android в GitHub Secrets и монотонный `versionCode`.
 

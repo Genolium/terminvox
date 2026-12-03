@@ -8,6 +8,10 @@ on:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   prepare-release:
     runs-on: ubuntu-latest
@@ -43,6 +47,10 @@ jobs:
           VERSION=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG_NAME="${GITHUB_REF#refs/tags/}"
+            if [[ "${TAG_NAME}" != "v${VERSION}" ]]; then
+              echo "Tag ${TAG_NAME} does not match tauri.conf.json version v${VERSION}" >&2
+              exit 1
+            fi
           else
             TAG_NAME="v${VERSION}"
           fi
@@ -174,10 +182,12 @@ jobs:
 
             const p = "src-tauri/gen/android/app/src/main/AndroidManifest.xml";
             let xml = fs.readFileSync(p, "utf8");
-            if (!xml.includes("usesCleartextTraffic")) {
+            if (/android:usesCleartextTraffic="[^"]*"/.test(xml)) {
+              xml = xml.replace(/android:usesCleartextTraffic="[^"]*"/, "android:usesCleartextTraffic=\"true\"");
+            } else {
               xml = xml.replace("<application", "<application android:usesCleartextTraffic=\"true\"");
-              fs.writeFileSync(p, xml);
             }
+            fs.writeFileSync(p, xml);
           '
       - name: Build Android APK & AAB
         working-directory: apps/desktop
@@ -195,21 +205,26 @@ jobs:
         run: |
           set -euo pipefail
           KEYSTORE="${RUNNER_TEMP}/terminvox-release.jks"
+          trap 'rm -f "${KEYSTORE}"' EXIT
           ALIAS="${ANDROID_KEY_ALIAS:-terminvox}"
-          STOREPASS="${ANDROID_KEYSTORE_PASS:-terminvox-release-key}"
+          STOREPASS="${ANDROID_KEYSTORE_PASS:-}"
           KEYPASS="${ANDROID_KEY_PASS:-$STOREPASS}"
 
-          if [[ -z "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
-            echo "ERROR: ANDROID_KEYSTORE_BASE64 secret is missing; refusing to sign release APK with an ephemeral key that breaks updates." >&2
+          if [[ -z "${ANDROID_KEYSTORE_BASE64:-}" || -z "${STOREPASS}" ]]; then
+            echo "ERROR: ANDROID_KEYSTORE_BASE64 or ANDROID_KEYSTORE_PASS secret is missing." >&2
             exit 1
           fi
           printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE}"
+          chmod 600 "${KEYSTORE}"
 
           BUILD_TOOLS_DIR=$(ls -d "${ANDROID_HOME}/build-tools"/* | sort -V | tail -n 1)
           ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
           APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
 
-          RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | head -n 1)
+          RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk/universal/release -type f -name "*.apk" | head -n 1)
+          if [[ -z "${RAW_APK}" ]]; then
+            RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | sort | head -n 1)
+          fi
           if [[ -z "${RAW_APK}" ]]; then
             echo "No APK found" >&2
             exit 1

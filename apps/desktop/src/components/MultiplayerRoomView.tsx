@@ -2,17 +2,19 @@ import { useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { Button, Glass } from "glisse";
-import { getThemeById } from "@terminvox/core";
+import { getThemeById, TerminalSyntaxHighlighter } from "@terminvox/core";
 import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
 
 export function MultiplayerRoomView({ roomId }: { roomId: string }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const highlighterRef = useRef<TerminalSyntaxHighlighter | null>(null);
   const leaveMultiplayerRoom = useTerminvoxStore((s) => s.leaveMultiplayerRoom);
   const defaultThemeId = useTerminvoxStore((s) => s.snapshot.defaultThemeId);
   const customThemes = useTerminvoxStore((s) => s.snapshot.customThemes);
   const terminalFontSize = useTerminvoxStore((s) => s.terminalFontSize);
+  const terminalSyntaxHighlight = useTerminvoxStore((s) => s.terminalSyntaxHighlight);
   const [mode, setMode] = useState<"read-only" | "read-write">("read-only");
 
   useEffect(() => {
@@ -32,13 +34,18 @@ export function MultiplayerRoomView({ roomId }: { roomId: string }) {
     termRef.current = term;
     fitRef.current = fit;
 
+    const highlighter = new TerminalSyntaxHighlighter({
+      enabled: useTerminvoxStore.getState().terminalSyntaxHighlight,
+    });
+    highlighterRef.current = highlighter;
+
     let currentMode: "read-only" | "read-write" = "read-only";
     const unsub = backend.onEvent((ev) => {
       if (ev.type === "multiplayer-meta" && ev.roomId === roomId) {
         currentMode = ev.mode;
         setMode(ev.mode);
       } else if (ev.type === "multiplayer-data" && ev.roomId === roomId) {
-        term.write(ev.data);
+        term.write(highlighter.processChunk(ev.data, term.buffer.active.type === "alternate"));
       }
     });
 
@@ -49,24 +56,38 @@ export function MultiplayerRoomView({ roomId }: { roomId: string }) {
       }
     });
 
+    let resizeRaf: number | null = null;
     const obs = new ResizeObserver(() => {
-      try {
-        fit.fit();
-      } catch {
-        // Ignore
-      }
+      if (el.clientWidth === 0 || el.clientHeight === 0) return;
+      if (resizeRaf !== null) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = null;
+        if (el.clientWidth === 0 || el.clientHeight === 0) return;
+        try {
+          fit.fit();
+        } catch {
+          // Ignore transient layout tick
+        }
+      });
     });
     obs.observe(el);
 
     return () => {
+      if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
       obs.disconnect();
       inputSub.dispose();
       unsub();
+      highlighter.reset();
+      highlighterRef.current = null;
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
     };
   }, [roomId]);
+
+  useEffect(() => {
+    highlighterRef.current?.setEnabled(terminalSyntaxHighlight);
+  }, [terminalSyntaxHighlight]);
 
   useEffect(() => {
     const term = termRef.current;

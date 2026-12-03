@@ -26,16 +26,20 @@ export function HostEditorModal() {
   const [keyId, setKeyId] = useState<string>("");
   const [jumpHostId, setJumpHostId] = useState<string>("");
   const [themeId, setThemeId] = useState<string>("");
+  const [tagsText, setTagsText] = useState("");
+  const [notes, setNotes] = useState("");
   const [environment, setEnvironment] = useState<EnvironmentKind>("dev");
   const [legacyKex, setLegacyKex] = useState(false);
   const [agentForwarding, setAgentForwarding] = useState(false);
   const [importText, setImportText] = useState("");
   const [importResult, setImportResult] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!hostModalOpen) return;
     setTab("host");
     setImportResult(null);
+    setSaveError(null);
     if (existing) {
       setLabel(existing.label);
       setAddress(existing.address);
@@ -47,6 +51,8 @@ export function HostEditorModal() {
       setKeyId(existing.keyId ?? "");
       setJumpHostId(existing.jumpHostId ?? "");
       setThemeId(existing.themeId ?? "");
+      setTagsText(existing.tags.join(", "));
+      setNotes(existing.notes ?? "");
       setEnvironment(existing.environment);
       setLegacyKex(existing.legacyKex);
       setAgentForwarding(existing.agentForwarding);
@@ -61,49 +67,73 @@ export function HostEditorModal() {
       setKeyId("");
       setJumpHostId("");
       setThemeId("");
+      setTagsText("");
+      setNotes("");
       setEnvironment("dev");
       setLegacyKex(false);
       setAgentForwarding(false);
     }
-  }, [hostModalOpen, existing]);
+  }, [hostModalOpen, existing?.id]);
 
   const handleSave = async () => {
-    if (!label.trim() || !address.trim()) return;
-    const saved = await upsertHost({
-      id: existing?.id,
-      label: label.trim(),
-      address: address.trim(),
-      port: Number.parseInt(port, 10) || 22,
-      username: username.trim() || undefined,
-      password: password || undefined,
-      identityId: identityId || undefined,
-      groupId: groupId || null,
-      keyId: keyId || undefined,
-      jumpHostId: jumpHostId || undefined,
-      themeId: themeId || undefined,
-      environment,
-      legacyKex,
-      agentForwarding,
-    });
-    closeHostModal();
-    if (!existing) {
-      await openHostSession(saved);
+    if (!label.trim() || !address.trim()) {
+      setSaveError("Укажите название и адрес хоста.");
+      return;
+    }
+    const rawPort = Number.parseInt(port, 10);
+    const clampedPort = Number.isFinite(rawPort) ? Math.min(65535, Math.max(1, rawPort)) : 22;
+    const tags = tagsText
+      .split(",")
+      .map((t) => t.trim())
+      .filter(Boolean)
+      .slice(0, 20);
+    setSaveError(null);
+    try {
+      const saved = await upsertHost({
+        id: existing?.id,
+        label: label.trim(),
+        address: address.trim(),
+        port: clampedPort,
+        username: username.trim() || undefined,
+        password: password || undefined,
+        identityId: identityId || undefined,
+        groupId: groupId || null,
+        keyId: keyId || undefined,
+        jumpHostId: jumpHostId || undefined,
+        themeId: themeId || undefined,
+        tags,
+        notes: notes.trim(),
+        environment,
+        legacyKex,
+        agentForwarding,
+      });
+      closeHostModal();
+      if (!existing) {
+        await openHostSession(saved);
+      }
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleImportText = async () => {
-    const drafts = importText.includes("[HKEY_") ? parsePuttyReg(importText) : parseOpenSshConfig(importText);
-    if (drafts.length === 0) {
-      setImportResult("Не найдено записей Host в формате OpenSSH config или PuTTY .reg");
-      return;
+    setSaveError(null);
+    try {
+      const drafts = importText.includes("[HKEY_") ? parsePuttyReg(importText) : parseOpenSshConfig(importText);
+      if (drafts.length === 0) {
+        setImportResult("Не найдено записей Host в формате OpenSSH config или PuTTY .reg");
+        return;
+      }
+      const { hosts, tunnels } = buildImportedEntities(drafts, snapshot.vaults[0].id, groupId || null);
+      await persistSnapshot({
+        ...snapshot,
+        hosts: [...hosts, ...snapshot.hosts],
+        tunnels: [...tunnels, ...snapshot.tunnels],
+      });
+      setImportResult(`Импортировано хостов: ${hosts.length}, туннелей: ${tunnels.length}`);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
     }
-    const { hosts, tunnels } = buildImportedEntities(drafts, snapshot.vaults[0].id, groupId || null);
-    await persistSnapshot({
-      ...snapshot,
-      hosts: [...hosts, ...snapshot.hosts],
-      tunnels: [...tunnels, ...snapshot.tunnels],
-    });
-    setImportResult(`Импортировано хостов: ${hosts.length}, туннелей: ${tunnels.length}`);
   };
 
   return (
@@ -121,8 +151,12 @@ export function HostEditorModal() {
               <Button
                 destructive
                 onClick={async () => {
-                  await deleteHost(existing.id);
-                  closeHostModal();
+                  try {
+                    await deleteHost(existing.id);
+                    closeHostModal();
+                  } catch (err) {
+                    setSaveError(err instanceof Error ? err.message : String(err));
+                  }
                 }}
               >
                 Удалить
@@ -255,10 +289,32 @@ export function HostEditorModal() {
               onValueChange={setThemeId}
               items={[
                 { value: "", label: "Наследовать / Глобальная" },
+                ...snapshot.customThemes.map((t) => ({ value: t.id, label: `${t.name} (iTerm)` })),
                 ...TERMINVOX_THEMES.map((t) => ({ value: t.id, label: t.name })),
               ]}
             />
           </div>
+          <div style={{ gridColumn: "1 / -1", display: "flex", flexDirection: "column", gap: 4 }}>
+            <label htmlFor="h-tags" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Теги (через запятую)</label>
+            <Input
+              id="h-tags"
+              value={tagsText}
+              onValueChange={setTagsText}
+              placeholder="k8s, eu-west, bastion"
+            />
+          </div>
+          <div style={{ gridColumn: "1 / -1", display: "flex", flexDirection: "column", gap: 4 }}>
+            <label htmlFor="h-notes" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Заметки</label>
+            <Input
+              id="h-notes"
+              value={notes}
+              onValueChange={setNotes}
+              placeholder="Назначение узла, график обслуживания..."
+            />
+          </div>
+          {saveError && (
+            <div style={{ gridColumn: "1 / -1", fontSize: 12.5, color: "var(--tvx-danger)" }}>{saveError}</div>
+          )}
           <div style={{ gridColumn: "1 / -1", display: "flex", justifyContent: "space-between", paddingTop: 6 }}>
             <span style={{ fontSize: 12.5 }}>Legacy KEX (Cisco/MikroTik sha1/cbc)</span>
             <Switch aria-label="Legacy KEX" checked={legacyKex} onCheckedChange={setLegacyKex} />

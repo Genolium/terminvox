@@ -2,6 +2,7 @@ import type {
   EncryptedBlob,
   HostConfig,
   PortForwardRule,
+  ProxyConfig,
   SshKeyAlgorithm,
   SyncEnvelope,
 } from "@terminvox/core";
@@ -15,11 +16,14 @@ export interface SshConnectRequest {
     password?: string;
     privateKeyPem?: string;
     passphrase?: string;
+    certificate?: string;
     legacyKex?: boolean;
     agentForwarding?: boolean;
     keepAliveSec?: number;
     expectedFingerprintSha256?: string;
     trustOnFirstUse?: boolean;
+    proxy?: ProxyConfig;
+    envVars?: Record<string, string>;
     jumpHost?: {
       address: string;
       port: number;
@@ -140,10 +144,12 @@ export type TerminalServerEvent =
   | { type: "data"; sessionId: string; data: string }
   | { type: "exit"; sessionId: string; code: number | null }
   | { type: "error"; sessionId: string; message: string; code?: string; fingerprintSha256?: string }
-  | { type: "transfer"; transferId: string; fileName: string; bytesSent: number; totalBytes: number; status: "running" | "done" | "error" }
+  | { type: "transfer"; sessionId?: string; transferId: string; fileName: string; bytesSent: number; totalBytes: number; status: "running" | "done" | "error" }
   | { type: "sync-update"; vaultId: string; revision: number }
   | { type: "multiplayer-meta"; roomId: string; mode: "read-only" | "read-write" }
-  | { type: "multiplayer-data"; roomId: string; data: string };
+  | { type: "multiplayer-data"; roomId: string; data: string }
+  | { type: "auth-ok" }
+  | { type: "auth-error"; message: string };
 
 export interface StoredVaultPayload {
   saltB64: string;

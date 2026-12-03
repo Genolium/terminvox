@@ -1,4 +1,4 @@
-# Архитектура и API Terminvox (`v2.3.3`)
+# Архитектура и API Terminvox (`v2.4.0`)
 
 ## 1. Общая гексагональная архитектура
 
@@ -55,7 +55,7 @@ Booting ──(найден vault.enc.json)────────────�
 ### Авторизация и аудит
 | Метод | Путь | Описание |
 |---|---|---|
-| `GET` / `HEAD` | `/api/health` | Статус шлюза, версия `2.3.3`, платформа, флаг `hostLocalDisabled`, `Cache-Control: no-store` |
+| `GET` / `HEAD` | `/api/health` | Статус шлюза, версия `2.4.0`, платформа, флаг `hostLocalDisabled`, флаг `authRequired`, `Cache-Control: no-store` |
 | `POST` | `/api/auth/register` | Регистрация (`email`, `password`, `displayName`, `deviceName`) с защитой от дублирующих гонок и rate limit |
 | `POST` | `/api/auth/login` | Вход (`email`, `password`) + rate limit 10 попыток/мин |
 | `GET` | `/api/auth/me` | Текущий профиль и список активных устройств (`Bearer`) |
@@ -85,7 +85,7 @@ Booting ──(найден vault.enc.json)────────────�
 
 ### WebSocket `/ws`
 Клиентские фреймы:
-- `{"type":"auth","token":"tvx_..."}` — авторизация сокета (без передачи токена в URL).
+- `{"type":"auth","token":"tvx_..."}` — авторизация сокета (без передачи токена в URL; сервер отвечает `{"type":"auth-ok"}` или закрывает сокет при отзыве сессии).
 - `{"type":"stdin","sessionId":"...","data":"..."}` — ввод в терминал (проверяет `sessionOwners`).
 - `{"type":"resize","sessionId":"...","cols":120,"rows":34}` — изменение PTY (`1..500 × 1..200`).
 - `{"type":"multiplayer-join","roomId":"vox_..."}` / `{"type":"multiplayer-stdin","roomId":"vox_...","data":"..."}` (ввод принимается только от подписанного участника при `mode: "read-write"`).

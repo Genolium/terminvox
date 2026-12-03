@@ -1,5 +1,8 @@
 import { z } from "zod";
 
+const NO_CONTROL_RE = /^[^\r\n\0]*$/;
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
 export const EnvironmentKindSchema = z.enum(["prod", "staging", "dev", "local"]);
 export type EnvironmentKind = z.infer<typeof EnvironmentKindSchema>;
 
@@ -8,10 +11,10 @@ export type ProtocolKind = z.infer<typeof ProtocolKindSchema>;
 
 export const ProxyConfigSchema = z.object({
   type: z.enum(["socks5", "socks4", "http"]),
-  host: z.string().min(1),
+  host: z.string().min(1).max(255).regex(NO_CONTROL_RE),
   port: z.number().int().min(1).max(65535),
-  username: z.string().optional(),
-  password: z.string().optional(),
+  username: z.string().max(128).regex(NO_CONTROL_RE).optional(),
+  password: z.string().max(512).optional(),
 });
 export type ProxyConfig = z.infer<typeof ProxyConfigSchema>;
 
@@ -56,83 +59,88 @@ export const SshKeyAlgorithmSchema = z.enum(["ed25519", "rsa", "ecdsa", "fido2"]
 export type SshKeyAlgorithm = z.infer<typeof SshKeyAlgorithmSchema>;
 
 export const SshKeyRecordSchema = z.object({
-  id: z.string().min(1),
-  vaultId: z.string().min(1),
-  label: z.string().min(1),
+  id: z.string().min(1).max(128),
+  vaultId: z.string().min(1).max(128),
+  label: z.string().min(1).max(256),
   algorithm: SshKeyAlgorithmSchema,
-  fingerprintSha256: z.string().min(1),
-  publicKey: z.string().min(1),
-  privateKeyPem: z.string().optional(),
-  certificate: z.string().optional(),
-  passphrase: z.string().optional(),
+  fingerprintSha256: z.string().min(1).max(256),
+  publicKey: z.string().min(1).max(32768),
+  privateKeyPem: z.string().max(65536).optional(),
+  certificate: z.string().max(65536).optional(),
+  passphrase: z.string().max(512).optional(),
   updatedAt: z.number().int().nonnegative(),
-  hlc: z.string().default("0:0:local"),
+  hlc: z.string().max(128).default("0:0:local"),
   deleted: z.boolean().optional(),
 });
 export type SshKeyRecord = z.infer<typeof SshKeyRecordSchema>;
 
 export const HostGroupSchema = z.object({
-  id: z.string().min(1),
-  vaultId: z.string().min(1),
-  parentId: z.string().nullable().default(null),
-  name: z.string().min(1),
-  username: z.string().optional(),
-  identityId: z.string().optional(),
-  keyId: z.string().optional(),
-  jumpHostId: z.string().optional(),
+  id: z.string().min(1).max(128),
+  vaultId: z.string().min(1).max(128),
+  parentId: z.string().max(128).nullable().default(null),
+  name: z.string().min(1).max(256),
+  username: z.string().max(128).regex(NO_CONTROL_RE).optional(),
+  identityId: z.string().max(128).optional(),
+  keyId: z.string().max(128).optional(),
+  jumpHostId: z.string().max(128).optional(),
   proxy: ProxyConfigSchema.optional(),
   themeId: z.string().max(128).optional(),
-  envVars: z.record(z.string().max(128), z.string().max(4096)).optional(),
+  envVars: z.record(z.string().min(1).max(128).regex(ENV_KEY_RE), z.string().max(4096)).optional(),
   startupSnippetId: z.string().max(128).optional(),
   updatedAt: z.number().int().nonnegative(),
-  hlc: z.string().default("0:0:local"),
+  hlc: z.string().max(128).default("0:0:local"),
   deleted: z.boolean().optional(),
 });
 export type HostGroup = z.infer<typeof HostGroupSchema>;
 
-export const HostConfigSchema = z.object({
-  id: z.string().min(1),
-  vaultId: z.string().min(1),
-  groupId: z.string().nullable().default(null),
-  label: z.string().min(1),
-  address: z.string().min(1),
-  port: z.number().int().min(1).max(65535).default(22),
-  protocol: ProtocolKindSchema.default("ssh"),
-  environment: EnvironmentKindSchema.default("dev"),
-  osHint: z.string().optional(),
-  tags: z.array(z.string()).default([]),
-  notes: z.string().default(""),
-  username: z.string().optional(),
-  password: z.string().optional(),
-  identityId: z.string().optional(),
-  keyId: z.string().optional(),
-  jumpHostId: z.string().optional(),
-  proxy: ProxyConfigSchema.optional(),
-  themeId: z.string().max(128).optional(),
-  envVars: z.record(z.string().max(128), z.string().max(4096)).optional(),
-  startupSnippetId: z.string().max(128).optional(),
-  legacyKex: z.boolean().default(false),
-  agentForwarding: z.boolean().default(false),
-  keepAliveSec: z.number().int().nonnegative().default(15),
-  serial: SerialConfigSchema.optional(),
-  lastConnectedAt: z.number().int().nonnegative().optional(),
-  updatedAt: z.number().int().nonnegative(),
-  hlc: z.string().default("0:0:local"),
-  deleted: z.boolean().optional(),
-});
+export const HostConfigSchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    vaultId: z.string().min(1).max(128),
+    groupId: z.string().max(128).nullable().default(null),
+    label: z.string().min(1).max(256),
+    address: z.string().min(1).max(255).regex(NO_CONTROL_RE),
+    port: z.number().int().min(0).max(65535).default(22),
+    protocol: ProtocolKindSchema.default("ssh"),
+    environment: EnvironmentKindSchema.default("dev"),
+    osHint: z.string().max(256).optional(),
+    tags: z.array(z.string().max(64)).max(64).default([]),
+    notes: z.string().max(16384).default(""),
+    username: z.string().max(128).regex(NO_CONTROL_RE).optional(),
+    password: z.string().max(1024).optional(),
+    identityId: z.string().max(128).optional(),
+    keyId: z.string().max(128).optional(),
+    jumpHostId: z.string().max(128).optional(),
+    proxy: ProxyConfigSchema.optional(),
+    themeId: z.string().max(128).optional(),
+    envVars: z.record(z.string().min(1).max(128).regex(ENV_KEY_RE), z.string().max(4096)).optional(),
+    startupSnippetId: z.string().max(128).optional(),
+    legacyKex: z.boolean().default(false),
+    agentForwarding: z.boolean().default(false),
+    keepAliveSec: z.number().int().min(0).max(3600).default(15),
+    serial: SerialConfigSchema.optional(),
+    lastConnectedAt: z.number().int().nonnegative().optional(),
+    updatedAt: z.number().int().nonnegative(),
+    hlc: z.string().max(128).default("0:0:local"),
+    deleted: z.boolean().optional(),
+  })
+  .refine((h) => h.protocol === "local" || h.protocol === "serial" || h.port >= 1, {
+    message: "Network hosts require port 1-65535",
+    path: ["port"],
+  });
 export type HostConfig = z.infer<typeof HostConfigSchema>;
 
 export const KnownHostRecordSchema = z.object({
-  id: z.string().min(1),
-  host: z.string().min(1),
+  id: z.string().min(1).max(128),
+  host: z.string().min(1).max(255).regex(NO_CONTROL_RE),
   port: z.number().int().min(1).max(65535).default(22),
-  keyType: z.string().min(1),
-  fingerprintSha256: z.string().min(1),
-  publicKeyBase64: z.string().default(""),
+  keyType: z.string().min(1).max(64),
+  fingerprintSha256: z.string().min(1).max(256),
+  publicKeyBase64: z.string().max(32768).default(""),
   firstSeenAt: z.number().int().nonnegative(),
   lastSeenAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
-  hlc: z.string().default("0:0:local"),
+  hlc: z.string().max(128).default("0:0:local"),
   deleted: z.boolean().optional(),
 });
 export type KnownHostRecord = z.infer<typeof KnownHostRecordSchema>;
@@ -140,32 +148,37 @@ export type KnownHostRecord = z.infer<typeof KnownHostRecordSchema>;
 export const TunnelDirectionSchema = z.enum(["local", "remote", "dynamic"]);
 export type TunnelDirection = z.infer<typeof TunnelDirectionSchema>;
 
-export const PortForwardRuleSchema = z.object({
-  id: z.string().min(1),
-  vaultId: z.string().min(1),
-  label: z.string().min(1),
-  hostId: z.string().min(1),
-  direction: TunnelDirectionSchema,
-  bindAddress: z.string().default("127.0.0.1"),
-  localPort: z.number().int().min(1).max(65535),
-  targetHost: z.string().default("127.0.0.1"),
-  targetPort: z.number().int().min(0).max(65535).default(0),
-  autoStart: z.boolean().default(false),
-  updatedAt: z.number().int().nonnegative(),
-  hlc: z.string().default("0:0:local"),
-  deleted: z.boolean().optional(),
-});
+export const PortForwardRuleSchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    vaultId: z.string().min(1).max(128),
+    label: z.string().min(1).max(256),
+    hostId: z.string().min(1).max(128),
+    direction: TunnelDirectionSchema,
+    bindAddress: z.string().max(255).regex(NO_CONTROL_RE).default("127.0.0.1"),
+    localPort: z.number().int().min(1).max(65535),
+    targetHost: z.string().max(255).regex(NO_CONTROL_RE).default("127.0.0.1"),
+    targetPort: z.number().int().min(0).max(65535).default(0),
+    autoStart: z.boolean().default(false),
+    updatedAt: z.number().int().nonnegative(),
+    hlc: z.string().max(128).default("0:0:local"),
+    deleted: z.boolean().optional(),
+  })
+  .refine((r) => r.direction === "dynamic" || r.targetPort >= 1, {
+    message: "Local/remote tunnels require targetPort 1-65535",
+    path: ["targetPort"],
+  });
 export type PortForwardRule = z.infer<typeof PortForwardRuleSchema>;
 
 export const SnippetRecordSchema = z.object({
-  id: z.string().min(1),
-  vaultId: z.string().min(1),
-  packageName: z.string().default("General"),
-  name: z.string().min(1),
-  script: z.string().min(1),
-  tags: z.array(z.string()).default([]),
+  id: z.string().min(1).max(128),
+  vaultId: z.string().min(1).max(128),
+  packageName: z.string().max(128).default("General"),
+  name: z.string().min(1).max(256),
+  script: z.string().min(1).max(65536),
+  tags: z.array(z.string().max(64)).max(64).default([]),
   updatedAt: z.number().int().nonnegative(),
-  hlc: z.string().default("0:0:local"),
+  hlc: z.string().max(128).default("0:0:local"),
   deleted: z.boolean().optional(),
 });
 export type SnippetRecord = z.infer<typeof SnippetRecordSchema>;
@@ -277,11 +290,32 @@ export const VaultSnapshotSchema = z.object({
 });
 
 const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const DEFAULT_MAX_JSON_BYTES = 16 * 1024 * 1024;
+
+export const EncryptedBlobSchema = z.object({
+  v: z.literal(1),
+  alg: z.literal("xchacha20-poly1305"),
+  nonceB64: z.string().min(16).max(64),
+  ciphertextB64: z.string().min(16).max(32 * 1024 * 1024),
+});
+
+export const SyncEnvelopeSchema = z.object({
+  vaultId: z.string().min(1).max(128),
+  recordId: z.string().min(1).max(128),
+  revision: z.number().int().nonnegative(),
+  hlc: z.string().min(1).max(128),
+  senderPubB64: z.string().max(128).optional(),
+  signatureB64: z.string().max(256).optional(),
+  blob: EncryptedBlobSchema,
+});
 
 /**
  * Safely parses JSON while stripping prototype-pollution keys and optionally validating against a Zod schema.
  */
-export function parseSafeJson<T>(raw: string, schema?: z.ZodType<T>): T {
+export function parseSafeJson<T>(raw: string, schema?: z.ZodType<T>, maxBytes = DEFAULT_MAX_JSON_BYTES): T {
+  if (typeof raw !== "string" || raw.length > maxBytes) {
+    throw new Error(`JSON payload exceeds allowed limit (${maxBytes} chars)`);
+  }
   const parsed = JSON.parse(raw, (key, value) => (FORBIDDEN_JSON_KEYS.has(key) ? undefined : value)) as unknown;
   return schema ? schema.parse(parsed) : (parsed as T);
 }

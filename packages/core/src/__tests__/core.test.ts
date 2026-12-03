@@ -1,15 +1,21 @@
 import { describe, expect, it } from "vitest";
 import {
+  HostConfigSchema,
+  PortForwardRuleSchema,
   TERMINVOX_THEMES,
+  TerminalSyntaxHighlighter,
+  clampRemoteHlc,
   compareHlc,
   decryptPayload,
   deriveMasterKey,
+  deriveMasterKeyAsync,
   encryptPayload,
   extractSnippetParams,
   generateSalt,
   generateTeamKeypair,
   generateVaultKey,
   getThemeById,
+  highlightTerminalLine,
   mergeVaultSnapshots,
   parseHlc,
   parseItermColorsXml,
@@ -17,6 +23,7 @@ import {
   parsePuttyReg,
   parseQuickConnect,
   parseSafeJson,
+  pruneTombstones,
   randomUuid,
   renderSnippet,
   resolveEffectiveHostConfig,
@@ -491,5 +498,246 @@ Host v6-node
     expect(getThemeById("dracula").id).toBe("dracula");
     const customTheme = { ...getThemeById("dracula"), id: "custom-x", category: "custom" as const, name: "Custom X" };
     expect(getThemeById("custom-x", [customTheme]).name).toBe("Custom X");
+  });
+
+  it("highlights prompts, ls listings, logs and metrics using only 16-color ANSI codes while preserving plain text", () => {
+    const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+
+    const samples = [
+      "Last login: Thu Dec  3 00:25:52 2026 from 5.42.220.14",
+      "root@vultr:~#",
+      "deploy@edge-01:/var/log$ journalctl -u nginx --since -10m | grep ERROR",
+      "root@vultr:/# ls -la",
+      "total 32",
+      "drwx------  2 root root  4096 Dec  2 19:07 .ssh",
+      "-rw-r--r--  1 root root   607 Nov  8 20:20 .bashrc",
+      "-rwxr-xr-x  1 ops  ops   2048 Dec  3 09:00 deploy.sh",
+      "lrwxrwxrwx  1 root root    11 Dec  1 10:00 current -> /opt/app",
+      "bin  boot  dev  etc  home  initrd.img  lib  vmlinuz.old",
+      '2026-12-03T11:01:27Z ERROR "upstream": timeout connecting to https://terminvox.learnkit.ru/ws at 10.0.0.5:47821 RTT=12ms',
+      "Service nginx ACTIVE OK · 99.9% uptime · SHA256:abcdef1234567890",
+    ];
+
+    for (const line of samples) {
+      const colored = highlightTerminalLine(line);
+      // Must preserve exact visible characters and whitespace
+      expect(stripAnsi(colored)).toBe(line);
+      // Must add 16-color SGR codes without hardcoded 256/24-bit color sequences
+      expect(colored).toContain("\x1b[");
+      expect(colored).not.toMatch(/\x1b\[(?:38|48);(?:5|2);/);
+    }
+
+    // Specific semantic expectations
+    expect(highlightTerminalLine("root@vultr:/# ls -la")).toContain("\x1b[1;91mroot\x1b[");
+    expect(highlightTerminalLine("root@vultr:/# ls -la")).toContain("\x1b[1;92mls\x1b[");
+    expect(highlightTerminalLine("root@vultr:/# ls -la")).toContain("\x1b[1;93m-la\x1b[");
+    expect(highlightTerminalLine("bin  etc  .bashrc")).toContain("\x1b[1;94mbin\x1b[");
+    expect(highlightTerminalLine("bin  etc  .bashrc")).toContain("\x1b[96m.bashrc\x1b[");
+  });
+
+  it("safely handles alt-screen, remote colors, split escapes, and single-char interactive echo", () => {
+    const hl = new TerminalSyntaxHighlighter({ enabled: true });
+
+    // 1. Respects remote ANSI colors and resumes highlighting after reset
+    const remoteColored = "\x1b[32mERROR\x1b[0m\nERROR on /var/log";
+    const out1 = hl.processChunk(remoteColored);
+    expect(out1.startsWith("\x1b[32mERROR\x1b[0m\n\x1b[1;91mERROR")).toBe(true);
+
+    // 2. Skips alternate screen (vim/htop) and resumes after leaving alt screen
+    const altChunk = "\x1b[?1049hERROR inside vim\x1b[?1049l\nERROR after vim";
+    const out2 = hl.processChunk(altChunk);
+    expect(out2).toContain("\x1b[?1049hERROR inside vim\x1b[?1049l");
+    expect(out2).toContain("\x1b[1;91mERROR\x1b[");
+
+    // 3. Buffers split ANSI CSI sequences across TCP chunks
+    hl.reset();
+    const partA = hl.processChunk("\x1b[3");
+    const partB = hl.processChunk("2mERROR\x1b[0m");
+    expect(partA).toBe("");
+    expect(partB).toBe("\x1b[32mERROR\x1b[0m");
+
+    // 4. Single-char interactive echo, backspace, and CR progress bars pass through raw
+    hl.reset();
+    expect(hl.processChunk("l")).toBe("l");
+    expect(hl.processChunk("s")).toBe("s");
+    expect(hl.processChunk("\b \b")).toBe("\b \b");
+    expect(hl.processChunk("\r50% done")).toBe("\r50% done");
+
+    // 5. Disabled mode passes chunks untouched
+    hl.setEnabled(false);
+    expect(hl.processChunk("ERROR on /etc\n")).toBe("ERROR on /etc\n");
+  });
+
+  it("handles async scrypt, KEM v2 binding, malformed signatures, and strict schema validation", async () => {
+    const salt = generateSalt();
+    const syncKey = deriveMasterKey("vault-passphrase", salt, 1024);
+    const asyncKey = await deriveMasterKeyAsync("vault-passphrase", salt, 1024);
+    expect(asyncKey).toEqual(syncKey);
+    await expect(deriveMasterKeyAsync("pw", new Uint8Array(8), 1024)).rejects.toThrow(/salt/);
+    await expect(deriveMasterKeyAsync("pw", salt, 1000)).rejects.toThrow(/power-of-two/);
+
+    const vaultKey = generateVaultKey();
+    const alice = generateTeamKeypair();
+    const bob = generateTeamKeypair();
+    const wrappedForAlice = wrapVaultKeyForMember(vaultKey, alice.x25519PublicB64, "team-vault-1");
+    expect(wrappedForAlice.version).toBe(2);
+    expect(unwrapVaultKeyForMember(wrappedForAlice, alice.x25519PrivateB64, "team-vault-1")).toEqual(vaultKey);
+    expect(() => unwrapVaultKeyForMember(wrappedForAlice, bob.x25519PrivateB64, "team-vault-1")).toThrow();
+
+    expect(verifyEnvelopeDigest("digest", "not-valid-b64!!", alice.ed25519PublicB64)).toBe(false);
+    expect(verifyEnvelopeDigest("digest", "AAAA", alice.ed25519PublicB64)).toBe(false);
+
+    expect(() =>
+      HostConfigSchema.parse({
+        id: "h1",
+        vaultId: "v1",
+        label: "Injected",
+        address: "10.0.0.1\r\nProxyCommand calc",
+        port: 22,
+        updatedAt: 1,
+        hlc: "1:0:a",
+      })
+    ).toThrow();
+
+    expect(() =>
+      PortForwardRuleSchema.parse({
+        id: "t1",
+        vaultId: "v1",
+        label: "Bad Target",
+        hostId: "h1",
+        direction: "local",
+        localPort: 8080,
+        targetHost: "127.0.0.1",
+        targetPort: 0,
+        updatedAt: 1,
+        hlc: "1:0:a",
+      })
+    ).toThrow();
+
+    expect(() => parseSafeJson("{\"a\":1}", undefined, 4)).toThrow(/allowed limit/);
+  });
+
+  it("ensures CRDT snapshot commutativity, HLC drift clamping, and tombstone pruning", () => {
+    const baseTime = 1_700_000_000_000;
+    const clamped = clampRemoteHlc(`${baseTime + 99_999_999}:3:bad:node`, baseTime);
+    const [phys, cnt, node] = parseHlc(clamped);
+    expect(phys).toBeLessThanOrEqual(baseTime + 5 * 60 * 1000);
+    expect(cnt).toBe(3);
+    expect(node).toBe("bad_node");
+
+    const pruned = pruneTombstones(
+      [
+        { id: "keep-live", updatedAt: 100, hlc: "100:0:a", deleted: false },
+        { id: "keep-fresh-del", updatedAt: baseTime - 1000, hlc: `${baseTime - 1000}:0:a`, deleted: true },
+        { id: "drop-old-del", updatedAt: baseTime - 100_000, hlc: `${baseTime - 100_000}:0:a`, deleted: true },
+      ],
+      baseTime,
+      10_000
+    );
+    expect(pruned.map((r) => r.id)).toEqual(["keep-live", "keep-fresh-del"]);
+
+    const customTheme = { ...getThemeById("dracula"), id: "custom-comm", name: "Commutative" };
+    const snapA: VaultSnapshot = {
+      version: 1,
+      vaults: [{ id: "v1", name: "Main", kind: "personal", role: "owner", updatedAt: 1, hlc: "10:0:a" }],
+      groups: [],
+      hosts: [
+        {
+          id: "h1",
+          vaultId: "v1",
+          groupId: null,
+          label: "TieHostA",
+          address: "10.0.0.1",
+          port: 22,
+          protocol: "ssh",
+          environment: "dev",
+          tags: [],
+          notes: "",
+          legacyKex: false,
+          agentForwarding: false,
+          keepAliveSec: 15,
+          updatedAt: 50,
+          hlc: "50:0:a",
+        },
+      ],
+      identities: [],
+      keys: [],
+      knownHosts: [],
+      tunnels: [],
+      snippets: [],
+      workspaces: [],
+      customThemes: [customTheme],
+      defaultThemeId: "dracula",
+      commandHistory: ["ls -la", "df -h"],
+    };
+    const snapB: VaultSnapshot = {
+      ...snapA,
+      hosts: [{ ...snapA.hosts[0], label: "TieHostB" }],
+      defaultThemeId: "nord",
+      commandHistory: ["df -h", "git status"],
+    };
+    expect(mergeVaultSnapshots(snapA, snapB)).toEqual(mergeVaultSnapshots(snapB, snapA));
+  });
+
+  it("handles stateful VT edge cases, shell quoting, SSH config inheritance/Match, and iTerm scientific XML", () => {
+    const hl = new TerminalSyntaxHighlighter({ enabled: true });
+
+    // Split OSC ST across chunks and >128 byte OSC title should buffer cleanly until ST closes and never leak styling
+    const oscPart1 = hl.processChunk(`\x1b]0;${"x".repeat(200)}\x1b`);
+    const oscPart2 = hl.processChunk("\\ERROR after osc\n");
+    expect(oscPart1).toBe("");
+    expect(oscPart2).toContain(`\x1b]0;${"x".repeat(200)}\x1b\\`);
+    expect(oscPart2).toContain("\x1b[1;91mERROR");
+
+    // Colon SGR & DCS passthrough should stay untouched
+    hl.reset();
+    expect(hl.processChunk("\x1bP1$r0 m\x1b\\ok\n")).toContain("\x1bP1$r0 m\x1b\\");
+    expect(hl.processChunk("\x1b[38:2::255:0:0mRED\x1b[0m\n")).toContain("\x1b[38:2::255:0:0mRED\x1b[0m");
+
+    // Combined alt-screen sequence ?1049;1000;2004h pauses syntax rewriting until ?1049l
+    const combinedAlt = hl.processChunk("\x1b[?1049;1000;2004hERROR in htop\x1b[?1049;1000;2004l\nERROR outside");
+    expect(combinedAlt).toContain("\x1b[?1049;1000;2004hERROR in htop\x1b[?1049;1000;2004l");
+    expect(combinedAlt).toContain("\x1b[1;91mERROR\x1b[");
+
+    // Apostrophes, email addresses, negative numbers vs flags, diff/systemd/JSON
+    expect(highlightTerminalLine("don't fail user@example.com 50% 12мс -5")).not.toContain("NaN");
+    expect(highlightTerminalLine("don't touch").includes("touch")).toBe(true);
+    expect(highlightTerminalLine("user@example.com 99%:")).not.toContain("\x1b[1;92m");
+    expect(highlightTerminalLine('{"status":"ok","port":443}')).toContain("\x1b[95m\"status\"\x1b[");
+    expect(highlightTerminalLine("--- a/file.ts")).toContain("\x1b[90m");
+    expect(highlightTerminalLine("-removed")).toContain("\x1b[31m");
+    expect(highlightTerminalLine("+added")).toContain("\x1b[32m");
+
+    // POSIX shell-escaped snippet param
+    expect(renderSnippet("grep {{pattern|sh}} /var/log/syslog", { pattern: "foo'bar baz" })).toBe(
+      "grep 'foo'\\''bar baz' /var/log/syslog"
+    );
+
+    // OpenSSH multi-alias, Host *, Match isolation, first-match-wins
+    const drafts = parseOpenSshConfig(`
+Host web-1 web-2
+  HostName 10.1.0.10
+  User deploy
+  User ignored-second
+
+Match host *.internal
+  User match-only
+
+Host *
+  Port 2222
+`);
+    expect(drafts.map((d) => d.label)).toEqual(["web-1", "web-2"]);
+    expect(drafts[0].username).toBe("deploy");
+    expect(drafts[0].port).toBe(2222);
+
+    // iTerm scientific notation XML + luminance detection
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Background Color</key><dict><key>Red Component</key><real>1.5e-2</real><key>Green Component</key><real>2e-2</real><key>Blue Component</key><real>0.03</real></dict>
+  <key>Foreground Color</key><dict><key>Red Component</key><real>0.95</real><key>Green Component</key><real>0.95</real><key>Blue Component</key><real>0.98</real></dict>
+</dict></plist>`;
+    const parsedTheme = parseItermColorsXml(xml, "Тест Тема");
+    expect(parsedTheme.isDark).toBe(true);
+    expect(parsedTheme.id.startsWith("custom-")).toBe(true);
   });
 });

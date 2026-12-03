@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::path::{Path, PathBuf};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -26,7 +26,7 @@ static NEXT_PTY_GEN: AtomicU64 = AtomicU64::new(1);
 struct PtyHandle {
     generation: u64,
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
 }
 
@@ -94,12 +94,44 @@ fn strip_windows_verbatim_prefix(path: &Path) -> String {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn validate_local_fs_path(raw: &str) -> Result<&str, String> {
+fn validate_local_fs_path(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains('\0') {
         return Err("Некорректный локальный путь".to_string());
     }
-    Ok(trimmed)
+    Ok(trimmed.to_string())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn decode_utf8_streaming(pending: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(s) => {
+                out.push_str(s);
+                pending.clear();
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(valid_str) = std::str::from_utf8(&pending[..valid_len]) {
+                        out.push_str(valid_str);
+                    }
+                }
+                if let Some(bad_len) = err.error_len() {
+                    out.push('\u{FFFD}');
+                    pending.drain(..valid_len + bad_len);
+                } else {
+                    if valid_len > 0 {
+                        pending.drain(..valid_len);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -168,80 +200,80 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
-fn list_local_fs(path: Option<String>) -> Result<LocalFsListResult, String> {
-    let default_root = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            if cfg!(windows) {
-                PathBuf::from("C:\\")
-            } else {
-                PathBuf::from("/")
+async fn list_local_fs(path: Option<String>) -> Result<LocalFsListResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let default_root = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                if cfg!(windows) {
+                    PathBuf::from("C:\\")
+                } else {
+                    PathBuf::from("/")
+                }
+            });
+
+        let target = match path {
+            Some(ref s) if !s.trim().is_empty() => PathBuf::from(validate_local_fs_path(s)?),
+            _ => default_root,
+        };
+
+        let resolved = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        let rd = std::fs::read_dir(&resolved).map_err(|e| format!("Не удалось открыть локальную папку: {e}"))?;
+        let mut entries = Vec::new();
+
+        for item in rd.flatten() {
+            if entries.len() >= MAX_LOCAL_FS_ENTRIES {
+                break;
             }
-        });
+            let name = item.file_name().to_string_lossy().to_string();
+            let full_path = item.path();
+            let sym_meta = std::fs::symlink_metadata(&full_path);
+            let is_symlink = sym_meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
+            let meta = match std::fs::metadata(&full_path).or(sym_meta) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let is_directory = meta.is_dir();
+            let size = if is_directory { 0 } else { meta.len() };
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode()
+            };
+            #[cfg(not(unix))]
+            let mode: u32 = if is_directory { 0o040755 } else { 0o100644 };
+            let mode_octal = format!("0{:03o}", mode & 0o777);
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
 
-    let target = match path {
-        Some(ref s) if !s.trim().is_empty() => PathBuf::from(validate_local_fs_path(s)?),
-        _ => default_root,
-    };
-
-    let resolved = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
-    let rd = std::fs::read_dir(&resolved).map_err(|e| format!("Не удалось открыть локальную папку: {e}"))?;
-    let mut entries = Vec::new();
-
-    for item in rd.flatten() {
-        if entries.len() >= MAX_LOCAL_FS_ENTRIES {
-            break;
+            entries.push(LocalFsEntry {
+                name,
+                path: strip_windows_verbatim_prefix(&full_path),
+                is_directory,
+                is_symlink,
+                size,
+                mode,
+                mode_octal,
+                uid: 0,
+                gid: 0,
+                mtime_ms,
+            });
         }
-        let name = item.file_name().to_string_lossy().to_string();
-        let full_path = item.path();
-        let sym_meta = std::fs::symlink_metadata(&full_path);
-        let is_symlink = sym_meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
-        let meta = match std::fs::metadata(&full_path).or(sym_meta) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        let is_directory = meta.is_dir();
-        let size = if is_directory { 0 } else { meta.len() };
-        #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            meta.permissions().mode()
-        };
-        #[cfg(not(unix))]
-        let mode: u32 = if is_directory { 0o040755 } else { 0o100644 };
-        let mode_octal = format!("0{:03o}", mode & 0o777);
-        let mtime_ms = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
 
-        entries.push(LocalFsEntry {
-            name,
-            path: strip_windows_verbatim_prefix(&full_path),
-            is_directory,
-            is_symlink,
-            size,
-            mode,
-            mode_octal,
-            uid: 0,
-            gid: 0,
-            mtime_ms,
-        });
-    }
+        entries.sort_by_cached_key(|e| (!e.is_directory, e.name.to_lowercase()));
 
-    entries.sort_by(|a, b| {
-        b.is_directory
-            .cmp(&a.is_directory)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-
-    Ok(LocalFsListResult {
-        path: strip_windows_verbatim_prefix(&resolved),
-        entries,
+        Ok(LocalFsListResult {
+            path: strip_windows_verbatim_prefix(&resolved),
+            entries,
+        })
     })
+    .await
+    .map_err(|e| format!("FS task failed: {e}"))?
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -253,30 +285,34 @@ fn list_local_fs(path: Option<String>) -> Result<LocalFsListResult, String> {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
-fn read_local_file_base64(path: String) -> Result<String, String> {
-    let valid_path = validate_local_fs_path(&path)?;
-    let meta = std::fs::metadata(valid_path).map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
-    if !meta.is_file() {
-        return Err("Указанный локальный путь не является обычным файлом".to_string());
-    }
-    if meta.len() > MAX_LOCAL_TRANSFER_BYTES {
-        return Err(format!(
-            "Файл слишком велик для передачи через шлюз ({} байт; лимит {} байт)",
-            meta.len(),
-            MAX_LOCAL_TRANSFER_BYTES
-        ));
-    }
-    let file = std::fs::File::open(valid_path).map_err(|e| format!("Не удалось открыть файл: {e}"))?;
-    let mut bytes = Vec::with_capacity(meta.len().min(MAX_LOCAL_TRANSFER_BYTES) as usize);
-    file.take(MAX_LOCAL_TRANSFER_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Ошибка чтения файла: {e}"))?;
-    if bytes.len() as u64 > MAX_LOCAL_TRANSFER_BYTES {
-        return Err(format!(
-            "Размер файла превысил лимит передачи ({MAX_LOCAL_TRANSFER_BYTES} байт)"
-        ));
-    }
-    Ok(base64_encode(&bytes))
+async fn read_local_file_base64(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let valid_path = validate_local_fs_path(&path)?;
+        let file = std::fs::File::open(&valid_path).map_err(|e| format!("Не удалось открыть файл: {e}"))?;
+        let meta = file.metadata().map_err(|e| format!("Не удалось прочитать метаданные файла: {e}"))?;
+        if !meta.is_file() {
+            return Err("Указанный локальный путь не является обычным файлом".to_string());
+        }
+        if meta.len() > MAX_LOCAL_TRANSFER_BYTES {
+            return Err(format!(
+                "Файл слишком велик для передачи через шлюз ({} байт; лимит {} байт)",
+                meta.len(),
+                MAX_LOCAL_TRANSFER_BYTES
+            ));
+        }
+        let mut bytes = Vec::with_capacity(meta.len().min(MAX_LOCAL_TRANSFER_BYTES) as usize);
+        file.take(MAX_LOCAL_TRANSFER_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Ошибка чтения файла: {e}"))?;
+        if bytes.len() as u64 > MAX_LOCAL_TRANSFER_BYTES {
+            return Err(format!(
+                "Размер файла превысил лимит передачи ({MAX_LOCAL_TRANSFER_BYTES} байт)"
+            ));
+        }
+        Ok(base64_encode(&bytes))
+    })
+    .await
+    .map_err(|e| format!("FS read task failed: {e}"))?
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -287,22 +323,55 @@ fn read_local_file_base64(path: String) -> Result<String, String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку: {e}"))?;
+        }
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        ".{}.tvx-{}-{}.tmp",
+        target.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+        std::process::id(),
+        stamp
+    );
+    let tmp_path = target.with_file_name(tmp_name);
+    if let Err(e) = std::fs::write(&tmp_path, bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Не удалось записать временный файл: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Не удалось сохранить локальный файл: {e}"));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
-fn write_local_file_base64(path: String, content_base64: String) -> Result<usize, String> {
-    let valid_path = validate_local_fs_path(&path)?;
-    if content_base64.len() > MAX_LOCAL_BASE64_INPUT_BYTES {
-        return Err(format!(
-            "Переданный файл превышает допустимый размер ({MAX_LOCAL_TRANSFER_BYTES} байт)"
-        ));
-    }
-    let bytes = base64_decode(&content_base64)?;
-    if bytes.len() > MAX_LOCAL_TRANSFER_BYTES as usize {
-        return Err(format!(
-            "Декодированный файл превышает допустимый размер ({MAX_LOCAL_TRANSFER_BYTES} байт)"
-        ));
-    }
-    std::fs::write(valid_path, &bytes).map_err(|e| format!("Не удалось сохранить локальный файл: {e}"))?;
-    Ok(bytes.len())
+async fn write_local_file_base64(path: String, content_base64: String) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let valid_path = validate_local_fs_path(&path)?;
+        if content_base64.len() > MAX_LOCAL_BASE64_INPUT_BYTES {
+            return Err(format!(
+                "Переданный файл превышает допустимый размер ({MAX_LOCAL_TRANSFER_BYTES} байт)"
+            ));
+        }
+        let bytes = base64_decode(&content_base64)?;
+        if bytes.len() > MAX_LOCAL_TRANSFER_BYTES as usize {
+            return Err(format!(
+                "Декодированный файл превышает допустимый размер ({MAX_LOCAL_TRANSFER_BYTES} байт)"
+            ));
+        }
+        write_bytes_atomic(Path::new(&valid_path), &bytes)?;
+        Ok(bytes.len())
+    })
+    .await
+    .map_err(|e| format!("FS write task failed: {e}"))?
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -355,12 +424,16 @@ fn check_local_ssh_config_path() -> Option<String> {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
-fn read_local_ssh_config() -> Result<String, String> {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .ok_or_else(|| "Home directory not found".to_string())?;
-    let path = PathBuf::from(home).join(".ssh").join("config");
-    std::fs::read_to_string(path).map_err(|e| e.to_string())
+async fn read_local_ssh_config() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .ok_or_else(|| "Home directory not found".to_string())?;
+        let path = PathBuf::from(home).join(".ssh").join("config");
+        std::fs::read_to_string(path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("SSH config read failed: {e}"))?
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -382,7 +455,11 @@ fn validate_allowed_shell(shell: Option<String>) -> Result<String, String> {
         }
     } else {
         match req.as_str() {
-            "auto" => Ok(std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string())),
+            "auto" => Ok(std::env::var("SHELL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "/bin/bash".to_string())),
             "bash" | "zsh" | "sh" | "fish" => Ok(req),
             other => Err(format!("Disallowed shell profile: {other}")),
         }
@@ -415,12 +492,34 @@ fn open_native_pty(
     let cmd = CommandBuilder::new(resolved_shell);
     let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
     let killer = child.clone_killer();
-    let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-    let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+
+    let mut reader = match pair.master.try_clone_reader() {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e.to_string());
+        }
+    };
+    let writer = match pair.master.take_writer() {
+        Ok(w) => Arc::new(Mutex::new(w)),
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e.to_string());
+        }
+    };
     let generation = NEXT_PTY_GEN.fetch_add(1, Ordering::Relaxed);
 
     {
-        let mut map = state.sessions.lock().map_err(|e| e.to_string())?;
+        let mut map = match state.sessions.lock() {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        };
         if let Some(mut old) = map.insert(
             session_id.clone(),
             PtyHandle {
@@ -444,36 +543,15 @@ fn open_native_pty(
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     pending.extend_from_slice(&buf[..n]);
-                    // Emit valid UTF-8 prefix and carry incomplete trailing sequence to next chunk
-                    let mut valid_up_to = pending.len();
-                    match std::str::from_utf8(&pending) {
-                        Ok(s) => {
-                            let _ = app.emit(
-                                "native-pty-data",
-                                NativePtyDataPayload {
-                                    session_id: sid_clone.clone(),
-                                    data: s.to_string(),
-                                },
-                            );
-                            pending.clear();
-                            continue;
-                        }
-                        Err(err) => {
-                            if err.error_len().is_none() {
-                                valid_up_to = err.valid_up_to();
-                            }
-                        }
-                    }
-                    if valid_up_to > 0 {
-                        let chunk = String::from_utf8_lossy(&pending[..valid_up_to]).to_string();
+                    let text = decode_utf8_streaming(&mut pending);
+                    if !text.is_empty() {
                         let _ = app.emit(
                             "native-pty-data",
                             NativePtyDataPayload {
                                 session_id: sid_clone.clone(),
-                                data: chunk,
+                                data: text,
                             },
                         );
-                        pending.drain(..valid_up_to);
                     }
                 }
             }
@@ -489,12 +567,19 @@ fn open_native_pty(
             );
         }
         let _ = child.wait();
-        if let Ok(mut map) = registry_ref.lock() {
+        let removed_matching = if let Ok(mut map) = registry_ref.lock() {
             if map.get(&sid_clone).map(|h| h.generation) == Some(generation) {
                 map.remove(&sid_clone);
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if removed_matching {
+            let _ = app.emit("native-pty-exit", sid_clone);
         }
-        let _ = app.emit("native-pty-exit", sid_clone);
     });
 
     Ok(())
@@ -521,15 +606,18 @@ fn write_native_pty(
     session_id: String,
     data: String,
 ) -> Result<(), String> {
-    let mut map = state.sessions.lock().map_err(|e| e.to_string())?;
-    let handle = map
-        .get_mut(&session_id)
-        .ok_or_else(|| "PTY session not found".to_string())?;
-    handle
-        .writer
+    // Release global session registry lock before performing blocking PTY pipe I/O
+    let writer_arc = {
+        let map = state.sessions.lock().map_err(|e| e.to_string())?;
+        map.get(&session_id)
+            .map(|h| h.writer.clone())
+            .ok_or_else(|| "PTY session not found".to_string())?
+    };
+    let mut writer = writer_arc.lock().map_err(|e| e.to_string())?;
+    writer
         .write_all(data.as_bytes())
         .map_err(|e| e.to_string())?;
-    handle.writer.flush().map_err(|e| e.to_string())
+    writer.flush().map_err(|e| e.to_string())
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -646,7 +734,10 @@ pub fn run() {
 
 #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
 mod tests {
-    use super::{base64_decode, base64_encode, strip_windows_verbatim_prefix_str, validate_local_fs_path};
+    use super::{
+        base64_decode, base64_encode, decode_utf8_streaming, strip_windows_verbatim_prefix_str,
+        validate_allowed_shell, validate_local_fs_path, write_bytes_atomic,
+    };
 
     #[test]
     fn base64_roundtrip_and_strict_padding() {
@@ -672,5 +763,35 @@ mod tests {
         assert!(validate_local_fs_path("   ").is_err());
         assert!(validate_local_fs_path("/tmp/foo\0bar").is_err());
         assert_eq!(validate_local_fs_path("  /tmp/ok  ").unwrap(), "/tmp/ok");
+    }
+
+    #[test]
+    fn utf8_streaming_preserves_split_tail_even_after_invalid_bytes() {
+        // Invalid byte 0xff followed by valid ASCII + 2 bytes of 4-byte emoji U+1F680 (F0 9F 9A 80)
+        let mut pending = vec![b'a', 0xff, b'b', 0xF0, 0x9F];
+        let first = decode_utf8_streaming(&mut pending);
+        assert_eq!(first, "a\u{FFFD}b");
+        assert_eq!(pending, vec![0xF0, 0x9F]);
+
+        pending.extend_from_slice(&[0x9A, 0x80, b'!']);
+        let second = decode_utf8_streaming(&mut pending);
+        assert_eq!(second, "🚀!");
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn atomic_write_replaces_target_cleanly() {
+        let dir = std::env::temp_dir().join(format!("tvx_rust_test_{}", std::process::id()));
+        let target = dir.join("sample.bin");
+        write_bytes_atomic(&target, b"hello-1").expect("first write succeeds");
+        write_bytes_atomic(&target, b"hello-2").expect("overwrite succeeds");
+        assert_eq!(std::fs::read(&target).unwrap(), b"hello-2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allowed_shell_rejects_arbitrary_binaries() {
+        assert!(validate_allowed_shell(Some("/bin/evil".to_string())).is_err());
+        assert!(validate_allowed_shell(Some("auto".to_string())).is_ok());
     }
 }

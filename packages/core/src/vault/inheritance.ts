@@ -34,9 +34,13 @@ export interface EffectiveHostConfig {
   inheritedFrom: Partial<Record<InheritableField, string>>;
 }
 
+function nonEmpty(val: string | undefined): string | undefined {
+  return typeof val === "string" && val.length > 0 ? val : undefined;
+}
+
 /**
  * Resolves effective connection settings for a host by walking its ancestor group chain
- * (closest group wins, direct host properties override group values).
+ * (closest group wins, direct host properties override group values, vault-scoped).
  */
 export function resolveEffectiveHostConfig(
   host: HostConfig,
@@ -45,17 +49,18 @@ export function resolveEffectiveHostConfig(
   keysById: ReadonlyMap<string, SshKeyRecord>,
   globalDefaultThemeId = "terminvox-aether"
 ): EffectiveHostConfig {
-  // Build group chain from root -> leaf with cycle protection
+  // Build group chain from leaf -> root, then reverse
   const chain: HostGroup[] = [];
   const visited = new Set<string>();
   let cursor = host.groupId;
   while (cursor && !visited.has(cursor)) {
     visited.add(cursor);
     const grp = groupsById.get(cursor);
-    if (!grp || grp.deleted) break;
-    chain.unshift(grp);
+    if (!grp || grp.deleted || grp.vaultId !== host.vaultId) break;
+    chain.push(grp);
     cursor = grp.parentId;
   }
+  chain.reverse();
 
   const inheritedFrom: Partial<Record<InheritableField, string>> = {};
   let username: string | undefined;
@@ -65,85 +70,100 @@ export function resolveEffectiveHostConfig(
   let proxy: ProxyConfig | undefined;
   let themeId: string | undefined;
   let startupSnippetId: string | undefined;
-  let envVars: Record<string, string> = {};
+  const envVars: Record<string, string> = {};
 
   for (const grp of chain) {
-    if (grp.username !== undefined) {
-      username = grp.username;
+    const grpUser = nonEmpty(grp.username);
+    if (grpUser) {
+      username = grpUser;
       inheritedFrom.username = grp.name;
     }
-    if (grp.identityId !== undefined) {
-      identityId = grp.identityId;
+    const grpIdRef = nonEmpty(grp.identityId);
+    if (grpIdRef) {
+      identityId = grpIdRef;
       inheritedFrom.identityId = grp.name;
     }
-    if (grp.keyId !== undefined) {
-      keyId = grp.keyId;
+    const grpKeyRef = nonEmpty(grp.keyId);
+    if (grpKeyRef) {
+      keyId = grpKeyRef;
       inheritedFrom.keyId = grp.name;
     }
-    if (grp.jumpHostId !== undefined) {
-      jumpHostId = grp.jumpHostId;
+    const grpJump = nonEmpty(grp.jumpHostId);
+    if (grpJump && grpJump !== host.id) {
+      jumpHostId = grpJump;
       inheritedFrom.jumpHostId = grp.name;
     }
     if (grp.proxy !== undefined) {
       proxy = grp.proxy;
       inheritedFrom.proxy = grp.name;
     }
-    if (grp.themeId !== undefined) {
-      themeId = grp.themeId;
+    const grpTheme = nonEmpty(grp.themeId);
+    if (grpTheme) {
+      themeId = grpTheme;
       inheritedFrom.themeId = grp.name;
     }
-    if (grp.startupSnippetId !== undefined) {
-      startupSnippetId = grp.startupSnippetId;
+    const grpSnippet = nonEmpty(grp.startupSnippetId);
+    if (grpSnippet) {
+      startupSnippetId = grpSnippet;
       inheritedFrom.startupSnippetId = grp.name;
     }
-    if (grp.envVars) {
-      envVars = { ...envVars, ...grp.envVars };
+    if (grp.envVars && Object.keys(grp.envVars).length > 0) {
+      Object.assign(envVars, grp.envVars);
       inheritedFrom.envVars = grp.name;
     }
   }
 
-  // Apply direct host overrides
-  if (host.username !== undefined && host.username !== "") {
-    username = host.username;
+  // Apply direct host overrides (ignoring empty string sentinel values)
+  const hostUser = nonEmpty(host.username);
+  if (hostUser) {
+    username = hostUser;
     inheritedFrom.username = "host";
   }
-  if (host.identityId !== undefined) {
-    identityId = host.identityId;
+  const hostIdRef = nonEmpty(host.identityId);
+  if (hostIdRef) {
+    identityId = hostIdRef;
     inheritedFrom.identityId = "host";
   }
-  if (host.keyId !== undefined) {
-    keyId = host.keyId;
+  const hostKeyRef = nonEmpty(host.keyId);
+  if (hostKeyRef) {
+    keyId = hostKeyRef;
     inheritedFrom.keyId = "host";
   }
-  if (host.jumpHostId !== undefined) {
-    jumpHostId = host.jumpHostId;
+  const hostJump = nonEmpty(host.jumpHostId);
+  if (hostJump && hostJump !== host.id) {
+    jumpHostId = hostJump;
     inheritedFrom.jumpHostId = "host";
   }
   if (host.proxy !== undefined) {
     proxy = host.proxy;
     inheritedFrom.proxy = "host";
   }
-  if (host.themeId !== undefined) {
-    themeId = host.themeId;
+  const hostTheme = nonEmpty(host.themeId);
+  if (hostTheme) {
+    themeId = hostTheme;
     inheritedFrom.themeId = "host";
   }
-  if (host.startupSnippetId !== undefined) {
-    startupSnippetId = host.startupSnippetId;
+  const hostSnippet = nonEmpty(host.startupSnippetId);
+  if (hostSnippet) {
+    startupSnippetId = hostSnippet;
     inheritedFrom.startupSnippetId = "host";
   }
   if (host.envVars && Object.keys(host.envVars).length > 0) {
-    envVars = { ...envVars, ...host.envVars };
+    Object.assign(envVars, host.envVars);
     inheritedFrom.envVars = "host";
   }
 
-  // Resolve Identity credentials (Identity fills username/password/keyId when not overridden)
+  // Resolve Identity credentials (vault-scoped & ignore deleted refs)
   const rawIdentity = identityId ? identitiesById.get(identityId) : undefined;
-  const identity = rawIdentity && !rawIdentity.deleted ? rawIdentity : undefined;
-  const resolvedUsername = username || identity?.username || "root";
-  const resolvedPassword = host.password ?? identity?.password;
-  const resolvedKeyId = keyId ?? identity?.keyId;
-  const rawKey = resolvedKeyId ? keysById.get(resolvedKeyId) : undefined;
-  const key = rawKey && !rawKey.deleted ? rawKey : undefined;
+  const identity =
+    rawIdentity && !rawIdentity.deleted && rawIdentity.vaultId === host.vaultId ? rawIdentity : undefined;
+  const effectiveIdentityId = identity?.id;
+
+  const resolvedUsername = username || nonEmpty(identity?.username) || "root";
+  const resolvedPassword = nonEmpty(host.password) ?? nonEmpty(identity?.password);
+  const candidateKeyId = keyId ?? nonEmpty(identity?.keyId);
+  const rawKey = candidateKeyId ? keysById.get(candidateKeyId) : undefined;
+  const key = rawKey && !rawKey.deleted && rawKey.vaultId === host.vaultId ? rawKey : undefined;
 
   return {
     host,
@@ -152,8 +172,8 @@ export function resolveEffectiveHostConfig(
     privateKeyPem: key?.privateKeyPem,
     passphrase: key?.passphrase,
     certificate: key?.certificate,
-    identityId,
-    keyId: resolvedKeyId,
+    identityId: effectiveIdentityId,
+    keyId: key?.id,
     jumpHostId,
     proxy,
     themeId: themeId || globalDefaultThemeId,

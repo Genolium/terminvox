@@ -85,7 +85,7 @@ export function applyAppTheme(theme: TerminalTheme): void {
       ? theme.cursor
       : theme.brightCyan || theme.cyan || theme.blue;
   const accent = ensureReadableColor(rawAccent, bg, isDark ? "#38BDF8" : "#0284C7", 3.6);
-  const onAccent = contrastRatio("#FFFFFF", accent) >= 3.2 ? "#FFFFFF" : "#111318";
+  const onAccent = contrastRatio("#FFFFFF", accent) >= 4.5 ? "#FFFFFF" : "#111318";
   const emerald = ensureReadableColor(theme.brightGreen || theme.green, bg, isDark ? "#34D399" : "#059669", 3.4);
   const danger = ensureReadableColor(theme.brightRed || theme.red, bg, isDark ? "#FCA5A5" : "#DC2626", 3.5);
   const warning = ensureReadableColor(theme.brightYellow || theme.yellow, bg, isDark ? "#FBBF24" : "#B45309", 3.4);

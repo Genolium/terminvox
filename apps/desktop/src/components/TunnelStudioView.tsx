@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Button, Input, Select, Switch } from "glisse";
 import type { TunnelDirection } from "@terminvox/core";
 import { useIsMobile } from "../hooks/useIsMobile";
@@ -13,13 +13,26 @@ export function TunnelStudioView() {
   const toggleTunnel = useTerminvoxStore((s) => s.toggleTunnel);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
 
-  const hosts = snapshot.hosts.filter((h) => !h.deleted && h.protocol === "ssh");
-  const rules = snapshot.tunnels.filter((t) => !t.deleted);
+  const hosts = useMemo(
+    () => snapshot.hosts.filter((h) => !h.deleted && h.protocol === "ssh"),
+    [snapshot.hosts]
+  );
+  const rules = useMemo(() => snapshot.tunnels.filter((t) => !t.deleted), [snapshot.tunnels]);
   const hostsById = useMemo(() => new Map(hosts.map((h) => [h.id, h])), [hosts]);
   const activeByRuleId = useMemo(() => new Map(activeTunnels.map((a) => [a.ruleId, a])), [activeTunnels]);
 
   const [label, setLabel] = useState("");
   const [hostId, setHostId] = useState(hosts[0]?.id ?? "");
+
+  useEffect(() => {
+    if (hosts.length === 0) {
+      if (hostId) setHostId("");
+      return;
+    }
+    if (!hosts.some((h) => h.id === hostId)) {
+      setHostId(hosts[0].id);
+    }
+  }, [hosts, hostId]);
   const [direction, setDirection] = useState<TunnelDirection>("local");
   const [localPort, setLocalPort] = useState("");
   const [targetHost, setTargetHost] = useState("127.0.0.1");

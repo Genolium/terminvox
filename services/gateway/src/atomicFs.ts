@@ -4,27 +4,59 @@ import path from "node:path";
 
 const writeQueues = new Map<string, Promise<void>>();
 
-/**
- * Serializes and atomically writes JSON to disk via temp-file + rename with restrictive 0o600 permissions.
- * Prevents partial-file corruption under concurrent writes and secret exposure on multi-user hosts.
- */
-export async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
+async function renameWithWindowsRetry(src: string, dst: string): Promise<void> {
+  const maxAttempts = process.platform === "win32" ? 4 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      await fs.rename(src, dst);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (attempt + 1 < maxAttempts && (code === "EPERM" || code === "EACCES")) {
+        await new Promise((r) => setTimeout(r, 15 * (attempt + 1)));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+function enqueueFileOp(filePath: string, task: () => Promise<void>): Promise<void> {
   const prev = writeQueues.get(filePath) ?? Promise.resolve();
-  const next = prev
-    .catch(() => {})
-    .then(async () => {
-      await fs.mkdir(path.dirname(filePath), { recursive: true });
-      const tmp = `${filePath}.${crypto.randomBytes(6).toString("hex")}.tmp`;
-      const body = JSON.stringify(data, null, 2);
-      await fs.writeFile(tmp, body, { encoding: "utf8", mode: 0o600 });
-      await fs.rename(tmp, filePath);
-    });
+  const next = prev.catch(() => {}).then(task);
   writeQueues.set(filePath, next);
-  try {
-    await next;
-  } finally {
+  return next.finally(() => {
     if (writeQueues.get(filePath) === next) {
       writeQueues.delete(filePath);
     }
-  }
+  });
+}
+
+/**
+ * Serializes and atomically writes JSON to disk via temp-file + rename with restrictive 0o600 permissions.
+ * Cleans up temp files on error and prevents partial-file corruption under concurrent writes.
+ */
+export async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
+  await enqueueFileOp(filePath, async () => {
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+    const body = JSON.stringify(data, null, 2);
+    try {
+      await fs.writeFile(tmp, body, { encoding: "utf8", mode: 0o600 });
+      await renameWithWindowsRetry(tmp, filePath);
+    } catch (err) {
+      await fs.rm(tmp, { force: true }).catch(() => {});
+      throw err;
+    }
+  });
+}
+
+/**
+ * Serializes file deletion on the same per-path queue as `writeJsonAtomic`
+ * so concurrent save/delete sequences never resurrect deleted files.
+ */
+export async function removeFileQueued(filePath: string): Promise<void> {
+  await enqueueFileOp(filePath, async () => {
+    await fs.rm(filePath, { force: true });
+  });
 }

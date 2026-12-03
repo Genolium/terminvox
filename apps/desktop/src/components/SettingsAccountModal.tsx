@@ -10,17 +10,24 @@ import {
   type HostConfig,
   type TerminalTheme,
 } from "@terminvox/core";
+import { normalizeGatewayUrl } from "@terminvox/transport";
 import { DEFAULT_VOXAI_MODELS, formatLocalDateStamp, isMixedContentBlocked, useTerminvoxStore, type SettingsTab } from "../store/useTerminvoxStore";
 
-const auditDateFormatter = new Intl.DateTimeFormat("ru-RU", {
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-  second: "2-digit",
-  timeZoneName: "shortOffset",
-});
+function formatAuditTimestamp(ts: number): string {
+  try {
+    return new Intl.DateTimeFormat("ru-RU", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      timeZoneName: "shortOffset",
+    }).format(new Date(ts));
+  } catch {
+    return new Date(ts).toLocaleString("ru-RU");
+  }
+}
 
 export function SettingsAccountModal() {
   const settingsOpen = useTerminvoxStore((s) => s.settingsOpen);
@@ -58,6 +65,8 @@ export function SettingsAccountModal() {
   const setTerminalFontSize = useTerminvoxStore((s) => s.setTerminalFontSize);
   const cursorBlink = useTerminvoxStore((s) => s.cursorBlink);
   const setCursorBlink = useTerminvoxStore((s) => s.setCursorBlink);
+  const terminalSyntaxHighlight = useTerminvoxStore((s) => s.terminalSyntaxHighlight);
+  const setTerminalSyntaxHighlight = useTerminvoxStore((s) => s.setTerminalSyntaxHighlight);
 
   const voxAiConfig = useTerminvoxStore((s) => s.voxAiConfig);
   const setVoxAiConfig = useTerminvoxStore((s) => s.setVoxAiConfig);
@@ -142,7 +151,7 @@ export function SettingsAccountModal() {
     a.href = url;
     a.download = `terminvox-backup-${formatLocalDateStamp()}.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleImportBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -332,31 +341,38 @@ export function SettingsAccountModal() {
                   )}
                 </div>
               )}
-              {mixedContentBlocked && (
-                <div
-                  style={{
-                    marginTop: 4,
-                    padding: "8px 10px",
-                    borderRadius: 10,
-                    border: "1px solid var(--tvx-warning)",
-                    background: "rgba(251, 191, 36, 0.1)",
-                    color: "var(--tvx-warning)",
-                    fontSize: 12,
-                    lineHeight: 1.45,
-                  }}
-                >
-                  Браузер блокирует обращение с HTTPS-страницы к HTTP-адресу ({syncServerUrl}) из-за политики Mixed Content. Откройте напрямую{" "}
-                  <a
-                    href={syncServerUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    style={{ color: "var(--tvx-accent)", textDecoration: "underline" }}
+              {mixedContentBlocked && (() => {
+                const safeSyncUrl = normalizeGatewayUrl(syncServerUrl);
+                return (
+                  <div
+                    style={{
+                      marginTop: 4,
+                      padding: "8px 10px",
+                      borderRadius: 10,
+                      border: "1px solid var(--tvx-warning)",
+                      background: "rgba(251, 191, 36, 0.1)",
+                      color: "var(--tvx-warning)",
+                      fontSize: 12,
+                      lineHeight: 1.45,
+                    }}
                   >
-                    {syncServerUrl}
-                  </a>{" "}
-                  либо настройте HTTPS перед шлюзом. Нативное приложение (ПК/Android/iOS) подключается без этого ограничения.
-                </div>
-              )}
+                    Браузер блокирует обращение с HTTPS-страницы к HTTP-адресу ({syncServerUrl}) из-за политики Mixed Content. Откройте напрямую{" "}
+                    {safeSyncUrl ? (
+                      <a
+                        href={safeSyncUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        style={{ color: "var(--tvx-accent)", textDecoration: "underline" }}
+                      >
+                        {safeSyncUrl}
+                      </a>
+                    ) : (
+                      <span>корректный URL</span>
+                    )}{" "}
+                    либо настройте HTTPS перед шлюзом. Нативное приложение (ПК/Android/iOS) подключается без этого ограничения.
+                  </div>
+                );
+              })()}
             </div>
 
             {authUser ? (
@@ -486,7 +502,7 @@ export function SettingsAccountModal() {
                     {log.action} · <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-accent)" }}>{log.target}</span>
                   </span>
                   <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)" }}>
-                    {auditDateFormatter.format(new Date(log.timestamp))}
+                    {formatAuditTimestamp(log.timestamp)}
                   </span>
                 </div>
               ))}
@@ -519,9 +535,13 @@ export function SettingsAccountModal() {
                     setFeedback("Мастер-пароль должен содержать минимум 6 символов.");
                     return;
                   }
-                  await initializeVaultWithPassword(newMasterPw);
-                  setNewMasterPw("");
-                  setFeedback("Сейф перешифрован новым мастер-паролем.");
+                  try {
+                    await initializeVaultWithPassword(newMasterPw);
+                    setNewMasterPw("");
+                    setFeedback("Сейф перешифрован новым мастер-паролем.");
+                  } catch (err) {
+                    setFeedback(err instanceof Error ? err.message : "Не удалось обновить мастер-пароль.");
+                  }
                 }}
               >
                 Применить пароль
@@ -602,6 +622,14 @@ export function SettingsAccountModal() {
                 <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Мигающий курсор</span>
                 <Switch aria-label="Мигающий курсор" checked={cursorBlink} onCheckedChange={setCursorBlink} />
               </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Подсветка синтаксиса</span>
+                <Switch
+                  aria-label="Подсветка синтаксиса"
+                  checked={terminalSyntaxHighlight}
+                  onCheckedChange={setTerminalSyntaxHighlight}
+                />
+              </div>
               <div style={{ flex: "1 1 180px", maxWidth: "100%" }}>
                 <SearchField aria-label="Поиск темы" size="sm" value={themeQuery} onValueChange={setThemeQuery} placeholder="Dracula, Nord..." />
               </div>
@@ -640,6 +668,25 @@ export function SettingsAccountModal() {
                       <span>{th.name}</span>
                       {isCurrent && <span style={{ color: "var(--tvx-accent)" }}>●</span>}
                     </div>
+                    <div
+                      style={{
+                        fontFamily: "var(--tvx-mono)",
+                        fontSize: 10.5,
+                        lineHeight: 1.35,
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                    >
+                      <span style={{ color: th.brightRed, fontWeight: 700 }}>root</span>
+                      <span style={{ color: th.brightBlack }}>@</span>
+                      <span style={{ color: th.brightMagenta, fontWeight: 700 }}>vps</span>
+                      <span style={{ color: th.brightBlack }}>:</span>
+                      <span style={{ color: th.brightCyan, fontWeight: 700 }}>/etc</span>
+                      <span style={{ color: th.brightRed, fontWeight: 700 }}># </span>
+                      <span style={{ color: th.brightGreen, fontWeight: 700 }}>ls</span>{" "}
+                      <span style={{ color: th.brightYellow, fontWeight: 700 }}>-la</span>
+                    </div>
                     <div style={{ display: "flex", gap: 3 }}>
                       {[th.red, th.green, th.yellow, th.blue, th.magenta, th.cyan].map((hex, i) => (
                         <span key={i} style={{ flex: 1, height: 4, background: hex }} />
@@ -661,11 +708,15 @@ export function SettingsAccountModal() {
                 size="sm"
                 onClick={async () => {
                   if (!itermXml.trim()) return;
-                  const theme = parseItermColorsXml(itermXml, itermName.trim() || "Custom iTerm2");
-                  await addCustomTheme(theme);
-                  await setDefaultTheme(theme.id);
-                  setItermXml("");
-                  setFeedback(`Тема "${theme.name}" добавлена.`);
+                  try {
+                    const theme = parseItermColorsXml(itermXml, itermName.trim() || "Custom iTerm2");
+                    await addCustomTheme(theme);
+                    await setDefaultTheme(theme.id);
+                    setItermXml("");
+                    setFeedback(`Тема "${theme.name}" добавлена.`);
+                  } catch (err) {
+                    setFeedback(err instanceof Error ? err.message : "Не удалось разобрать XML .itermcolors.");
+                  }
                 }}
               >
                 Импорт
@@ -702,6 +753,25 @@ export function SettingsAccountModal() {
                   placeholder={DEFAULT_VOXAI_MODELS[voxAiConfig.provider]}
                 />
               </div>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <label htmlFor="ai-endpoint" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
+                Endpoint URL (опционально для Self-Hosted Ollama / OpenAI-compatible)
+              </label>
+              <Input
+                id="ai-endpoint"
+                aria-label="Endpoint URL VoxAI"
+                size="sm"
+                value={voxAiConfig.endpoint}
+                onValueChange={(endpoint) => setVoxAiConfig({ endpoint })}
+                placeholder={
+                  voxAiConfig.provider === "ollama"
+                    ? "http://127.0.0.1:11434/api/chat"
+                    : voxAiConfig.provider === "openai"
+                      ? "https://api.openai.com/v1/chat/completions"
+                      : "По умолчанию (Google Gemini API)"
+                }
+              />
             </div>
             <Input
               aria-label="API ключ VoxAI"

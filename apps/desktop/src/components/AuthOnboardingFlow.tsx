@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Button, Checkbox, Glass, Input, SegmentedControl } from "glisse";
 import { buildImportedEntities, parseOpenSshConfig, type HostConfig, type PortForwardRule } from "@terminvox/core";
+import { normalizeGatewayUrl } from "@terminvox/transport";
 import { useIsMobile } from "../hooks/useIsMobile";
 import { backend, isMixedContentBlocked, useTerminvoxStore } from "../store/useTerminvoxStore";
 import { TerminvoxLogo } from "./TerminvoxLogo";
@@ -277,6 +278,7 @@ export function AuthOnboardingFlow() {
                 {!gatewayOnline && (() => {
                   const trimmedUrl = syncServerUrl.trim();
                   if (isMixedContentBlocked(trimmedUrl)) {
+                    const safeHref = normalizeGatewayUrl(trimmedUrl);
                     return (
                       <div
                         style={{
@@ -290,12 +292,18 @@ export function AuthOnboardingFlow() {
                         }}
                       >
                         Со страницы HTTPS браузер блокирует подключение к <code>http://</code>-шлюзу (Mixed Content).{" "}
-                        <a
-                          href={trimmedUrl}
-                          style={{ color: "var(--tvx-accent)", textDecoration: "underline", wordBreak: "break-all" }}
-                        >
-                          Открыть напрямую {trimmedUrl}
-                        </a>{" "}
+                        {safeHref ? (
+                          <a
+                            href={safeHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            style={{ color: "var(--tvx-accent)", textDecoration: "underline", wordBreak: "break-all" }}
+                          >
+                            Открыть напрямую {safeHref}
+                          </a>
+                        ) : (
+                          <span>Укажите корректный http/https адрес шлюза</span>
+                        )}{" "}
                         или настройте HTTPS (Caddy/Nginx), либо выберите локальный режим ниже.
                       </div>
                     );

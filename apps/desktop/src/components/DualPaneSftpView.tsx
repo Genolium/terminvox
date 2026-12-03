@@ -1,15 +1,70 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EditorState } from "@codemirror/state";
 import { EditorView, basicSetup } from "codemirror";
 import { javascript } from "@codemirror/lang-javascript";
 import { json } from "@codemirror/lang-json";
 import { yaml } from "@codemirror/lang-yaml";
 import { oneDark } from "@codemirror/theme-one-dark";
-import { Button, Input, Modal, Progress, SegmentedControl, Select, Switch } from "glisse";
+import { Button, Checkbox, Dialog, Input, Modal, Progress, SegmentedControl, Select, Switch } from "glisse";
 import { fromBase64, getThemeById, toBase64 } from "@terminvox/core";
 import { isTauriEnvironment, type SftpEntry } from "@terminvox/transport";
 import { useIsMobile } from "../hooks/useIsMobile";
 import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
+
+const MAX_BROWSER_UPLOAD_BYTES = 15 * 1024 * 1024;
+const OCTAL_MODE_RE = /^[0-7]{3,4}$/;
+
+function sanitizeFileName(raw: string): string {
+  const leaf = raw.replace(/^.*[/\\]/, "").replace(/[\x00-\x1f\x7f]/g, "").trim();
+  if (!leaf || leaf === "." || leaf === "..") {
+    throw new Error(`Недопустимое имя файла или папки: "${raw}"`);
+  }
+  return leaf;
+}
+
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 Б";
+  if (bytes < 1024) return `${bytes} Б`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КБ`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} ГБ`;
+}
+
+function parseBreadcrumbSegments(pathVal: string): Array<{ label: string; path: string }> {
+  if (!pathVal || pathVal === ".") return [{ label: "~", path: "." }];
+  if (pathVal.includes("\\") || /^[A-Za-z]:/.test(pathVal)) {
+    const clean = pathVal.replace(/[\\]+$/, "");
+    const parts = clean.split("\\").filter(Boolean);
+    if (parts.length === 0) return [{ label: "C:\\", path: "C:\\" }];
+    return parts.map((part, idx) => {
+      const slice = parts.slice(0, idx + 1);
+      const joined = idx === 0 && /^[A-Za-z]:$/.test(part) ? `${part}\\` : slice.join("\\");
+      return { label: idx === 0 ? joined : part, path: joined };
+    });
+  }
+  const parts = pathVal.split("/").filter(Boolean);
+  const segs: Array<{ label: string; path: string }> = [{ label: "/", path: "/" }];
+  let acc = "";
+  for (const part of parts) {
+    acc += `/${part}`;
+    segs.push({ label: part, path: acc });
+  }
+  return segs;
+}
+
+function normalizeOctalThreeDigits(mode: string): string | null {
+  const trimmed = mode.trim();
+  if (!OCTAL_MODE_RE.test(trimmed)) return null;
+  return trimmed.slice(-3);
+}
+
+function toggleOctalBit(mode: string, groupIdx: 0 | 1 | 2, bitMask: 4 | 2 | 1): string {
+  const three = normalizeOctalThreeDigits(mode) ?? "644";
+  const prefix = mode.trim().length === 4 ? mode.trim()[0] : "0";
+  const digits = three.split("").map((ch) => Number.parseInt(ch, 10));
+  digits[groupIdx] ^= bitMask;
+  return `${prefix}${digits.join("")}`;
+}
 
 function isNativeDesktop(): boolean {
   return (
@@ -55,13 +110,20 @@ export function DualPaneSftpView() {
   const openHostSession = useTerminvoxStore((s) => s.openHostSession);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
   const sftpInitialHostId = useTerminvoxStore((s) => s.sftpInitialHostId);
+  const clearSftpInitialHostId = useTerminvoxStore((s) => s.clearSftpInitialHostId);
   const sftpTarget = useTerminvoxStore((s) => s.sftpTarget);
   const appTheme = getThemeById(snapshot.defaultThemeId, snapshot.customThemes);
   const skipAutoLoadRef = useRef<{ left?: boolean; right?: boolean }>({});
   const loadSeqRef = useRef<{ left: number; right: number }>({ left: 0, right: 0 });
 
-  const sshSessions = Object.values(sessions).filter((s) => s.kind === "ssh" && s.status === "connected");
-  const savedHosts = snapshot.hosts.filter((h) => !h.deleted && h.protocol === "ssh");
+  const sshSessions = useMemo(
+    () => Object.values(sessions).filter((s) => s.kind === "ssh" && s.status === "connected"),
+    [sessions]
+  );
+  const savedHosts = useMemo(
+    () => snapshot.hosts.filter((h) => !h.deleted && h.protocol === "ssh"),
+    [snapshot.hosts]
+  );
 
   const [leftSource, setLeftSource] = useState<string>("local");
   const [rightSource, setRightSource] = useState<string>(sshSessions[0]?.id || "");
@@ -69,61 +131,91 @@ export function DualPaneSftpView() {
   const [rightPath, setRightPath] = useState<string>(".");
   const [leftEntries, setLeftEntries] = useState<SftpEntry[]>([]);
   const [rightEntries, setRightEntries] = useState<SftpEntry[]>([]);
+  const [leftFilter, setLeftFilter] = useState("");
+  const [rightFilter, setRightFilter] = useState("");
   const [showHidden, setShowHidden] = useState(true);
   const [mobilePane, setMobilePane] = useState<"left" | "right">(() => (sshSessions.length > 0 ? "right" : "left"));
   const [localFsCloudDisabled, setLocalFsCloudDisabled] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [statusIsError, setStatusIsError] = useState(false);
   const [dragHoverSide, setDragHoverSide] = useState<"left" | "right" | null>(null);
-  const browserUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const leftUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const rightUploadInputRef = useRef<HTMLInputElement | null>(null);
+
+  const reportStatus = useCallback((msg: string, isError = false) => {
+    setStatusMessage(msg);
+    setStatusIsError(isError);
+  }, []);
 
   // CodeMirror editor modal state
   const [editorTarget, setEditorTarget] = useState<{ sessionId: string; path: string; content: string } | null>(null);
   const [useSudoSave, setUseSudoSave] = useState(false);
   const [showDiffPreview, setShowDiffPreview] = useState(false);
   const [diffText, setDiffText] = useState("");
-  const editorHostRef = useRef<HTMLDivElement | null>(null);
+  const [editorHostNode, setEditorHostNode] = useState<HTMLDivElement | null>(null);
   const editorViewRef = useRef<EditorView | null>(null);
 
-  // chmod modal state
-  const [chmodTarget, setChmodTarget] = useState<{ sessionId: string; entry: SftpEntry } | null>(null);
+  // New folder, delete confirmation & chmod modal states
+  const [mkdirTarget, setMkdirTarget] = useState<{ side: "left" | "right"; source: string; dirPath: string } | null>(null);
+  const [mkdirName, setMkdirName] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState<{ side: "left" | "right"; source: string; entry: SftpEntry } | null>(null);
+  const [chmodTarget, setChmodTarget] = useState<{ side: "left" | "right"; sessionId: string; entry: SftpEntry } | null>(null);
   const [octalMode, setOctalMode] = useState("0644");
+
+  const applyPaneSource = (side: "left" | "right", nextSource: string) => {
+    const prevSource = side === "left" ? leftSource : rightSource;
+    const prevWasLocal = prevSource === "local";
+    const nextIsLocal = nextSource === "local";
+    if (prevWasLocal !== nextIsLocal) {
+      if (side === "left") {
+        setLeftPath(nextIsLocal ? "" : ".");
+        setLeftEntries([]);
+      } else {
+        setRightPath(nextIsLocal ? "" : ".");
+        setRightEntries([]);
+      }
+    }
+    if (side === "left") setLeftSource(nextSource);
+    else setRightSource(nextSource);
+  };
 
   const handleSelectSource = async (side: "left" | "right", val: string) => {
     if (val.startsWith("host:")) {
       const hostId = val.slice(5);
       const existingSess = sshSessions.find((s) => s.hostId === hostId);
       if (existingSess) {
-        if (side === "left") setLeftSource(existingSess.id);
-        else setRightSource(existingSess.id);
+        applyPaneSource(side, existingSess.id);
         return;
       }
       const host = savedHosts.find((h) => h.id === hostId);
       if (!host) return;
-      setStatusMessage(`Подключение SFTP к ${host.label}...`);
+      reportStatus(`Подключение SFTP к ${host.label}...`);
       const sid = await openHostSession(host, { switchToShell: false });
       const created = useTerminvoxStore.getState().sessions[sid];
       if (created?.status === "connected") {
-        if (side === "left") setLeftSource(sid);
-        else setRightSource(sid);
-        setStatusMessage(`SFTP подключён к ${host.label}`);
+        applyPaneSource(side, sid);
+        reportStatus(`SFTP подключён к ${host.label}`);
       } else {
-        setStatusMessage(`Не удалось автоматически подключить ${host.label} — проверьте учётные данные или откройте вкладку терминала.`);
+        reportStatus(
+          `Не удалось автоматически подключить ${host.label} — проверьте учётные данные или откройте вкладку терминала.`,
+          true
+        );
       }
       return;
     }
-    if (side === "left") setLeftSource(val);
-    else setRightSource(val);
+    applyPaneSource(side, val);
   };
 
   useEffect(() => {
     if (sftpInitialHostId) {
+      clearSftpInitialHostId();
       void handleSelectSource("right", `host:${sftpInitialHostId}`);
       return;
     }
     if (!rightSource && sshSessions[0]) {
-      setRightSource(sshSessions[0].id);
+      applyPaneSource("right", sshSessions[0].id);
     }
-  }, [sftpInitialHostId]);
+  }, [sftpInitialHostId, clearSftpInitialHostId]);
 
   const loadPane = async (side: "left" | "right", source: string, pathVal: string) => {
     if (!source || source.startsWith("host:")) return;
@@ -161,7 +253,7 @@ export function DualPaneSftpView() {
         else setRightEntries([]);
         return;
       }
-      setStatusMessage(errMsg);
+      reportStatus(errMsg, true);
     }
   };
 
@@ -196,20 +288,23 @@ export function DualPaneSftpView() {
     if (rightSource) void loadPane("right", rightSource, rightPath);
   }, [rightSource]);
 
-  // Mount CodeMirror 6 editor when editorTarget opens
+  // Mount CodeMirror 6 editor when editorTarget opens or theme switches
   useEffect(() => {
-    if (!editorTarget || !editorHostRef.current) return;
-    const ext = editorTarget.path.endsWith(".json")
+    if (!editorTarget || !editorHostNode) return;
+    const lowerPath = editorTarget.path.toLowerCase();
+    const ext = lowerPath.endsWith(".json")
       ? [json()]
-      : editorTarget.path.endsWith(".yml") || editorTarget.path.endsWith(".yaml")
+      : lowerPath.endsWith(".yml") || lowerPath.endsWith(".yaml")
         ? [yaml()]
-        : [javascript()];
+        : /\.(?:[cm]?[jt]sx?)$/.test(lowerPath)
+          ? [javascript({ typescript: /\.tsx?$/.test(lowerPath), jsx: /\.[jt]sx$/.test(lowerPath) })]
+          : [];
 
     const state = EditorState.create({
       doc: editorTarget.content,
       extensions: appTheme.isDark ? [basicSetup, oneDark, ...ext] : [basicSetup, ...ext],
     });
-    const view = new EditorView({ state, parent: editorHostRef.current });
+    const view = new EditorView({ state, parent: editorHostNode });
     editorViewRef.current = view;
     setShowDiffPreview(false);
 
@@ -217,7 +312,7 @@ export function DualPaneSftpView() {
       view.destroy();
       editorViewRef.current = null;
     };
-  }, [editorTarget]);
+  }, [editorTarget, editorHostNode, appTheme.isDark]);
 
   const openRemoteEditor = async (sessionId: string, entry: SftpEntry) => {
     if (entry.isDirectory) return;
@@ -225,7 +320,7 @@ export function DualPaneSftpView() {
       const file = await backend.sftpReadFile(sessionId, entry.path);
       setEditorTarget({ sessionId, path: file.path, content: file.content });
     } catch (err) {
-      setStatusMessage(err instanceof Error ? err.message : String(err));
+      reportStatus(err instanceof Error ? err.message : String(err), true);
     }
   };
 
@@ -248,12 +343,12 @@ export function DualPaneSftpView() {
     try {
       const nextText = editorViewRef.current.state.doc.toString();
       await backend.sftpWriteFile(editorTarget.sessionId, editorTarget.path, nextText, useSudoSave);
-      setStatusMessage(`Файл сохранён по SFTP: ${editorTarget.path}`);
+      reportStatus(`Файл сохранён по SFTP: ${editorTarget.path}`);
       setEditorTarget(null);
       if (rightSource === editorTarget.sessionId) void loadPane("right", rightSource, rightPath);
       if (leftSource === editorTarget.sessionId) void loadPane("left", leftSource, leftPath);
     } catch (err) {
-      setStatusMessage(err instanceof Error ? err.message : String(err));
+      reportStatus(err instanceof Error ? err.message : String(err), true);
     }
   };
 
@@ -261,27 +356,34 @@ export function DualPaneSftpView() {
     setDragHoverSide(null);
     if (!source || source === "local" || files.length === 0) return;
     try {
+      let uploaded = 0;
       for (const file of Array.from(files)) {
+        if (file.size > MAX_BROWSER_UPLOAD_BYTES) {
+          throw new Error(`Файл "${file.name}" превышает лимит загрузки браузера (15 МБ). Используйте локальный SFTP или приложение для больших файлов.`);
+        }
+        const safeName = sanitizeFileName(file.name);
         const buf = new Uint8Array(await file.arrayBuffer());
         const b64 = toBase64(buf);
-        const target = dirPath.endsWith("/") ? `${dirPath}${file.name}` : `${dirPath}/${file.name}`;
+        const target = dirPath.endsWith("/") ? `${dirPath}${safeName}` : `${dirPath}/${safeName}`;
         await backend.sftpWriteFile(source, target, b64, false, "base64");
+        uploaded += 1;
       }
-      setStatusMessage(`Загружено файлов (Drag & Drop): ${files.length}`);
+      reportStatus(`Загружено файлов: ${uploaded}`);
       void loadPane(side, source, dirPath);
     } catch (err) {
-      setStatusMessage(err instanceof Error ? err.message : String(err));
+      reportStatus(err instanceof Error ? err.message : String(err), true);
     }
   };
 
   const triggerBrowserDownload = (fileName: string, bytes: Uint8Array) => {
+    const safeName = sanitizeFileName(fileName);
     const copy = new Uint8Array(bytes.byteLength);
     copy.set(bytes);
     const blob = new Blob([copy]);
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = fileName;
+    link.download = safeName;
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -297,58 +399,62 @@ export function DualPaneSftpView() {
     if (!src) return;
 
     try {
+      const safeName = sanitizeFileName(entry.name);
       if (src === "local" && dst && dst !== "local") {
-        const targetPath = dstDir.endsWith("/") ? `${dstDir}${entry.name}` : `${dstDir}/${entry.name}`;
+        const targetPath = dstDir.endsWith("/") ? `${dstDir}${safeName}` : `${dstDir}/${safeName}`;
         if (isNativeDesktop()) {
           const b64 = await invokeTauriCommand<string>("read_local_file_base64", { path: entry.path });
           await backend.sftpWriteFile(dst, targetPath, b64, false, "base64");
         } else {
           await backend.sftpUploadLocal(dst, entry.path, targetPath);
         }
-        setStatusMessage(`Загружен на сервер: ${entry.name}`);
+        reportStatus(`Загружен на сервер: ${safeName}`);
         void loadPane(toSide, dst, dstDir);
       } else if (src !== "local" && (!dst || dst === "local")) {
         if (isNativeDesktop() && dst === "local") {
           const sep = dstDir.includes("\\") ? "\\" : "/";
-          const targetPath = dstDir.endsWith(sep) ? `${dstDir}${entry.name}` : `${dstDir}${sep}${entry.name}`;
+          const targetPath = dstDir.endsWith(sep) ? `${dstDir}${safeName}` : `${dstDir}${sep}${safeName}`;
           const file = await backend.sftpReadFile(src, entry.path, "base64");
           const contentBase64 =
             file.encoding === "base64" ? file.content : toBase64(new TextEncoder().encode(file.content));
           await invokeTauriCommand<number>("write_local_file_base64", { path: targetPath, contentBase64 });
-          setStatusMessage(`Скачан локально: ${targetPath}`);
+          reportStatus(`Скачан локально: ${targetPath}`);
           void loadPane(toSide, dst, dstDir);
         } else if (localFsCloudDisabled || !dst) {
           const file = await backend.sftpReadFile(src, entry.path, "base64");
           const bytes =
             file.encoding === "base64" ? fromBase64(file.content) : new TextEncoder().encode(file.content);
-          triggerBrowserDownload(entry.name, bytes);
-          setStatusMessage(`Скачивание начато: ${entry.name}`);
+          triggerBrowserDownload(safeName, bytes);
+          reportStatus(`Скачивание начато: ${safeName}`);
         } else {
           const sep = dstDir.includes("\\") ? "\\" : "/";
-          const targetPath = dstDir.endsWith(sep) ? `${dstDir}${entry.name}` : `${dstDir}${sep}${entry.name}`;
+          const targetPath = dstDir.endsWith(sep) ? `${dstDir}${safeName}` : `${dstDir}${sep}${safeName}`;
           await backend.sftpDownloadLocal(src, entry.path, targetPath);
-          setStatusMessage(`Скачан локально: ${targetPath}`);
+          reportStatus(`Скачан локально: ${targetPath}`);
           void loadPane(toSide, dst, dstDir);
         }
       } else if (src !== "local" && dst && dst !== "local") {
-        const targetPath = dstDir.endsWith("/") ? `${dstDir}${entry.name}` : `${dstDir}/${entry.name}`;
+        const targetPath = dstDir.endsWith("/") ? `${dstDir}${safeName}` : `${dstDir}/${safeName}`;
         await backend.sftpTransferRemoteToRemote(src, entry.path, dst, targetPath);
-        setStatusMessage(`Передан по Remote ↔ Remote: ${entry.name}`);
+        reportStatus(`Передан по Remote ↔ Remote: ${safeName}`);
         void loadPane(toSide, dst, dstDir);
       }
     } catch (err) {
-      setStatusMessage(err instanceof Error ? err.message : String(err));
+      reportStatus(err instanceof Error ? err.message : String(err), true);
     }
   };
 
-  const sourceOptions = [
-    { value: "", label: "Выберите сервер..." },
-    { value: "local", label: "Локальный компьютер" },
-    ...sshSessions.map((s) => ({ value: s.id, label: `Открытая сессия: ${s.title}` })),
-    ...savedHosts
-      .filter((h) => !sshSessions.some((s) => s.hostId === h.id))
-      .map((h) => ({ value: `host:${h.id}`, label: `Подключить: ${h.label} (${h.address})` })),
-  ];
+  const sourceOptions = useMemo(
+    () => [
+      { value: "", label: "Выберите сервер..." },
+      { value: "local", label: "Локальный компьютер" },
+      ...sshSessions.map((s) => ({ value: s.id, label: `Открытая сессия: ${s.title}` })),
+      ...savedHosts
+        .filter((h) => !sshSessions.some((s) => s.hostId === h.id))
+        .map((h) => ({ value: `host:${h.id}`, label: `Подключить: ${h.label} (${h.address})` })),
+    ],
+    [sshSessions, savedHosts]
+  );
 
   const renderPane = (
     side: "left" | "right",
@@ -357,8 +463,17 @@ export function DualPaneSftpView() {
     setPathVal: (v: string) => void,
     entries: SftpEntry[]
   ) => {
-    const visible = showHidden ? entries : entries.filter((e) => !e.name.startsWith("."));
+    const filterTerm = (side === "left" ? leftFilter : rightFilter).trim().toLowerCase();
+    const setFilterTerm = side === "left" ? setLeftFilter : setRightFilter;
+    const uploadRef = side === "left" ? leftUploadInputRef : rightUploadInputRef;
+    const oppositeSource = side === "left" ? rightSource : leftSource;
+    const visible = entries.filter((e) => {
+      if (!showHidden && e.name.startsWith(".")) return false;
+      if (filterTerm && !e.name.toLowerCase().includes(filterTerm)) return false;
+      return true;
+    });
     const isDropZone = source && source !== "local";
+    const breadcrumbs = source ? parseBreadcrumbSegments(pathVal) : [];
     return (
       <div
         onDragOver={(e) => {
@@ -388,54 +503,92 @@ export function DualPaneSftpView() {
             padding: isMobile ? "8px 10px" : "10px 14px",
             borderBottom: "1px solid var(--tvx-border)",
             display: "flex",
+            flexDirection: "column",
             gap: 8,
-            alignItems: "center",
-            flexWrap: "wrap",
           }}
         >
-          <div style={{ minWidth: isMobile ? "100%" : 190 }}>
-            <Select
-              aria-label={`Источник ${side}`}
-              size="sm"
-              value={source}
-              onValueChange={(v) => void handleSelectSource(side, v)}
-              items={sourceOptions}
-            />
-          </div>
-          <div style={{ flex: 1, minWidth: 140 }}>
-            <Input
-              aria-label={`Путь ${side}`}
-              size="sm"
-              value={pathVal}
-              onValueChange={setPathVal}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void loadPane(side, source, pathVal);
-              }}
-            />
-          </div>
-          <Button
-            size="sm"
-            onClick={() => {
-              const parent = getParentDirPath(pathVal);
-              void loadPane(side, source, parent);
-            }}
-          >
-            Вверх
-          </Button>
-          {source && source !== "local" && (
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <div style={{ minWidth: isMobile ? "100%" : 190 }}>
+              <Select
+                aria-label={`Источник ${side}`}
+                size="sm"
+                value={source}
+                onValueChange={(v) => void handleSelectSource(side, v)}
+                items={sourceOptions}
+              />
+            </div>
+            <div style={{ flex: 1, minWidth: 140 }}>
+              <Input
+                aria-label={`Путь ${side}`}
+                size="sm"
+                value={pathVal}
+                onValueChange={setPathVal}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void loadPane(side, source, pathVal);
+                }}
+              />
+            </div>
             <Button
               size="sm"
-              onClick={async () => {
-                const name = window.prompt("Имя новой папки:");
-                if (name) {
-                  const next = pathVal.endsWith("/") ? `${pathVal}${name}` : `${pathVal}/${name}`;
-                  await backend.sftpMkdir(source, next);
-                  void loadPane(side, source, pathVal);
-                }
+              onClick={() => {
+                const parent = getParentDirPath(pathVal);
+                void loadPane(side, source, parent);
               }}
             >
-              + Папка
+              Вверх
             </Button>
+            {source && (
+              <Button size="sm" onClick={() => void loadPane(side, source, pathVal)}>
+                Обновить
+              </Button>
+            )}
+            {source && source !== "local" && (
+              <Button
+                size="sm"
+                onClick={() => {
+                  setMkdirName("");
+                  setMkdirTarget({ side, source, dirPath: pathVal });
+                }}
+              >
+                + Папка
+              </Button>
+            )}
+          </div>
+          {source && !(source === "local" && localFsCloudDisabled) && (
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <div className="tvx-no-scrollbar" style={{ display: "flex", alignItems: "center", gap: 4, overflowX: "auto", minWidth: 0, flex: 1 }}>
+                {breadcrumbs.map((seg, idx) => (
+                  <span key={`${seg.path}-${idx}`} style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                    {idx > 0 && <span style={{ color: "var(--tvx-muted)", fontSize: 11 }}>/</span>}
+                    <button
+                      type="button"
+                      onClick={() => void loadPane(side, source, seg.path)}
+                      style={{
+                        border: "none",
+                        background: idx === breadcrumbs.length - 1 ? "var(--tvx-accent-soft)" : "transparent",
+                        color: idx === breadcrumbs.length - 1 ? "var(--tvx-accent)" : "var(--tvx-text-secondary)",
+                        fontFamily: "var(--tvx-mono)",
+                        fontSize: 11,
+                        padding: "2px 6px",
+                        borderRadius: 6,
+                        cursor: "pointer",
+                      }}
+                    >
+                      {seg.label}
+                    </button>
+                  </span>
+                ))}
+              </div>
+              <div style={{ width: isMobile ? "100%" : 170 }}>
+                <Input
+                  aria-label={`Фильтр файлов ${side}`}
+                  size="sm"
+                  value={filterTerm}
+                  onValueChange={setFilterTerm}
+                  placeholder="Фильтр..."
+                />
+              </div>
+            </div>
           )}
         </div>
 
@@ -473,7 +626,7 @@ export function DualPaneSftpView() {
                 Прямой обзор локальных дисков доступен в настольном приложении Terminvox или при локальном шлюзе. В браузере загружайте файлы с устройства прямо на сервер и скачивайте файлы кнопкой ←.
               </span>
               <input
-                ref={browserUploadInputRef}
+                ref={uploadRef}
                 type="file"
                 multiple
                 style={{ display: "none" }}
@@ -491,8 +644,8 @@ export function DualPaneSftpView() {
               <Button
                 size="sm"
                 variant="filled"
-                disabled={!(side === "left" ? rightSource && rightSource !== "local" : leftSource && leftSource !== "local")}
-                onClick={() => browserUploadInputRef.current?.click()}
+                disabled={!(oppositeSource && oppositeSource !== "local")}
+                onClick={() => uploadRef.current?.click()}
               >
                 Выбрать файлы и загрузить на сервер
               </Button>
@@ -534,7 +687,7 @@ export function DualPaneSftpView() {
                       </button>
                     </td>
                     <td style={{ padding: "7px 6px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)", whiteSpace: "nowrap" }}>
-                      {entry.isDirectory ? "DIR" : `${entry.size} Б`}
+                      {entry.isDirectory ? "DIR" : formatFileSize(entry.size)}
                     </td>
                     {!isMobile && (
                       <td style={{ padding: "7px 6px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "var(--tvx-emerald)" }}>
@@ -542,7 +695,7 @@ export function DualPaneSftpView() {
                           <button
                             type="button"
                             onClick={() => {
-                              setChmodTarget({ sessionId: source, entry });
+                              setChmodTarget({ side, sessionId: source, entry });
                               setOctalMode(entry.modeOctal);
                             }}
                             style={{
@@ -562,7 +715,7 @@ export function DualPaneSftpView() {
                     )}
                     <td style={{ padding: "7px 6px", textAlign: "right" }}>
                       <div style={{ display: "inline-flex", gap: 6 }}>
-                        {!entry.isDirectory && (source === "local" ? Boolean(rightSource && rightSource !== "local") : true) && (
+                        {!entry.isDirectory && (source === "local" ? Boolean(oppositeSource && oppositeSource !== "local") : true) && (
                           <Button size="sm" onClick={() => void handleTransfer(side, entry)}>
                             {side === "left" ? "→" : "←"}
                           </Button>
@@ -571,10 +724,8 @@ export function DualPaneSftpView() {
                           <Button
                             size="sm"
                             destructive
-                            onClick={async () => {
-                              await backend.sftpDelete(source, entry.path, entry.isDirectory);
-                              void loadPane(side, source, pathVal);
-                            }}
+                            aria-label={`Удалить ${entry.name}`}
+                            onClick={() => setDeleteTarget({ side, source, entry })}
                           >
                             ×
                           </Button>
@@ -609,7 +760,11 @@ export function DualPaneSftpView() {
           </p>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          {statusMessage && <span style={{ fontSize: 12.5, color: "var(--tvx-emerald)" }}>{statusMessage}</span>}
+          {statusMessage && (
+            <span style={{ fontSize: 12.5, color: statusIsError ? "var(--tvx-danger)" : "var(--tvx-emerald)" }}>
+              {statusMessage}
+            </span>
+          )}
           <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Скрытые файлы</span>
           <Switch aria-label="Показывать скрытые файлы" checked={showHidden} onCheckedChange={setShowHidden} />
         </div>
@@ -697,7 +852,7 @@ export function DualPaneSftpView() {
         }
       >
         <div
-          ref={editorHostRef}
+          ref={setEditorHostNode}
           style={{
             display: showDiffPreview ? "none" : "block",
             height: 400,
@@ -726,6 +881,90 @@ export function DualPaneSftpView() {
         )}
       </Modal>
 
+      {/* Create Remote Directory Modal */}
+      <Modal
+        open={Boolean(mkdirTarget)}
+        onOpenChange={(open) => {
+          if (!open) setMkdirTarget(null);
+        }}
+        title="Создать папку на сервере"
+        size="sm"
+        footer={
+          <div style={{ display: "flex", gap: 8 }}>
+            <Button onClick={() => setMkdirTarget(null)}>Отмена</Button>
+            <Button
+              variant="filled"
+              onClick={async () => {
+                if (!mkdirTarget) return;
+                try {
+                  const safeFolder = sanitizeFileName(mkdirName);
+                  const next = mkdirTarget.dirPath.endsWith("/")
+                    ? `${mkdirTarget.dirPath}${safeFolder}`
+                    : `${mkdirTarget.dirPath}/${safeFolder}`;
+                  await backend.sftpMkdir(mkdirTarget.source, next);
+                  reportStatus(`Создана папка: ${safeFolder}`);
+                  const { side, source, dirPath } = mkdirTarget;
+                  setMkdirTarget(null);
+                  void loadPane(side, source, dirPath);
+                } catch (err) {
+                  reportStatus(err instanceof Error ? err.message : String(err), true);
+                }
+              }}
+            >
+              Создать
+            </Button>
+          </div>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <label htmlFor="sftp-mkdir-name" style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>
+            Имя новой директории ({mkdirTarget?.dirPath})
+          </label>
+          <Input
+            id="sftp-mkdir-name"
+            value={mkdirName}
+            onValueChange={setMkdirName}
+            placeholder="например, backups"
+          />
+        </div>
+      </Modal>
+
+      {/* Delete Confirmation Dialog */}
+      {deleteTarget && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setDeleteTarget(null);
+          }}
+          title={deleteTarget.entry.isDirectory ? "Удалить удалённую папку?" : "Удалить удалённый файл?"}
+          description={`Объект "${deleteTarget.entry.path}" будет удалён с сервера без возможности отмены.`}
+          actions={
+            <>
+              <Button onClick={() => setDeleteTarget(null)}>Отмена</Button>
+              <Button
+                variant="filled"
+                destructive
+                onClick={async () => {
+                  const target = deleteTarget;
+                  try {
+                    await backend.sftpDelete(target.source, target.entry.path, target.entry.isDirectory);
+                    reportStatus(`Удалено: ${target.entry.name}`);
+                    setDeleteTarget(null);
+                    const reloadPath = target.side === "left" ? leftPath : rightPath;
+                    void loadPane(target.side, target.source, reloadPath);
+                  } catch (err) {
+                    setDeleteTarget(null);
+                    reportStatus(err instanceof Error ? err.message : String(err), true);
+                  }
+                }}
+              >
+                Удалить
+              </Button>
+            </>
+          }
+        />
+      )}
+
       {/* Visual chmod Dialog */}
       <Modal
         open={Boolean(chmodTarget)}
@@ -739,11 +978,23 @@ export function DualPaneSftpView() {
             <Button onClick={() => setChmodTarget(null)}>Отмена</Button>
             <Button
               variant="filled"
+              disabled={!OCTAL_MODE_RE.test(octalMode.trim())}
               onClick={async () => {
                 if (!chmodTarget) return;
-                await backend.sftpChmod(chmodTarget.sessionId, chmodTarget.entry.path, octalMode);
-                setChmodTarget(null);
-                if (rightSource) void loadPane("right", rightSource, rightPath);
+                const cleanMode = octalMode.trim();
+                if (!OCTAL_MODE_RE.test(cleanMode)) {
+                  reportStatus("Режим chmod должен состоять из 3 или 4 восьмеричных цифр (например, 0644).", true);
+                  return;
+                }
+                try {
+                  await backend.sftpChmod(chmodTarget.sessionId, chmodTarget.entry.path, cleanMode);
+                  const { side, sessionId } = chmodTarget;
+                  setChmodTarget(null);
+                  reportStatus(`Права обновлены (${cleanMode}): ${chmodTarget.entry.name}`);
+                  void loadPane(side, sessionId, side === "left" ? leftPath : rightPath);
+                } catch (err) {
+                  reportStatus(err instanceof Error ? err.message : String(err), true);
+                }
               }}
             >
               Применить {octalMode}
@@ -751,11 +1002,47 @@ export function DualPaneSftpView() {
           </div>
         }
       >
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <label htmlFor="chmod-octal" style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>
             Восьмеричный режим (например, 0644, 0755, 0600)
           </label>
           <Input id="chmod-octal" value={octalMode} onValueChange={setOctalMode} />
+          {(() => {
+            const three = normalizeOctalThreeDigits(octalMode);
+            if (!three) {
+              return <span style={{ fontSize: 11.5, color: "var(--tvx-danger)" }}>Введите 3 или 4 цифры 0–7.</span>;
+            }
+            const digits = three.split("").map((d) => Number.parseInt(d, 10));
+            const groups: Array<{ label: string; idx: 0 | 1 | 2 }> = [
+              { label: "Владелец", idx: 0 },
+              { label: "Группа", idx: 1 },
+              { label: "Остальные", idx: 2 },
+            ];
+            return (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12 }}>
+                {groups.map((g) => (
+                  <div key={g.label} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span style={{ color: "var(--tvx-text-secondary)" }}>{g.label}</span>
+                    <div style={{ display: "flex", gap: 12 }}>
+                      {([
+                        ["r", 4],
+                        ["w", 2],
+                        ["x", 1],
+                      ] as const).map(([bitLabel, mask]) => (
+                        <label key={bitLabel} style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                          <Checkbox
+                            checked={Boolean(digits[g.idx] & mask)}
+                            onCheckedChange={() => setOctalMode((prev) => toggleOctalBit(prev, g.idx, mask))}
+                          />
+                          <span style={{ fontFamily: "var(--tvx-mono)" }}>{bitLabel}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            );
+          })()}
         </div>
       </Modal>
     </div>

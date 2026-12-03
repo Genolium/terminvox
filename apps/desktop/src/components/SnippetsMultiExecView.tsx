@@ -16,8 +16,11 @@ export function SnippetsMultiExecView() {
   const commandHistory = useTerminvoxStore((s) => s.commandHistory);
   const recordCommand = useTerminvoxStore((s) => s.recordCommand);
 
-  const hosts = snapshot.hosts.filter((h) => !h.deleted && h.protocol === "ssh");
-  const snippets = snapshot.snippets.filter((s) => !s.deleted);
+  const hosts = useMemo(
+    () => snapshot.hosts.filter((h) => !h.deleted && h.protocol === "ssh"),
+    [snapshot.hosts]
+  );
+  const snippets = useMemo(() => snapshot.snippets.filter((s) => !s.deleted), [snapshot.snippets]);
 
   const [selectedHostIds, setSelectedHostIds] = useState<string[]>(hosts.slice(0, 2).map((h) => h.id));
   const [multiCmd, setMultiCmd] = useState("");

@@ -20,6 +20,20 @@ export function HostsVaultView() {
   const [query, setQuery] = useState("");
   const [envFilter, setEnvFilter] = useState<"all" | EnvironmentKind>("all");
   const [selectedGroupId, setSelectedGroupId] = useState<string>("all");
+  const [copiedHostId, setCopiedHostId] = useState<string | null>(null);
+  const [vaultError, setVaultError] = useState<string | null>(null);
+
+  const copySshCommand = async (host: typeof activeHosts[number], username: string) => {
+    const portPart = host.port !== 22 ? ` -p ${host.port}` : "";
+    const cmd = `ssh${portPart} ${username ? `${username}@` : ""}${host.address}`;
+    try {
+      await navigator.clipboard?.writeText(cmd);
+      setCopiedHostId(host.id);
+      setTimeout(() => setCopiedHostId((cur) => (cur === host.id ? null : cur)), 1600);
+    } catch {
+      // Clipboard unavailable in restricted context
+    }
+  };
 
   // Group editor modal state
   const [groupModalOpen, setGroupModalOpen] = useState(false);
@@ -48,18 +62,20 @@ export function HostsVaultView() {
 
   const filteredHosts = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return activeHosts.filter((h) => {
-      if (envFilter !== "all" && h.environment !== envFilter) return false;
-      if (selectedGroupId === "ungrouped" && h.groupId) return false;
-      if (selectedGroupId !== "all" && selectedGroupId !== "ungrouped" && h.groupId !== selectedGroupId) return false;
-      if (!q) return true;
-      return (
-        h.label.toLowerCase().includes(q) ||
-        h.address.toLowerCase().includes(q) ||
-        h.tags.some((t) => t.toLowerCase().includes(q)) ||
-        (h.osHint && h.osHint.toLowerCase().includes(q))
-      );
-    });
+    return activeHosts
+      .filter((h) => {
+        if (envFilter !== "all" && h.environment !== envFilter) return false;
+        if (selectedGroupId === "ungrouped" && h.groupId) return false;
+        if (selectedGroupId !== "all" && selectedGroupId !== "ungrouped" && h.groupId !== selectedGroupId) return false;
+        if (!q) return true;
+        return (
+          h.label.toLowerCase().includes(q) ||
+          h.address.toLowerCase().includes(q) ||
+          h.tags.some((t) => t.toLowerCase().includes(q)) ||
+          (h.osHint && h.osHint.toLowerCase().includes(q))
+        );
+      })
+      .sort((a, b) => (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0));
   }, [activeHosts, envFilter, selectedGroupId, query]);
 
   const openGroupEditor = (grp: HostGroup | null) => {
@@ -74,15 +90,20 @@ export function HostsVaultView() {
 
   const handleSaveGroup = async () => {
     if (!grpName.trim()) return;
-    await upsertGroup({
-      id: editingGroup?.id,
-      name: grpName.trim(),
-      username: grpUser.trim() || undefined,
-      keyId: grpKeyId || undefined,
-      jumpHostId: grpJumpId || undefined,
-      themeId: grpThemeId || undefined,
-    });
-    setGroupModalOpen(false);
+    setVaultError(null);
+    try {
+      await upsertGroup({
+        id: editingGroup?.id,
+        name: grpName.trim(),
+        username: grpUser.trim() || undefined,
+        keyId: grpKeyId || undefined,
+        jumpHostId: grpJumpId || undefined,
+        themeId: grpThemeId || undefined,
+      });
+      setGroupModalOpen(false);
+    } catch (err) {
+      setVaultError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const showSidebar = activeGroups.length > 0 || activeWorkspaces.length > 0;
@@ -280,6 +301,9 @@ export function HostsVaultView() {
                     )}
                     <Button size="sm" onClick={() => void openHostInSftp(host.id)}>
                       SFTP
+                    </Button>
+                    <Button size="sm" onClick={() => void copySshCommand(host, eff.username)}>
+                      {copiedHostId === host.id ? "Скопировано" : "ssh"}
                     </Button>
                     <Button size="sm" onClick={() => openHostModal(host.id)}>
                       Изм.
@@ -505,6 +529,9 @@ export function HostsVaultView() {
                           <Button size="sm" onClick={() => void openHostInSftp(host.id)}>
                             SFTP
                           </Button>
+                          <Button size="sm" onClick={() => void copySshCommand(host, eff.username)}>
+                            {copiedHostId === host.id ? "Скопировано" : "ssh"}
+                          </Button>
                           <Button size="sm" onClick={() => openHostModal(host.id)}>
                             Изм.
                           </Button>
@@ -538,8 +565,13 @@ export function HostsVaultView() {
               <Button
                 destructive
                 onClick={async () => {
-                  await deleteGroup(editingGroup.id);
-                  setGroupModalOpen(false);
+                  setVaultError(null);
+                  try {
+                    await deleteGroup(editingGroup.id);
+                    setGroupModalOpen(false);
+                  } catch (err) {
+                    setVaultError(err instanceof Error ? err.message : String(err));
+                  }
                 }}
               >
                 Удалить
@@ -610,10 +642,12 @@ export function HostsVaultView() {
               onValueChange={setGrpThemeId}
               items={[
                 { value: "", label: "Глобальная тема" },
+                ...snapshot.customThemes.map((t) => ({ value: t.id, label: `${t.name} (iTerm)` })),
                 ...TERMINVOX_THEMES.map((t) => ({ value: t.id, label: t.name })),
               ]}
             />
           </div>
+          {vaultError && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{vaultError}</div>}
         </div>
       </Modal>
     </div>

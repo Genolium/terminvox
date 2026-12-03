@@ -1,6 +1,6 @@
-# Аудит надёжности и безопасности Terminvox (`v2.3.0`)
+# Аудит надёжности и безопасности Terminvox (`v2.4.0`)
 
-Документ фиксирует результаты полного помодульного аудита всех 6 компонентов (`@terminvox/core`, `@terminvox/transport`, `@terminvox/gateway`, `@terminvox/cli`, `@terminvox/desktop`, `src-tauri`) на гонки состояний, утечки ресурсов, необработанные исключения, проблемы с кодировками/часовыми поясами, производительность и уязвимости OWASP Top 10.
+Документ фиксирует результаты помодульных аудитов (`v2.3.0` → `v2.4.0`) всех 6 компонентов (`@terminvox/core`, `@terminvox/transport`, `@terminvox/gateway`, `@terminvox/cli`, `@terminvox/desktop`, `src-tauri`) на гонки состояний, утечки ресурсов, необработанные исключения, проблемы с кодировками/часовыми поясами, производительность и уязвимости OWASP Top 10.
 
 ---
 
@@ -87,3 +87,25 @@
 1. Сервер **VoxSync / Gateway** хранит только `saltB64`, `nonceB64`, зашифрованный `ciphertextB64` (`XChaCha20-Poly1305`) и учётные записи (`scrypt` + 16-байтная случайная соль + `timingSafeEqual`).
 2. Мастер-пароль никогда не покидает устройство. Ключ выводится локально и обнуляется в RAM при `Lock`, `Reset` и таймере простоя, а фоновая синхронизация не способна записать данные в заблокированный сейф.
 3. Целостность конвертов защищена привязкой к `AAD` (`terminvox-vault:v1` или `${vaultId}:${recordId}:${rev}`) и runtime-валидацией `VaultSnapshotSchema`.
+
+---
+
+## 4. Усиления и аудит релиза `v2.4.0`
+
+- **`@terminvox/core`**:
+  - **Криптография (`crypto/e2ee.ts`)**: добавлен неблокирующий `deriveMasterKeyAsync()`, `v2` KEM context binding в `wrapVaultKeyForMember`/`unwrapVaultKeyForMember` (HKDF + AAD с привязкой `ephemeralPub || recipientPub`), принудительная очистка ключа в `signEnvelopeDigest` через `finally`, строгая проверка длины ключа/шифртекста (`>= 16` байт) и безопасный возврат `false` в `verifyEnvelopeDigest` при повреждённых подписях.
+  - **Валидация (`models/vault.ts`)**: добавлены границы длины полей (`.max()`), запрет управляющих символов (`[\r\n\0]`) в адресах хостов, прокси и туннелей, проверка ключей окружения `ENV_KEY_RE`, строгая проверка портов и лимит `parseSafeJson` (`16 МБ`).
+  - **HLC CRDT (`sync/crdt.ts`)**: обеспечена строгая коммутативность `mergeVaultSnapshots(A, B) === mergeVaultSnapshots(B, A)`, добавлены `clampRemoteHlc()` и `pruneTombstones()`, санитизация `nodeId` и детерминированный tie-breaking.
+  - **Stateful VT-подсветка синтаксиса (`terminal/syntaxHighlighter.ts`)**: переписана на потоковый конечный автомат `O(N)` (`GROUND`/`ESC`/`CSI`/`OSC`/`DCS_STR`) с поддержкой разорванных ESC-последовательностей `\x1b\\`, длинных OSC (> 128 байт), colon-SGR (`38:2::...`), комбинированных режимов alt-screen (`?1049;1000;2004h`), сохранением исходного форматирования сервера и темозависимой 16-цветной палитрой.
+  - **Наследование, шаблоны и импортёры (`vault/inheritance.ts`, `snippets/template.ts`, `importers/sshConfig.ts`, `themes/terminvoxThemes.ts`)**: защита от `jumpHostId === host.id` и межуровневых ссылок между разными `vaultId`, POSIX-экранирование `{{var|sh}}`, поддержка multi-alias `Host`, изоляции `Match`, `Host *` и научной нотации в `.itermcolors`.
+- **`@terminvox/transport`**:
+  - Усилена `normalizeGatewayUrl()`: явный запрет опасных схем с цифрами (`javascript:80`, `data:`, `file:`, `vbscript:`), учётных данных `user:pass@` и очистка `?query#hash`.
+  - Синхронизация WS-рукопожатия `{ type: "auth-ok" }`, экспоненциальный backoff с jitter, очистка токена и очередей при смене origin, универсальные таймауты `AbortController` (`5s` / `25s` / `120s`) и корректный `dispose()`.
+- **`@terminvox/gateway`, `@terminvox/cli` & CI/Docker**:
+  - Токены в `auth-sessions.json` теперь хранятся в виде `SHA-256`-дайджестов (с автоматической миграцией старых записей), добавлены выравнивание времени ответа `scrypt`, лимит 25 сессий на пользователя и защита `rateBuckets`.
+  - Строгая межаккаунтная изоляция `broadcastEvent()` (включая `transfer` по `sessionId` и `sync-update` по `scopeKey`), принудительный разрыв WS при `logout`, 30s heartbeat и контроль backpressure (8 МБ).
+  - HTTP 400 валидация `isValidOpenSshPublicKey` на `POST /api/keys/copy-id`, закрытие всех jump-клиентов `ssh2` при ошибках, запись `sudo`-файлов через `sudo -n tee` без изменения владельца, живая дельта CPU в `VoxPulse`, DNS/CIDR/redirect-защита VoxAI от SSRF и опциональный `TERMINVOX_REQUIRE_AUTH=1`.
+  - Усилен `Dockerfile` (multi-stage prune без dev-зависимостей) и `.github/workflows/release.yml` (проверка соответствия тега версии и очистка временного keystore).
+- **`@terminvox/desktop` & `src-tauri`**:
+  - Неблокирующий `Arc<Mutex<Box<dyn Write + Send>>>` писатель PTY в Rust (исключён deadlock под тяжёлым выводом), фикс хвоста потокового UTF-8 декодера, async FS команды (`spawn_blocking`) и строгий `CSP` в `tauri.conf.json`.
+  - Чанковый кольцевой буфер вывода сессий, сериализованная очередь `persistQueue`, отказ от хранения паролей в открытом `LiveSession` UI-состоянии, проверка `knownHosts` MitM в `Keychain` и `VoxTunnel`, санитизация имён файлов SFTP + лимит загрузки `15 МБ` в браузере, доступ к `rwx` правам в `chmod`, sticky `Ctrl`/`Alt` + `^L`/`^R`/`Home`/`End` на сенсорной панели и WCAG AA (`4.5`) контраст акцентов темы.
