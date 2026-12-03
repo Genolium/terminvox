@@ -354,8 +354,8 @@ Host v6-node
     };
     expect(VaultSnapshotSchema.parse(validSnap).version).toBe(1);
 
-    // 6. All 60 built-in themes pass schema and new specialty themes avoid literal game titles
-    expect(TERMINVOX_THEMES.length).toBeGreaterThanOrEqual(60);
+    // 6. All 63 built-in themes pass schema and new specialty themes avoid literal game titles
+    expect(TERMINVOX_THEMES.length).toBeGreaterThanOrEqual(63);
     const expectedSpecialtyIds = [
       "liberty-overcast",
       "vinewood-sunburst",
@@ -363,13 +363,23 @@ Host v6-node
       "tartarus-midnight",
       "inaba-broadcast",
       "shibuya-phantom",
+      "capital-phosphor",
+      "mojave-amber",
+      "commonwealth-cobalt",
     ];
     for (const id of expectedSpecialtyIds) {
       const th = getThemeById(id);
       expect(th.id).toBe(id);
       expect(TerminalThemeSchema.parse(th).id).toBe(id);
-      expect(th.name.toLowerCase()).not.toContain("gta");
-      expect(th.name.toLowerCase()).not.toContain("persona");
+      const lower = `${th.id} ${th.name}`.toLowerCase();
+      expect(lower).not.toContain("gta");
+      expect(lower).not.toContain("persona");
+      expect(lower).not.toContain("fallout");
+      expect(lower).not.toContain("pip-boy");
+      expect(lower).not.toContain("pipboy");
+      expect(lower).not.toContain("vault");
+      expect(lower).not.toContain("nuka");
+      expect(lower).not.toContain("bethesda");
     }
   });
 

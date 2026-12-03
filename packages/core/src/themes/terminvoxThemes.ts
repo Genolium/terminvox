@@ -192,7 +192,7 @@ const THEME_DEFS: ThemeTuple[] = [
     ["#040804", "#008F11", "#00FF41", "#66FF88", "#00CC33", "#00AA2B", "#39FF14", "#B8FFC9"],
     ["#1A4D1E", "#00B317", "#39FF14", "#88FF99", "#00FF41", "#22DD44", "#66FF88", "#E6FFEE"]],
 
-  // Specialty & Seasonal Terminvox Themes (14)
+  // Specialty & Seasonal Terminvox Themes (17)
   ["cyberpunk", "Cyberpunk", "specialty", true, "#14081A", "#00F0FF", "#FF2A6D", "#391347",
     ["#1F1229", "#FF2A6D", "#05D9E8", "#F9C80E", "#7B2CBF", "#FF00A0", "#00F0FF", "#E2D4F0"],
     ["#533A6B", "#FF5E91", "#65F3FF", "#FFE14D", "#9D4EDD", "#FF66C4", "#80F7FF", "#FFFFFF"]],
@@ -235,6 +235,15 @@ const THEME_DEFS: ThemeTuple[] = [
   ["shibuya-phantom", "Shibuya Phantom", "specialty", true, "#0C0C0E", "#F7F7F7", "#E60026", "#3E1119",
     ["#1A1A1F", "#E60026", "#4BE38D", "#F5C400", "#3E8BFF", "#D9368B", "#2ED4E6", "#E5E5E5"],
     ["#666670", "#FF3355", "#7AEBA9", "#FFD633", "#6AA7FF", "#ED64AC", "#68E3F0", "#FFFFFF"]],
+  ["capital-phosphor", "Capital Phosphor", "specialty", true, "#071108", "#42FF88", "#7BFFAD", "#173B21",
+    ["#0D2212", "#FF6B57", "#3BFF82", "#D4E85B", "#4DD2A8", "#7BE89A", "#2CE6A6", "#B6F7C8"],
+    ["#2E6E3F", "#FF8E7E", "#7BFFAD", "#EBF78B", "#7EE8C7", "#A8F5BC", "#6BF2C4", "#E6FFEE"]],
+  ["mojave-amber", "Mojave Amber", "specialty", true, "#130C05", "#FFB642", "#FFD37A", "#3D2710",
+    ["#24170A", "#F05D43", "#C7B446", "#FFB642", "#D98E32", "#E37A59", "#E6A856", "#F7D9A8"],
+    ["#6E4B22", "#FF846B", "#E0CE6A", "#FFD37A", "#F2AF5C", "#F59C7E", "#F7C57E", "#FFF2D6"]],
+  ["commonwealth-cobalt", "Commonwealth Cobalt", "specialty", true, "#0A1424", "#DCE8FA", "#F7CA44", "#1D355C",
+    ["#13243D", "#E8564A", "#4CE396", "#F7CA44", "#3B8CE8", "#A67EE8", "#3FD4DE", "#C6D8F2"],
+    ["#3E5F8F", "#FF7B70", "#7CF2B4", "#FFE07A", "#6DB0FF", "#C2A3F5", "#76E6EE", "#F5F9FF"]],
 ];
 
 export const TERMINVOX_THEMES: TerminalTheme[] = THEME_DEFS.map(makeTheme);

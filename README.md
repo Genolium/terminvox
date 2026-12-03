@@ -4,7 +4,7 @@
 
 # Terminvox
 
-**Кроссплатформенный SSH/SFTP-клиент и командный центр инфраструктуры с нулевым разглашением (Zero-Knowledge E2EE), 60 темами оформления и открытой self-hosted синхронизацией.**
+**Кроссплатформенный SSH/SFTP-клиент и командный центр инфраструктуры с нулевым разглашением (Zero-Knowledge E2EE), 63 темами оформления и открытой self-hosted синхронизацией.**
 
 [![Releases](https://img.shields.io/github/v/release/Genolium/terminvox?style=flat-square&color=38bdf8&label=Download)](https://github.com/Genolium/terminvox/releases/latest)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows%20%C2%B7%20iOS%20%C2%B7%20Android%20%C2%B7%20Web-10b981?style=flat-square)](#платформы-и-установка)
@@ -54,15 +54,15 @@ Terminvox объединяет быстрый нативный терминал,
       <strong>Двухпанельный SFTP и встроенный редактор</strong>
     </td>
     <td width="50%" align="center">
-      <img src="docs/media/desktop-themes.png" alt="60 встроенных тем оформления" width="100%" /><br />
-      <strong>60 глобальных тем оформления + импорт .itermcolors</strong>
+      <img src="docs/media/desktop-themes.png" alt="63 встроенных тем оформления" width="100%" /><br />
+      <strong>63 глобальные темы оформления + импорт .itermcolors</strong>
     </td>
   </tr>
 </table>
 
-## Мобильный интерфейс и 60 встроенных тем
+## Мобильный интерфейс и 63 встроенные темы
 
-На смартфонах (`iOS` / `Android` / мобильный браузер и PWA) интерфейс автоматически перестраивается: появляется нижняя панель разделов, адаптивные карточки хостов и туннелей, переключатель SFTP и дополнительная панель клавиш (`Esc`, `Tab`, `Ctrl`, `Alt`, стрелки) для терминала. Любая из 60 тем перекрашивает весь клиент целиком.
+На смартфонах (`iOS` / `Android` / мобильный браузер и PWA) интерфейс автоматически перестраивается: появляется нижняя панель разделов, адаптивные карточки хостов и туннелей, переключатель SFTP и дополнительная панель клавиш (`Esc`, `Tab`, `Ctrl`, `Alt`, стрелки) для терминала. Любая из 63 тем перекрашивает весь клиент целиком.
 
 <div align="center">
   <img src="docs/media/terminvox-mobile-themes.gif" alt="Адаптивный мобильный интерфейс и темы оформления Terminvox" width="92%" />

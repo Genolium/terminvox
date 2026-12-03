@@ -1,6 +1,6 @@
 [package]
 name = "terminvox"
-version = "2.3.0"
+version = "2.3.1"
 description = "Terminvox — Cross-platform Zero-Knowledge E2EE SSH & SFTP Client"
 authors = ["Terminvox Team"]
 edition = "2021"

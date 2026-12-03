@@ -467,9 +467,9 @@ export async function createGatewayServer(dataDir?: string) {
         return;
       }
       if (req.method === "POST" && pathname === "/api/sftp/read") {
-        const b = await readJsonBody<{ sessionId: string; path: string }>(req);
+        const b = await readJsonBody<{ sessionId: string; path: string; encoding?: "utf8" | "base64" }>(req);
         assertSessionAccess(b.sessionId, scopeKey);
-        sendJson(res, 200, await sftpManager.readRemoteFile(b.sessionId, b.path), origin);
+        sendJson(res, 200, await sftpManager.readRemoteFile(b.sessionId, b.path, b.encoding ?? "utf8"), origin);
         return;
       }
       if (req.method === "POST" && pathname === "/api/sftp/write") {

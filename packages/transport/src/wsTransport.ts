@@ -327,8 +327,12 @@ export class WsBridgeTransport implements TerminvoxBackend {
     return this.request("/api/sftp/list", "POST", { sessionId, path: remotePath });
   }
 
-  sftpReadFile(sessionId: string, remotePath: string): Promise<{ path: string; content: string }> {
-    return this.request("/api/sftp/read", "POST", { sessionId, path: remotePath });
+  sftpReadFile(
+    sessionId: string,
+    remotePath: string,
+    encoding: "utf8" | "base64" = "utf8"
+  ): Promise<{ path: string; content: string; encoding?: "utf8" | "base64" }> {
+    return this.request("/api/sftp/read", "POST", { sessionId, path: remotePath, encoding });
   }
 
   async sftpWriteFile(

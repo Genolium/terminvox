@@ -8,6 +8,8 @@ use std::io::{Read, Write};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::path::PathBuf;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::time::UNIX_EPOCH;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
@@ -43,6 +45,206 @@ pub struct NativePtyRegistry;
 pub struct NativePtyDataPayload {
     pub session_id: String,
     pub data: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFsEntry {
+    pub name: String,
+    pub path: String,
+    pub is_directory: bool,
+    pub is_symlink: bool,
+    pub size: u64,
+    pub mode: u32,
+    pub mode_octal: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub mtime_ms: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFsListResult {
+    pub path: String,
+    pub entries: Vec<LocalFsEntry>,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_LOCAL_TRANSFER_BYTES: u64 = 7 * 1024 * 1024;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    fn decode_char(c: u8) -> Result<u8, String> {
+        match c {
+            b'A'..=b'Z' => Ok(c - b'A'),
+            b'a'..=b'z' => Ok(c - b'a' + 26),
+            b'0'..=b'9' => Ok(c - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("Invalid base64 character".to_string()),
+        }
+    }
+
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.len() % 4 != 0 {
+        return Err("Invalid base64 length".to_string());
+    }
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    for chunk in cleaned.chunks_exact(4) {
+        let pad_len = chunk.iter().rev().take_while(|&&b| b == b'=').count();
+        if pad_len > 2 {
+            return Err("Invalid base64 padding".to_string());
+        }
+        let v0 = decode_char(chunk[0])? as u32;
+        let v1 = decode_char(chunk[1])? as u32;
+        let v2 = if chunk[2] == b'=' { 0 } else { decode_char(chunk[2])? as u32 };
+        let v3 = if chunk[3] == b'=' { 0 } else { decode_char(chunk[3])? as u32 };
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push(((triple >> 16) & 0xff) as u8);
+        if chunk[2] != b'=' {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if chunk[3] != b'=' {
+            out.push((triple & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tauri::command]
+fn list_local_fs(path: Option<String>) -> Result<LocalFsListResult, String> {
+    let default_root = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                PathBuf::from("C:\\")
+            } else {
+                PathBuf::from("/")
+            }
+        });
+
+    let target = match path {
+        Some(ref s) if !s.trim().is_empty() => PathBuf::from(s.trim()),
+        _ => default_root,
+    };
+
+    let resolved = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+    let rd = std::fs::read_dir(&resolved).map_err(|e| format!("Не удалось открыть локальную папку: {e}"))?;
+    let mut entries = Vec::new();
+
+    for item in rd.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        let full_path = item.path();
+        let sym_meta = std::fs::symlink_metadata(&full_path);
+        let is_symlink = sym_meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
+        let meta = match std::fs::metadata(&full_path).or(sym_meta) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let is_directory = meta.is_dir();
+        let size = if is_directory { 0 } else { meta.len() };
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode()
+        };
+        #[cfg(not(unix))]
+        let mode: u32 = if is_directory { 0o040755 } else { 0o100644 };
+        let mode_octal = format!("0{:03o}", mode & 0o777);
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        entries.push(LocalFsEntry {
+            name,
+            path: full_path.to_string_lossy().to_string(),
+            is_directory,
+            is_symlink,
+            size,
+            mode,
+            mode_octal,
+            uid: 0,
+            gid: 0,
+            mtime_ms,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_directory
+            .cmp(&a.is_directory)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    Ok(LocalFsListResult {
+        path: resolved.to_string_lossy().to_string(),
+        entries,
+    })
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[allow(unused_variables)]
+#[tauri::command]
+fn list_local_fs(path: Option<String>) -> Result<LocalFsListResult, String> {
+    Err("Локальная ФС недоступна в мобильной песочнице ОС".to_string())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tauri::command]
+fn read_local_file_base64(path: String) -> Result<String, String> {
+    let meta = std::fs::metadata(&path).map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+    if meta.len() > MAX_LOCAL_TRANSFER_BYTES {
+        return Err(format!(
+            "Файл слишком велик для передачи через шлюз ({} байт; лимит {} байт)",
+            meta.len(),
+            MAX_LOCAL_TRANSFER_BYTES
+        ));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+    Ok(base64_encode(&bytes))
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[allow(unused_variables)]
+#[tauri::command]
+fn read_local_file_base64(path: String) -> Result<String, String> {
+    Err("Локальная ФС недоступна в мобильной песочнице ОС".to_string())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tauri::command]
+fn write_local_file_base64(path: String, content_base64: String) -> Result<usize, String> {
+    let bytes = base64_decode(&content_base64)?;
+    std::fs::write(&path, &bytes).map_err(|e| format!("Не удалось сохранить локальный файл: {e}"))?;
+    Ok(bytes.len())
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[allow(unused_variables)]
+#[tauri::command]
+fn write_local_file_base64(path: String, content_base64: String) -> Result<usize, String> {
+    Err("Локальная ФС недоступна в мобильной песочнице ОС".to_string())
 }
 
 #[derive(Serialize)]
@@ -343,6 +545,9 @@ pub fn run() {
             get_gateway_url,
             check_local_ssh_config_path,
             read_local_ssh_config,
+            list_local_fs,
+            read_local_file_base64,
+            write_local_file_base64,
             open_native_pty,
             write_native_pty,
             resize_native_pty,

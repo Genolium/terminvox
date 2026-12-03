@@ -147,6 +147,8 @@ jobs:
       - run: npm run build
       - name: Initialize Android project & allow LAN cleartext gateways
         working-directory: apps/desktop
+        env:
+          VERSION: ${{ needs.prepare-release.outputs.version }}
         run: |
           set -euo pipefail
           npm run tauri -- android init --ci
@@ -156,6 +158,20 @@ jobs:
           echo "Verified Android adaptive icons match src-tauri/icons/android"
           node -e '
             const fs = require("node:fs");
+            const ver = (process.env.VERSION || "0.0.0").replace(/^v/, "").split("-")[0];
+            const [maj = 0, min = 0, pat = 0] = ver.split(".").map((n) => parseInt(n, 10) || 0);
+            const versionCode = maj * 1000000 + min * 1000 + pat;
+            const propsPath = "src-tauri/gen/android/app/tauri.properties";
+            let props = fs.existsSync(propsPath) ? fs.readFileSync(propsPath, "utf8") : "";
+            const upsert = (src, k, v) => {
+              const re = new RegExp(`^${k.replace(/\./g, "\\.")}=.*$`, "m");
+              return re.test(src) ? src.replace(re, `${k}=${v}`) : `${src.trimEnd()}\n${k}=${v}\n`;
+            };
+            props = upsert(props, "tauri.android.versionCode", String(versionCode));
+            props = upsert(props, "tauri.android.versionName", ver);
+            fs.writeFileSync(propsPath, props.trimStart());
+            console.log(`Configured Android versionName=${ver}, versionCode=${versionCode}`);
+
             const p = "src-tauri/gen/android/app/src/main/AndroidManifest.xml";
             let xml = fs.readFileSync(p, "utf8");
             if (!xml.includes("usesCleartextTraffic")) {
@@ -183,14 +199,11 @@ jobs:
           STOREPASS="${ANDROID_KEYSTORE_PASS:-terminvox-release-key}"
           KEYPASS="${ANDROID_KEY_PASS:-$STOREPASS}"
 
-          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
-            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE}"
-          else
-            keytool -genkeypair -v -keystore "${KEYSTORE}" -alias "${ALIAS}" \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass "${STOREPASS}" -keypass "${KEYPASS}" \
-              -dname "CN=Terminvox, O=Terminvox, C=US"
+          if [[ -z "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            echo "ERROR: ANDROID_KEYSTORE_BASE64 secret is missing; refusing to sign release APK with an ephemeral key that breaks updates." >&2
+            exit 1
           fi
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE}"
 
           BUILD_TOOLS_DIR=$(ls -d "${ANDROID_HOME}/build-tools"/* | sort -V | tail -n 1)
           ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
@@ -207,7 +220,7 @@ jobs:
           "${APKSIGNER}" sign --ks "${KEYSTORE}" --ks-key-alias "${ALIAS}" \
             --ks-pass "pass:${STOREPASS}" --key-pass "pass:${KEYPASS}" \
             --out "${FINAL_APK}" "${ALIGNED_APK}"
-          "${APKSIGNER}" verify --verbose "${FINAL_APK}"
+          "${APKSIGNER}" verify --verbose --print-certs "${FINAL_APK}"
 
           RAW_AAB=$(find src-tauri/gen/android/app/build/outputs/bundle -type f -name "*.aab" | head -n 1)
           if [[ -z "${RAW_AAB}" ]]; then

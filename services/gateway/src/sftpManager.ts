@@ -118,14 +118,21 @@ export class SftpManager {
     return { path: resolvedPath, entries };
   }
 
-  async readRemoteFile(sessionId: string, remotePath: string): Promise<{ path: string; content: string }> {
+  async readRemoteFile(
+    sessionId: string,
+    remotePath: string,
+    encoding: "utf8" | "base64" = "utf8"
+  ): Promise<{ path: string; content: string; encoding: "utf8" | "base64" }> {
+    if (encoding !== "utf8" && encoding !== "base64") {
+      throw new Error(`Неподдерживаемая кодировка чтения: ${String(encoding)}`);
+    }
     const safePath = assertValidRemotePath(remotePath);
     const sftp = await this.getSftp(sessionId);
     const stat = await new Promise<{ size: number }>((resolve, reject) => {
       sftp.stat(safePath, (err, st) => (err ? reject(err) : resolve(st)));
     });
     if (stat.size > MAX_READ_FILE_BYTES) {
-      throw new Error(`Файл слишком велик для встроенного редактора (${stat.size} байт; лимит ${MAX_READ_FILE_BYTES} байт).`);
+      throw new Error(`Файл слишком велик для встроенного редактора/передачи (${stat.size} байт; лимит ${MAX_READ_FILE_BYTES} байт).`);
     }
 
     const content = await new Promise<string>((resolve, reject) => {
@@ -141,9 +148,9 @@ export class SftpManager {
         chunks.push(c);
       });
       rs.on("error", reject);
-      rs.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      rs.on("end", () => resolve(Buffer.concat(chunks).toString(encoding)));
     });
-    return { path: safePath, content };
+    return { path: safePath, content, encoding };
   }
 
   async writeRemoteFile(

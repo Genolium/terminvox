@@ -6,10 +6,46 @@ import { json } from "@codemirror/lang-json";
 import { yaml } from "@codemirror/lang-yaml";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { Button, Input, Modal, Progress, SegmentedControl, Select, Switch } from "glisse";
-import { getThemeById, toBase64 } from "@terminvox/core";
-import type { SftpEntry } from "@terminvox/transport";
+import { fromBase64, getThemeById, toBase64 } from "@terminvox/core";
+import { isTauriEnvironment, type SftpEntry } from "@terminvox/transport";
 import { useIsMobile } from "../hooks/useIsMobile";
 import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
+
+function isNativeDesktop(): boolean {
+  return (
+    isTauriEnvironment() &&
+    typeof navigator !== "undefined" &&
+    !/android|iphone|ipad|ipod/i.test(navigator.userAgent)
+  );
+}
+
+async function invokeTauriCommand<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const internals = (
+    window as unknown as {
+      __TAURI_INTERNALS__?: { invoke?: <R>(command: string, payload?: Record<string, unknown>) => Promise<R> };
+    }
+  ).__TAURI_INTERNALS__;
+  if (!internals?.invoke) {
+    throw new Error("Tauri IPC недоступен в текущем окне");
+  }
+  return internals.invoke<T>(cmd, args);
+}
+
+function getParentDirPath(pathVal: string): string {
+  if (!pathVal) return "";
+  if (pathVal.includes("\\") || /^[A-Za-z]:/.test(pathVal)) {
+    const clean = pathVal.replace(/[\\]+$/, "");
+    const parts = clean.split("\\").filter(Boolean);
+    if (parts.length <= 1) {
+      return parts[0] && /^[A-Za-z]:$/.test(parts[0]) ? `${parts[0]}\\` : "C:\\";
+    }
+    parts.pop();
+    return parts.length === 1 && /^[A-Za-z]:$/.test(parts[0]) ? `${parts[0]}\\` : parts.join("\\");
+  }
+  const parts = pathVal.split("/").filter(Boolean);
+  parts.pop();
+  return "/" + parts.join("/");
+}
 
 export function DualPaneSftpView() {
   const isMobile = useIsMobile();
@@ -35,8 +71,10 @@ export function DualPaneSftpView() {
   const [rightEntries, setRightEntries] = useState<SftpEntry[]>([]);
   const [showHidden, setShowHidden] = useState(true);
   const [mobilePane, setMobilePane] = useState<"left" | "right">(() => (sshSessions.length > 0 ? "right" : "left"));
+  const [localFsCloudDisabled, setLocalFsCloudDisabled] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [dragHoverSide, setDragHoverSide] = useState<"left" | "right" | null>(null);
+  const browserUploadInputRef = useRef<HTMLInputElement | null>(null);
 
   // CodeMirror editor modal state
   const [editorTarget, setEditorTarget] = useState<{ sessionId: string; path: string; content: string } | null>(null);
@@ -91,11 +129,21 @@ export function DualPaneSftpView() {
     if (!source || source.startsWith("host:")) return;
     const seq = (loadSeqRef.current[side] += 1);
     try {
-      const res =
-        source === "local"
-          ? await backend.localFsList(pathVal || undefined)
-          : await backend.sftpList(source, pathVal || ".");
-      if (seq !== loadSeqRef.current[side]) return;
+      let res: { path: string; entries: SftpEntry[] };
+      if (source === "local") {
+        if (isNativeDesktop()) {
+          res = await invokeTauriCommand<{ path: string; entries: SftpEntry[] }>("list_local_fs", {
+            path: pathVal || null,
+          });
+        } else {
+          res = await backend.localFsList(pathVal || undefined);
+        }
+        if (seq !== loadSeqRef.current[side]) return;
+        setLocalFsCloudDisabled(false);
+      } else {
+        res = await backend.sftpList(source, pathVal || ".");
+        if (seq !== loadSeqRef.current[side]) return;
+      }
       if (side === "left") {
         setLeftPath(res.path);
         setLeftEntries(res.entries);
@@ -105,7 +153,15 @@ export function DualPaneSftpView() {
       }
     } catch (err) {
       if (seq !== loadSeqRef.current[side]) return;
-      setStatusMessage(err instanceof Error ? err.message : String(err));
+      const errStatus = (err as { status?: number } | null)?.status;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (source === "local" && (errStatus === 403 || errMsg.includes("отключён"))) {
+        setLocalFsCloudDisabled(true);
+        if (side === "left") setLeftEntries([]);
+        else setRightEntries([]);
+        return;
+      }
+      setStatusMessage(errMsg);
     }
   };
 
@@ -165,8 +221,12 @@ export function DualPaneSftpView() {
 
   const openRemoteEditor = async (sessionId: string, entry: SftpEntry) => {
     if (entry.isDirectory) return;
-    const file = await backend.sftpReadFile(sessionId, entry.path);
-    setEditorTarget({ sessionId, path: file.path, content: file.content });
+    try {
+      const file = await backend.sftpReadFile(sessionId, entry.path);
+      setEditorTarget({ sessionId, path: file.path, content: file.content });
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const buildDiffSummary = (original: string, updated: string): string => {
@@ -185,25 +245,47 @@ export function DualPaneSftpView() {
 
   const handleSaveEditor = async () => {
     if (!editorTarget || !editorViewRef.current) return;
-    const nextText = editorViewRef.current.state.doc.toString();
-    await backend.sftpWriteFile(editorTarget.sessionId, editorTarget.path, nextText, useSudoSave);
-    setStatusMessage(`Файл сохранён по SFTP: ${editorTarget.path}`);
-    setEditorTarget(null);
-    if (rightSource === editorTarget.sessionId) void loadPane("right", rightSource, rightPath);
-    if (leftSource === editorTarget.sessionId) void loadPane("left", leftSource, leftPath);
+    try {
+      const nextText = editorViewRef.current.state.doc.toString();
+      await backend.sftpWriteFile(editorTarget.sessionId, editorTarget.path, nextText, useSudoSave);
+      setStatusMessage(`Файл сохранён по SFTP: ${editorTarget.path}`);
+      setEditorTarget(null);
+      if (rightSource === editorTarget.sessionId) void loadPane("right", rightSource, rightPath);
+      if (leftSource === editorTarget.sessionId) void loadPane("left", leftSource, leftPath);
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleDropFiles = async (side: "left" | "right", source: string, dirPath: string, files: FileList) => {
     setDragHoverSide(null);
     if (!source || source === "local" || files.length === 0) return;
-    for (const file of Array.from(files)) {
-      const buf = new Uint8Array(await file.arrayBuffer());
-      const b64 = toBase64(buf);
-      const target = dirPath.endsWith("/") ? `${dirPath}${file.name}` : `${dirPath}/${file.name}`;
-      await backend.sftpWriteFile(source, target, b64, false, "base64");
+    try {
+      for (const file of Array.from(files)) {
+        const buf = new Uint8Array(await file.arrayBuffer());
+        const b64 = toBase64(buf);
+        const target = dirPath.endsWith("/") ? `${dirPath}${file.name}` : `${dirPath}/${file.name}`;
+        await backend.sftpWriteFile(source, target, b64, false, "base64");
+      }
+      setStatusMessage(`Загружено файлов (Drag & Drop): ${files.length}`);
+      void loadPane(side, source, dirPath);
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : String(err));
     }
-    setStatusMessage(`Загружено файлов (Drag & Drop): ${files.length}`);
-    void loadPane(side, source, dirPath);
+  };
+
+  const triggerBrowserDownload = (fileName: string, bytes: Uint8Array) => {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const blob = new Blob([copy]);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleTransfer = async (fromSide: "left" | "right", entry: SftpEntry) => {
@@ -211,21 +293,51 @@ export function DualPaneSftpView() {
     const src = fromSide === "left" ? leftSource : rightSource;
     const dst = fromSide === "left" ? rightSource : leftSource;
     const dstDir = fromSide === "left" ? rightPath : leftPath;
-    if (!src || !dst) return;
+    const toSide = fromSide === "left" ? "right" : "left";
+    if (!src) return;
 
-    if (src === "local" && dst !== "local") {
-      const targetPath = dstDir.endsWith("/") ? `${dstDir}${entry.name}` : `${dstDir}/${entry.name}`;
-      await backend.sftpUploadLocal(dst, entry.path, targetPath);
-      void loadPane(fromSide === "left" ? "right" : "left", dst, dstDir);
-    } else if (src !== "local" && dst === "local") {
-      const sep = dstDir.includes("\\") ? "\\" : "/";
-      const targetPath = dstDir.endsWith(sep) ? `${dstDir}${entry.name}` : `${dstDir}${sep}${entry.name}`;
-      await backend.sftpDownloadLocal(src, entry.path, targetPath);
-      void loadPane(fromSide === "left" ? "right" : "left", dst, dstDir);
-    } else if (src !== "local" && dst !== "local") {
-      const targetPath = dstDir.endsWith("/") ? `${dstDir}${entry.name}` : `${dstDir}/${entry.name}`;
-      await backend.sftpTransferRemoteToRemote(src, entry.path, dst, targetPath);
-      void loadPane(fromSide === "left" ? "right" : "left", dst, dstDir);
+    try {
+      if (src === "local" && dst && dst !== "local") {
+        const targetPath = dstDir.endsWith("/") ? `${dstDir}${entry.name}` : `${dstDir}/${entry.name}`;
+        if (isNativeDesktop()) {
+          const b64 = await invokeTauriCommand<string>("read_local_file_base64", { path: entry.path });
+          await backend.sftpWriteFile(dst, targetPath, b64, false, "base64");
+        } else {
+          await backend.sftpUploadLocal(dst, entry.path, targetPath);
+        }
+        setStatusMessage(`Загружен на сервер: ${entry.name}`);
+        void loadPane(toSide, dst, dstDir);
+      } else if (src !== "local" && (!dst || dst === "local")) {
+        if (isNativeDesktop() && dst === "local") {
+          const sep = dstDir.includes("\\") ? "\\" : "/";
+          const targetPath = dstDir.endsWith(sep) ? `${dstDir}${entry.name}` : `${dstDir}${sep}${entry.name}`;
+          const file = await backend.sftpReadFile(src, entry.path, "base64");
+          const contentBase64 =
+            file.encoding === "base64" ? file.content : toBase64(new TextEncoder().encode(file.content));
+          await invokeTauriCommand<number>("write_local_file_base64", { path: targetPath, contentBase64 });
+          setStatusMessage(`Скачан локально: ${targetPath}`);
+          void loadPane(toSide, dst, dstDir);
+        } else if (localFsCloudDisabled || !dst) {
+          const file = await backend.sftpReadFile(src, entry.path, "base64");
+          const bytes =
+            file.encoding === "base64" ? fromBase64(file.content) : new TextEncoder().encode(file.content);
+          triggerBrowserDownload(entry.name, bytes);
+          setStatusMessage(`Скачивание начато: ${entry.name}`);
+        } else {
+          const sep = dstDir.includes("\\") ? "\\" : "/";
+          const targetPath = dstDir.endsWith(sep) ? `${dstDir}${entry.name}` : `${dstDir}${sep}${entry.name}`;
+          await backend.sftpDownloadLocal(src, entry.path, targetPath);
+          setStatusMessage(`Скачан локально: ${targetPath}`);
+          void loadPane(toSide, dst, dstDir);
+        }
+      } else if (src !== "local" && dst && dst !== "local") {
+        const targetPath = dstDir.endsWith("/") ? `${dstDir}${entry.name}` : `${dstDir}/${entry.name}`;
+        await backend.sftpTransferRemoteToRemote(src, entry.path, dst, targetPath);
+        setStatusMessage(`Передан по Remote ↔ Remote: ${entry.name}`);
+        void loadPane(toSide, dst, dstDir);
+      }
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -304,10 +416,7 @@ export function DualPaneSftpView() {
           <Button
             size="sm"
             onClick={() => {
-              const sep = pathVal.includes("\\") ? "\\" : "/";
-              const parts = pathVal.split(sep).filter(Boolean);
-              parts.pop();
-              const parent = pathVal.startsWith("/") ? "/" + parts.join("/") : parts.join("\\") || "C:\\";
+              const parent = getParentDirPath(pathVal);
               void loadPane(side, source, parent);
             }}
           >
@@ -343,6 +452,50 @@ export function DualPaneSftpView() {
                   + Добавить SSH-сервер
                 </Button>
               )}
+            </div>
+          ) : source === "local" && localFsCloudDisabled ? (
+            <div
+              style={{
+                padding: 28,
+                textAlign: "center",
+                fontSize: 13,
+                color: "var(--tvx-muted)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 12,
+                alignItems: "center",
+                justifyContent: "center",
+                height: "100%",
+              }}
+            >
+              <strong style={{ color: "var(--tvx-text)", fontSize: 13.5 }}>Облачный режим браузера</strong>
+              <span style={{ maxWidth: 360, lineHeight: 1.5 }}>
+                Прямой обзор локальных дисков доступен в настольном приложении Terminvox или при локальном шлюзе. В браузере загружайте файлы с устройства прямо на сервер и скачивайте файлы кнопкой ←.
+              </span>
+              <input
+                ref={browserUploadInputRef}
+                type="file"
+                multiple
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  const files = e.target.files;
+                  const targetSide = side === "left" ? "right" : "left";
+                  const targetSession = targetSide === "right" ? rightSource : leftSource;
+                  const targetDir = targetSide === "right" ? rightPath : leftPath;
+                  if (files && files.length > 0 && targetSession && targetSession !== "local") {
+                    void handleDropFiles(targetSide, targetSession, targetDir, files);
+                  }
+                  e.target.value = "";
+                }}
+              />
+              <Button
+                size="sm"
+                variant="filled"
+                disabled={!(side === "left" ? rightSource && rightSource !== "local" : leftSource && leftSource !== "local")}
+                onClick={() => browserUploadInputRef.current?.click()}
+              >
+                Выбрать файлы и загрузить на сервер
+              </Button>
             </div>
           ) : (
             <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
@@ -409,7 +562,7 @@ export function DualPaneSftpView() {
                     )}
                     <td style={{ padding: "7px 6px", textAlign: "right" }}>
                       <div style={{ display: "inline-flex", gap: 6 }}>
-                        {!entry.isDirectory && rightSource && (
+                        {!entry.isDirectory && (source === "local" ? Boolean(rightSource && rightSource !== "local") : true) && (
                           <Button size="sm" onClick={() => void handleTransfer(side, entry)}>
                             {side === "left" ? "→" : "←"}
                           </Button>

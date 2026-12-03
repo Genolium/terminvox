@@ -178,7 +178,11 @@ export interface TerminvoxBackend {
   onEvent(listener: (ev: TerminalServerEvent) => void): () => void;
 
   sftpList(sessionId: string, remotePath: string): Promise<{ path: string; entries: SftpEntry[] }>;
-  sftpReadFile(sessionId: string, remotePath: string): Promise<{ path: string; content: string }>;
+  sftpReadFile(
+    sessionId: string,
+    remotePath: string,
+    encoding?: "utf8" | "base64"
+  ): Promise<{ path: string; content: string; encoding?: "utf8" | "base64" }>;
   sftpWriteFile(
     sessionId: string,
     remotePath: string,

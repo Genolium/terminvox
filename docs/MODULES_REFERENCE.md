@@ -8,7 +8,7 @@
 
 | Модуль | Путь | Назначение | Стек / Рантайм |
 |---|---|---|---|
-| **@terminvox/core** | `packages/core/` | Zero-Knowledge криптография, схемы данных Zod, наследование, HLC CRDT, 60 тем, импортёры | Browser, Node.js 22+, WebView |
+| **@terminvox/core** | `packages/core/` | Zero-Knowledge криптография, схемы данных Zod, наследование, HLC CRDT, 63 темы, импортёры | Browser, Node.js 22+, WebView |
 | **@terminvox/transport** | `packages/transport/` | Контракты `TerminvoxBackend`, HTTP/WebSocket-мост, обнаружение Tauri / Self-Hosted origin | Browser, Node.js 22+ |
 | **@terminvox/gateway** | `services/gateway/` | Сервер авторизации, E2EE-синк, SSHv2/SFTP/Tunnels/LocalShell, хостинг статики SPA | Node.js 22+ (`ssh2`, `ws`) |
 | **@terminvox/cli** | `apps/cli/` | Консольная утилита `tvx` для автоматизации, генерации ключей и аудита | Node.js 22+ CLI |
@@ -34,7 +34,7 @@
   - `parseHlc()`, `compareHlc()`, `tickHlc()` — Hybrid Logical Clock с ограничением дрейфа часов в будущее (`MAX_FUTURE_DRIFT_MS = 5 мин`) и нормализацией некорректных значений.
   - `mergeVaultSnapshots()` — детерминированное LWW-слияние записей, пользовательских тем и дедуплицированной истории команд (`commandHistory`, до 300 записей).
 - **`themes/terminvoxThemes.ts`**:
-  - `TERMINVOX_THEMES` (60 встроенных тем) и `TERMINVOX_THEMES_MAP` для поиска по ID за `O(1)`, плюс парсер `.itermcolors` XML (`parseItermColorsXml`, лимит 512 КБ).
+  - `TERMINVOX_THEMES` (63 встроенные темы) и `TERMINVOX_THEMES_MAP` для поиска по ID за `O(1)`, плюс парсер `.itermcolors` XML (`parseItermColorsXml`, лимит 512 КБ).
 - **`importers/sshConfig.ts`** и **`snippets/template.ts`**:
   - Парсинг `~/.ssh/config`, PuTTY `.reg`, quick-connect строк с IPv6 и безопасным `safeDecodeUriComponent`, а также безсостояний экстрактор/рендерер параметров `{{var=default}}` (`extractSnippetParams`, `renderSnippet`).
 
@@ -80,7 +80,7 @@
 ## 5. `@terminvox/desktop` (`apps/desktop/src/`)
 
 - **`store/useTerminvoxStore.ts`**: центральный Zustand-стор с жизненным циклом `booting -> onboarding | locked -> ready`, монотонным счётчиком изменений `localChangeSeq` / `lastSyncedChangeSeq` и проверками `lifecycle === "ready" && masterKey === currentKey` на каждом этапе `syncNow()` (исключает гонку с `lockVault()`), автосинхронизацией (`1.5s` debounce / `30s` polling / фокус), автоблокировкой по таймеру простоя и изоляцией `bootstrap()`.
-- **Интерфейс**: `React.lazy` разделение модулей (`App.tsx`), мобильная адаптация (`useIsMobile.ts`, нижний таб-бар, карточки, `TouchTerminalBar.tsx`), движок тем (`themeEngine.ts` + 60 тем), `TerminalWorkspace.tsx` (WebGL2 xterm.js, курсорные подсказки команд, `.cast`, VoxPulse, VoxAI), `DualPaneSftpView.tsx` (seq-защита от устаревших ответов `loadPane` + `CodeMirror 6`), `KeychainSecurityView.tsx` (локальный timestamp и HTTP clipboard fallback), `SettingsAccountModal.tsx` (безопасный `parseSafeJson` + локальный экспорт бэкапов).
+- **Интерфейс**: `React.lazy` разделение модулей (`App.tsx`), мобильная адаптация (`useIsMobile.ts`, нижний таб-бар, карточки, `TouchTerminalBar.tsx`), движок тем (`themeEngine.ts` + 63 темы), `TerminalWorkspace.tsx` (WebGL2 xterm.js, курсорные подсказки команд, `.cast`, VoxPulse, VoxAI), `DualPaneSftpView.tsx` (seq-защита от устаревших ответов `loadPane` + `CodeMirror 6`), `KeychainSecurityView.tsx` (локальный timestamp и HTTP clipboard fallback), `SettingsAccountModal.tsx` (безопасный `parseSafeJson` + локальный экспорт бэкапов).
 
 ---
 
