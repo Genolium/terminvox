@@ -1,4 +1,4 @@
-# Архитектура и API Terminvox (`v2.3.0`)
+# Архитектура и API Terminvox (`v2.3.3`)
 
 ## 1. Общая гексагональная архитектура
 
@@ -26,7 +26,7 @@
 ┌───────────────────────────────────────────────────────────────────────────┐
 │                        @terminvox/core (packages/core)                    │
 │  VaultSnapshotSchema · E2EE (XChaCha20-Poly1305, X25519, Ed25519, Scrypt) │
-│  60 Themes (O(1) Lookup) · OpenSSH/PuTTY · HLC CRDT · Snippets · UUIDv4   │
+│  63 Themes (O(1) Lookup) · OpenSSH/PuTTY · HLC CRDT · Snippets · UUIDv4   │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -55,7 +55,7 @@ Booting ──(найден vault.enc.json)────────────�
 ### Авторизация и аудит
 | Метод | Путь | Описание |
 |---|---|---|
-| `GET` / `HEAD` | `/api/health` | Статус шлюза, версия `2.3.0`, платформа, флаг `hostLocalDisabled` |
+| `GET` / `HEAD` | `/api/health` | Статус шлюза, версия `2.3.3`, платформа, флаг `hostLocalDisabled`, `Cache-Control: no-store` |
 | `POST` | `/api/auth/register` | Регистрация (`email`, `password`, `displayName`, `deviceName`) с защитой от дублирующих гонок и rate limit |
 | `POST` | `/api/auth/login` | Вход (`email`, `password`) + rate limit 10 попыток/мин |
 | `GET` | `/api/auth/me` | Текущий профиль и список активных устройств (`Bearer`) |
@@ -75,7 +75,7 @@ Booting ──(найден vault.enc.json)────────────�
 | `POST` | `/api/sessions/ssh` | Подключение SSHv2 (ProxyJump до 3 хопов, TOFU/MitM fingerprint check, Legacy KEX) |
 | `POST` | `/api/sessions/local` | Запуск локальной консоли (отключается при `TERMINVOX_DISABLE_HOST_LOCAL=1`) |
 | `DELETE` | `/api/sessions/:id` | Закрытие сессии (проверяет владение `sessionOwners`) |
-| `POST` | `/api/sftp/list`, `read`, `write`, `mkdir`, `delete`, `rename`, `chmod`, `remote-to-remote` | Полный набор операций SFTP (валидация путей, лимит чтения 5 МБ, base64/utf8, защита от симлинков и глубокой рекурсии) |
+| `POST` | `/api/sftp/list`, `read`, `write`, `mkdir`, `delete`, `rename`, `chmod`, `remote-to-remote` | Полный набор операций SFTP (`read` поддерживает `encoding: "utf8" \| "base64"`, валидация путей, лимит 5 МБ, защита от симлинков; на Desktop локальная панель работает через нативный Rust IPC `list_local_fs` / `read_local_file_base64` / `write_local_file_base64`) |
 | `GET` / `POST` / `DELETE` | `/api/tunnels`, `/api/tunnels/start`, `/api/tunnels/:id` | Проброс портов `-L`, `-R` и RFC 1928 `-D SOCKS5` с изоляцией владельцев (`tunnelOwners`) |
 | `POST` | `/api/keys/generate`, `/api/keys/copy-id` | Генерация `Ed25519`/`RSA`/`ECDSA` (валидация алгоритма) и безопасный `ssh-copy-id` |
 | `POST` | `/api/multiexec` | Параллельный запуск команды на группе серверов |

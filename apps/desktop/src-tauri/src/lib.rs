@@ -6,7 +6,7 @@ use std::collections::HashMap;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::io::{Read, Write};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::time::UNIX_EPOCH;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -71,6 +71,36 @@ pub struct LocalFsListResult {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MAX_LOCAL_TRANSFER_BYTES: u64 = 7 * 1024 * 1024;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_LOCAL_FS_ENTRIES: usize = 5_000;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_LOCAL_BASE64_INPUT_BYTES: usize = ((MAX_LOCAL_TRANSFER_BYTES as usize + 2) / 3) * 4 + 1024;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn strip_windows_verbatim_prefix_str(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn strip_windows_verbatim_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    strip_windows_verbatim_prefix_str(&raw)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn validate_local_fs_path(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains('\0') {
+        return Err("Некорректный локальный путь".to_string());
+    }
+    Ok(trimmed)
+}
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn base64_encode(input: &[u8]) -> String {
@@ -106,11 +136,19 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     if cleaned.len() % 4 != 0 {
         return Err("Invalid base64 length".to_string());
     }
-    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for chunk in cleaned.chunks_exact(4) {
-        let pad_len = chunk.iter().rev().take_while(|&&b| b == b'=').count();
-        if pad_len > 2 {
+    let total_chunks = cleaned.len() / 4;
+    let mut out = Vec::with_capacity(total_chunks * 3);
+    for (idx, chunk) in cleaned.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        if chunk[0] == b'=' || chunk[1] == b'=' {
             return Err("Invalid base64 padding".to_string());
+        }
+        let has_pad = chunk[2] == b'=' || chunk[3] == b'=';
+        if has_pad && !is_last {
+            return Err("Invalid base64 mid-stream padding".to_string());
+        }
+        if chunk[2] == b'=' && chunk[3] != b'=' {
+            return Err("Invalid base64 padding sequence".to_string());
         }
         let v0 = decode_char(chunk[0])? as u32;
         let v1 = decode_char(chunk[1])? as u32;
@@ -143,7 +181,7 @@ fn list_local_fs(path: Option<String>) -> Result<LocalFsListResult, String> {
         });
 
     let target = match path {
-        Some(ref s) if !s.trim().is_empty() => PathBuf::from(s.trim()),
+        Some(ref s) if !s.trim().is_empty() => PathBuf::from(validate_local_fs_path(s)?),
         _ => default_root,
     };
 
@@ -152,6 +190,9 @@ fn list_local_fs(path: Option<String>) -> Result<LocalFsListResult, String> {
     let mut entries = Vec::new();
 
     for item in rd.flatten() {
+        if entries.len() >= MAX_LOCAL_FS_ENTRIES {
+            break;
+        }
         let name = item.file_name().to_string_lossy().to_string();
         let full_path = item.path();
         let sym_meta = std::fs::symlink_metadata(&full_path);
@@ -179,7 +220,7 @@ fn list_local_fs(path: Option<String>) -> Result<LocalFsListResult, String> {
 
         entries.push(LocalFsEntry {
             name,
-            path: full_path.to_string_lossy().to_string(),
+            path: strip_windows_verbatim_prefix(&full_path),
             is_directory,
             is_symlink,
             size,
@@ -198,7 +239,7 @@ fn list_local_fs(path: Option<String>) -> Result<LocalFsListResult, String> {
     });
 
     Ok(LocalFsListResult {
-        path: resolved.to_string_lossy().to_string(),
+        path: strip_windows_verbatim_prefix(&resolved),
         entries,
     })
 }
@@ -213,7 +254,11 @@ fn list_local_fs(path: Option<String>) -> Result<LocalFsListResult, String> {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
 fn read_local_file_base64(path: String) -> Result<String, String> {
-    let meta = std::fs::metadata(&path).map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+    let valid_path = validate_local_fs_path(&path)?;
+    let meta = std::fs::metadata(valid_path).map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+    if !meta.is_file() {
+        return Err("Указанный локальный путь не является обычным файлом".to_string());
+    }
     if meta.len() > MAX_LOCAL_TRANSFER_BYTES {
         return Err(format!(
             "Файл слишком велик для передачи через шлюз ({} байт; лимит {} байт)",
@@ -221,7 +266,16 @@ fn read_local_file_base64(path: String) -> Result<String, String> {
             MAX_LOCAL_TRANSFER_BYTES
         ));
     }
-    let bytes = std::fs::read(&path).map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+    let file = std::fs::File::open(valid_path).map_err(|e| format!("Не удалось открыть файл: {e}"))?;
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_LOCAL_TRANSFER_BYTES) as usize);
+    file.take(MAX_LOCAL_TRANSFER_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Ошибка чтения файла: {e}"))?;
+    if bytes.len() as u64 > MAX_LOCAL_TRANSFER_BYTES {
+        return Err(format!(
+            "Размер файла превысил лимит передачи ({MAX_LOCAL_TRANSFER_BYTES} байт)"
+        ));
+    }
     Ok(base64_encode(&bytes))
 }
 
@@ -235,8 +289,19 @@ fn read_local_file_base64(path: String) -> Result<String, String> {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
 fn write_local_file_base64(path: String, content_base64: String) -> Result<usize, String> {
+    let valid_path = validate_local_fs_path(&path)?;
+    if content_base64.len() > MAX_LOCAL_BASE64_INPUT_BYTES {
+        return Err(format!(
+            "Переданный файл превышает допустимый размер ({MAX_LOCAL_TRANSFER_BYTES} байт)"
+        ));
+    }
     let bytes = base64_decode(&content_base64)?;
-    std::fs::write(&path, &bytes).map_err(|e| format!("Не удалось сохранить локальный файл: {e}"))?;
+    if bytes.len() > MAX_LOCAL_TRANSFER_BYTES as usize {
+        return Err(format!(
+            "Декодированный файл превышает допустимый размер ({MAX_LOCAL_TRANSFER_BYTES} байт)"
+        ));
+    }
+    std::fs::write(valid_path, &bytes).map_err(|e| format!("Не удалось сохранить локальный файл: {e}"))?;
     Ok(bytes.len())
 }
 
@@ -576,5 +641,36 @@ pub fn run() {
         builder
             .run(tauri::generate_context!())
             .expect("error while running Terminvox Tauri shell");
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod tests {
+    use super::{base64_decode, base64_encode, strip_windows_verbatim_prefix_str, validate_local_fs_path};
+
+    #[test]
+    fn base64_roundtrip_and_strict_padding() {
+        for sample in [b"".as_slice(), b"a", b"ab", b"abc", b"\x00\xff\x80Terminvox!"] {
+            let enc = base64_encode(sample);
+            let dec = base64_decode(&enc).expect("valid base64 must decode");
+            assert_eq!(dec, sample);
+        }
+        assert!(base64_decode("AA==AAAA").is_err(), "mid-stream padding must fail");
+        assert!(base64_decode("AA=A").is_err(), "malformed padding must fail");
+        assert!(base64_decode("=AAA").is_err(), "leading padding must fail");
+    }
+
+    #[test]
+    fn windows_verbatim_prefix_is_stripped_cleanly() {
+        assert_eq!(strip_windows_verbatim_prefix_str(r"\\?\C:\Users\Admin"), r"C:\Users\Admin");
+        assert_eq!(strip_windows_verbatim_prefix_str(r"\\?\UNC\server\share"), r"\\server\share");
+        assert_eq!(strip_windows_verbatim_prefix_str("/home/deploy"), "/home/deploy");
+    }
+
+    #[test]
+    fn local_fs_path_validation_rejects_empty_and_nul() {
+        assert!(validate_local_fs_path("   ").is_err());
+        assert!(validate_local_fs_path("/tmp/foo\0bar").is_err());
+        assert_eq!(validate_local_fs_path("  /tmp/ok  ").unwrap(), "/tmp/ok");
     }
 }

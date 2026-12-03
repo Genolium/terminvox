@@ -3,11 +3,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { parseOpenSshConfig, parseQuickConnect } from "@terminvox/core";
-import { WsBridgeTransport } from "@terminvox/transport";
+import { WsBridgeTransport, normalizeGatewayUrl } from "@terminvox/transport";
 
 const args = process.argv.slice(2);
 const cmd = args[0] || "--help";
-const gatewayUrl = process.env.TERMINVOX_GATEWAY_URL || "http://127.0.0.1:47821";
+const gatewayUrl = normalizeGatewayUrl(process.env.TERMINVOX_GATEWAY_URL || "http://127.0.0.1:47821");
 const tokenFile = path.join(os.homedir(), ".terminvox", "cli-token");
 
 async function loadSavedToken(): Promise<string | null> {
@@ -31,7 +31,7 @@ async function saveToken(token: string | null): Promise<void> {
 }
 
 function printHelp() {
-  console.log(`Terminvox Companion CLI (tvx) v2.3.0
+  console.log(`Terminvox Companion CLI (tvx) v2.3.3
 
 Usage:
   tvx health                        Check local/remote Terminvox gateway status
@@ -92,8 +92,11 @@ async function main() {
     }
 
     case "logout": {
-      await transport.authLogout();
-      await saveToken(null);
+      try {
+        await transport.authLogout();
+      } finally {
+        await saveToken(null);
+      }
       console.log("Logged out.");
       return;
     }
@@ -105,7 +108,8 @@ async function main() {
         return;
       }
       for (const l of logs.slice(0, 20)) {
-        console.log(`${new Date(l.timestamp).toISOString()} [${l.actorEmail}] ${l.action} -> ${l.target}`);
+        const ts = Number.isFinite(l.timestamp) ? new Date(l.timestamp).toISOString() : "unknown-time";
+        console.log(`${ts} [${l.actorEmail}] ${l.action} -> ${l.target}`);
       }
       return;
     }

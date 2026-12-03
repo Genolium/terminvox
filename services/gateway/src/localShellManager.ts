@@ -88,6 +88,9 @@ export class LocalShellManager {
     };
     this.sessions.set(req.sessionId, session);
 
+    // Swallow async EPIPE/broken-pipe errors if child exits mid-write
+    proc.stdin.on("error", () => {});
+
     const outDecoder = new StringDecoder("utf8");
     const errDecoder = new StringDecoder("utf8");
     const normalizeCrLf = (text: string) => text.replace(/\r?\n/g, "\r\n");
@@ -103,12 +106,14 @@ export class LocalShellManager {
     });
 
     proc.on("error", (err) => {
+      if (this.sessions.get(req.sessionId) !== session) return;
       this.emit({ type: "error", sessionId: req.sessionId, message: err.message });
     });
 
     proc.on("close", (code) => {
       const remOut = outDecoder.end();
       const remErr = errDecoder.end();
+      if (this.sessions.get(req.sessionId) !== session) return;
       if (remOut) this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(remOut) });
       if (remErr) this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(remErr) });
       this.sessions.delete(req.sessionId);

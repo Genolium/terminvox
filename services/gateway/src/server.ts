@@ -130,6 +130,7 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown, or
   const reqHost = typeof res.req?.headers?.host === "string" ? res.req.headers.host : undefined;
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
     ...securityHeaders(origin, reqHost),
   });
   if (res.req?.method === "HEAD") {
@@ -315,7 +316,7 @@ export async function createGatewayServer(dataDir?: string) {
           };
           if (isHtml) {
             headers["Content-Security-Policy"] =
-              "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self' http: https: ws: wss:; img-src 'self' data: blob:;";
+              "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' http: https: ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
           }
           res.writeHead(200, headers);
           res.end(req.method === "HEAD" ? undefined : data);
@@ -332,7 +333,7 @@ export async function createGatewayServer(dataDir?: string) {
           200,
           {
             ok: true,
-            version: "2.3.0",
+            version: "2.3.3",
             platform: process.platform,
             cwd: disableHostLocal ? "/" : os.homedir(),
             hostLocalDisabled: disableHostLocal,

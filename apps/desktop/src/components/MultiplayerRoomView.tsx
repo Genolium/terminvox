@@ -7,15 +7,18 @@ import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
 
 export function MultiplayerRoomView({ roomId }: { roomId: string }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
   const leaveMultiplayerRoom = useTerminvoxStore((s) => s.leaveMultiplayerRoom);
   const defaultThemeId = useTerminvoxStore((s) => s.snapshot.defaultThemeId);
+  const customThemes = useTerminvoxStore((s) => s.snapshot.customThemes);
   const terminalFontSize = useTerminvoxStore((s) => s.terminalFontSize);
   const [mode, setMode] = useState<"read-only" | "read-write">("read-only");
 
   useEffect(() => {
     const el = hostRef.current;
     if (!el) return;
-    const theme = getThemeById(defaultThemeId, []);
+    const theme = getThemeById(defaultThemeId, customThemes);
     const term = new Terminal({
       cursorBlink: true,
       fontFamily: '"Geist Mono", "Cascadia Mono", monospace',
@@ -26,6 +29,8 @@ export function MultiplayerRoomView({ roomId }: { roomId: string }) {
     term.loadAddon(fit);
     term.open(el);
     fit.fit();
+    termRef.current = term;
+    fitRef.current = fit;
 
     let currentMode: "read-only" | "read-write" = "read-only";
     const unsub = backend.onEvent((ev) => {
@@ -58,8 +63,22 @@ export function MultiplayerRoomView({ roomId }: { roomId: string }) {
       inputSub.dispose();
       unsub();
       term.dispose();
+      termRef.current = null;
+      fitRef.current = null;
     };
-  }, [roomId, defaultThemeId, terminalFontSize]);
+  }, [roomId]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.theme = getThemeById(defaultThemeId, customThemes);
+    term.options.fontSize = terminalFontSize;
+    try {
+      fitRef.current?.fit();
+    } catch {
+      // Ignore fit timing during unmount
+    }
+  }, [defaultThemeId, customThemes, terminalFontSize]);
 
   return (
     <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column", background: "var(--tvx-bg)" }}>

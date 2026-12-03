@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Button, Checkbox, Input, Modal } from "glisse";
 import { extractSnippetParams, renderSnippet, resolveEffectiveHostConfig, type SnippetRecord } from "@terminvox/core";
 import type { MultiExecItemResult } from "@terminvox/transport";
@@ -22,6 +22,7 @@ export function SnippetsMultiExecView() {
   const [selectedHostIds, setSelectedHostIds] = useState<string[]>(hosts.slice(0, 2).map((h) => h.id));
   const [multiCmd, setMultiCmd] = useState("");
   const [multiResults, setMultiResults] = useState<MultiExecItemResult[]>([]);
+  const [multiError, setMultiError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
 
   const [newName, setNewName] = useState("");
@@ -30,10 +31,19 @@ export function SnippetsMultiExecView() {
   const [paramValues, setParamValues] = useState<Record<string, string>>({});
 
   const activeSessionId = getActiveTabSessionId(tabs, activeTabId);
+  const activeSelectedIds = useMemo(
+    () => selectedHostIds.filter((id) => hosts.some((h) => h.id === id)),
+    [selectedHostIds, hosts]
+  );
+  const knownByEndpoint = useMemo(
+    () => new Map(snapshot.knownHosts.filter((k) => !k.deleted).map((k) => [`${k.host}:${k.port}`, k])),
+    [snapshot.knownHosts]
+  );
 
   const handleRunMultiExec = async () => {
-    if (!multiCmd.trim() || selectedHostIds.length === 0) return;
+    if (!multiCmd.trim() || activeSelectedIds.length === 0) return;
     recordCommand(multiCmd);
+    setMultiError(null);
     setRunning(true);
     try {
       const groupsMap = new Map(snapshot.groups.map((g) => [g.id, g]));
@@ -41,9 +51,10 @@ export function SnippetsMultiExecView() {
       const keysMap = new Map(snapshot.keys.map((k) => [k.id, k]));
 
       const targets = hosts
-        .filter((h) => selectedHostIds.includes(h.id))
+        .filter((h) => activeSelectedIds.includes(h.id))
         .map((h) => {
           const eff = resolveEffectiveHostConfig(h, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
+          const known = knownByEndpoint.get(`${h.address}:${h.port}`);
           return {
             hostId: h.id,
             label: h.label,
@@ -54,13 +65,17 @@ export function SnippetsMultiExecView() {
               password: eff.password,
               privateKeyPem: eff.privateKeyPem,
               passphrase: eff.passphrase,
-              trustOnFirstUse: true,
+              expectedFingerprintSha256: known?.fingerprintSha256,
+              trustOnFirstUse: !known,
+              legacyKex: h.legacyKex,
             },
           };
         });
 
       const res = await backend.runMultiExec(targets, multiCmd);
       setMultiResults(res);
+    } catch (err) {
+      setMultiError(err instanceof Error ? err.message : String(err));
     } finally {
       setRunning(false);
     }
@@ -129,16 +144,22 @@ export function SnippetsMultiExecView() {
             size="sm"
             variant="filled"
             onClick={async () => {
-              if (!newName.trim() || !newScript.trim()) return;
-              await addSnippet({
-                vaultId: snapshot.vaults[0].id,
-                packageName: "Custom",
-                name: newName.trim(),
-                script: newScript.trim(),
-                tags: [],
-              });
-              setNewName("");
-              setNewScript("");
+              const vaultId = snapshot.vaults[0]?.id;
+              if (!newName.trim() || !newScript.trim() || !vaultId) return;
+              setMultiError(null);
+              try {
+                await addSnippet({
+                  vaultId,
+                  packageName: "Custom",
+                  name: newName.trim(),
+                  script: newScript.trim(),
+                  tags: [],
+                });
+                setNewName("");
+                setNewScript("");
+              } catch (err) {
+                setMultiError(err instanceof Error ? err.message : String(err));
+              }
             }}
           >
             Добавить
@@ -177,7 +198,18 @@ export function SnippetsMultiExecView() {
                   <Button size="sm" variant="filled" onClick={() => launchSnippet(snip)}>
                     Запустить
                   </Button>
-                  <Button size="sm" destructive onClick={() => void deleteSnippet(snip.id)}>
+                  <Button
+                    size="sm"
+                    destructive
+                    onClick={async () => {
+                      setMultiError(null);
+                      try {
+                        await deleteSnippet(snip.id);
+                      } catch (err) {
+                        setMultiError(err instanceof Error ? err.message : String(err));
+                      }
+                    }}
+                  >
                     ×
                   </Button>
                 </div>
@@ -238,12 +270,14 @@ export function SnippetsMultiExecView() {
             size="sm"
             variant="filled"
             loading={running}
-            disabled={hosts.length === 0 || selectedHostIds.length === 0}
+            disabled={hosts.length === 0 || activeSelectedIds.length === 0}
             onClick={() => void handleRunMultiExec()}
           >
-            Выполнить ({selectedHostIds.length})
+            Выполнить ({activeSelectedIds.length})
           </Button>
         </div>
+
+        {multiError && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{multiError}</div>}
 
         {commandHistory.length > 0 && (
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>

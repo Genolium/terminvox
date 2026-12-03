@@ -272,6 +272,14 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
     const file = await transport.sftpReadFile("sftp-sess-1", "/nginx.conf");
     expect(file.content).toBe("worker_processes auto;");
 
+    // Binary base64 SFTP write + read lossless round-trip
+    const binPayload = Buffer.from([0x00, 0xff, 0x80, 0x54, 0x56, 0x58, 0x01, 0xfe]);
+    await transport.sftpWriteFile("sftp-sess-1", "/blob.bin", binPayload.toString("base64"), false, "base64");
+    const binRead = await transport.sftpReadFile("sftp-sess-1", "/blob.bin", "base64");
+    expect(binRead.encoding).toBe("base64");
+    expect(Buffer.from(binRead.content, "base64").equals(binPayload)).toBe(true);
+    await transport.sftpDelete("sftp-sess-1", "/blob.bin", false);
+
     await transport.sftpChmod("sftp-sess-1", "/nginx.conf", "0755");
     const afterChmod = await transport.sftpList("sftp-sess-1", "/");
     expect(afterChmod.entries.find((e) => e.name === "nginx.conf")?.modeOctal).toBe("0755");
@@ -530,9 +538,12 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
     const statuses = [r1.status, r2.status].sort();
     expect(statuses).toEqual([200, 409]);
 
-    // 2. HEAD /api/health returns 200 with empty body
+    // 2. HEAD /api/health returns 200 with empty body and strict security headers
     const headRes = await fetch(`${baseUrl}/api/health`, { method: "HEAD" });
     expect(headRes.status).toBe(200);
+    expect(headRes.headers.get("cache-control")).toBe("no-store");
+    expect(headRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(headRes.headers.get("x-frame-options")).toBe("DENY");
     expect(await headRes.text()).toBe("");
 
     // 3. Malformed URL percent-encoding returns 400 (not 500)

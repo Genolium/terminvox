@@ -1,5 +1,6 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { getThemeById } from "@terminvox/core";
+import { Button } from "glisse";
 import { AuthOnboardingFlow } from "./components/AuthOnboardingFlow";
 import { CommandPalette } from "./components/CommandPalette";
 import { DynamicVoxCapsule } from "./components/DynamicVoxCapsule";
@@ -29,6 +30,42 @@ const TerminalWorkspace = lazy(() =>
 const TunnelStudioView = lazy(() =>
   import("./components/TunnelStudioView").then((m) => ({ default: m.TunnelStudioView }))
 );
+
+class WorkspaceErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean; message: string }> {
+  state = { hasError: false, message: "" };
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error.message || "Непредвиденная ошибка интерфейса" };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          style={{
+            width: "100%",
+            height: "100%",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 12,
+            padding: 24,
+            textAlign: "center",
+            color: "var(--tvx-text)",
+          }}
+        >
+          <div style={{ fontSize: 16, fontWeight: 600 }}>Сбой модуля интерфейса</div>
+          <div style={{ fontSize: 13, color: "var(--tvx-muted)", maxWidth: 440 }}>{this.state.message}</div>
+          <Button variant="filled" onClick={() => this.setState({ hasError: false, message: "" })}>
+            Перезагрузить экран
+          </Button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 function ViewFallback() {
   return (
@@ -95,22 +132,27 @@ export function App() {
     applyAppTheme(getThemeById(resolvedThemeId, customThemes));
   }, [resolvedThemeId, customThemes]);
 
-  // Idle auto-lock timer when encrypted vault is unlocked
+  // Idle auto-lock timer when encrypted vault is unlocked (throttled every 5s)
   useEffect(() => {
     if (lifecycle !== "ready" || !masterKey || autoLockMinutes <= 0) return;
     let timer: number | undefined;
-    const resetTimer = () => {
+    let lastResetAt = 0;
+    const resetTimer = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastResetAt < 5_000) return;
+      lastResetAt = now;
       if (timer) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         lockVault();
       }, autoLockMinutes * 60_000);
     };
-    resetTimer();
+    resetTimer(true);
+    const onActivity = () => resetTimer(false);
     const events: Array<keyof WindowEventMap> = ["mousemove", "keydown", "mousedown", "touchstart"];
-    for (const ev of events) window.addEventListener(ev, resetTimer, { passive: true });
+    for (const ev of events) window.addEventListener(ev, onActivity, { passive: true });
     return () => {
       if (timer) window.clearTimeout(timer);
-      for (const ev of events) window.removeEventListener(ev, resetTimer);
+      for (const ev of events) window.removeEventListener(ev, onActivity);
     };
   }, [lifecycle, masterKey, autoLockMinutes, lockVault]);
 
@@ -178,6 +220,7 @@ export function App() {
         <>
           <DynamicVoxCapsule />
           <main style={{ position: "relative", width: "100%", height: "100%" }}>
+            <WorkspaceErrorBoundary>
             {mountedSections.has("hosts") && (
               <div style={{ width: "100%", height: "100%", display: section === "hosts" ? "block" : "none" }}>
                 <HostsVaultView />
@@ -218,6 +261,7 @@ export function App() {
                 </Suspense>
               </div>
             )}
+            </WorkspaceErrorBoundary>
           </main>
           <CommandPalette />
           <HostEditorModal />

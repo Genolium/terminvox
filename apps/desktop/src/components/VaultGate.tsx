@@ -22,6 +22,7 @@ export function VaultGate() {
     setError(null);
     try {
       await unlockVault(password);
+      setPassword("");
     } catch {
       setError("Неверный мастер-пароль. Расшифровка XChaCha20-Poly1305 отклонена.");
     } finally {

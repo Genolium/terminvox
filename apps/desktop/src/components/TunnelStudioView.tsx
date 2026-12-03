@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Button, Input, Select, Switch } from "glisse";
 import type { TunnelDirection } from "@terminvox/core";
 import { useIsMobile } from "../hooks/useIsMobile";
@@ -15,6 +15,8 @@ export function TunnelStudioView() {
 
   const hosts = snapshot.hosts.filter((h) => !h.deleted && h.protocol === "ssh");
   const rules = snapshot.tunnels.filter((t) => !t.deleted);
+  const hostsById = useMemo(() => new Map(hosts.map((h) => [h.id, h])), [hosts]);
+  const activeByRuleId = useMemo(() => new Map(activeTunnels.map((a) => [a.ruleId, a])), [activeTunnels]);
 
   const [label, setLabel] = useState("");
   const [hostId, setHostId] = useState(hosts[0]?.id ?? "");
@@ -26,26 +28,49 @@ export function TunnelStudioView() {
 
   const handleCreate = async () => {
     const resolvedHostId = hostId || hosts[0]?.id || "";
+    const vaultId = snapshot.vaults[0]?.id;
     const parsedLocal = Number.parseInt(localPort, 10);
-    if (!label.trim() || !resolvedHostId || !parsedLocal) {
-      setErrorMsg("Укажите название, SSH-хост и корректный локальный порт.");
+    const parsedTarget = direction === "dynamic" ? 0 : Number.parseInt(targetPort, 10);
+    if (!vaultId || !label.trim() || !resolvedHostId) {
+      setErrorMsg("Укажите название и SSH-хост.");
+      return;
+    }
+    if (!Number.isInteger(parsedLocal) || parsedLocal < 1 || parsedLocal > 65535) {
+      setErrorMsg("Локальный порт должен быть числом от 1 до 65535.");
+      return;
+    }
+    if (direction !== "dynamic" && (!Number.isInteger(parsedTarget) || parsedTarget < 1 || parsedTarget > 65535)) {
+      setErrorMsg("Целевой порт должен быть числом от 1 до 65535.");
       return;
     }
     setErrorMsg(null);
-    await addTunnelRule({
-      vaultId: snapshot.vaults[0].id,
-      label: label.trim(),
-      hostId: resolvedHostId,
-      direction,
-      bindAddress: "127.0.0.1",
-      localPort: parsedLocal,
-      targetHost: targetHost.trim() || "127.0.0.1",
-      targetPort: direction === "dynamic" ? 0 : Number.parseInt(targetPort, 10) || 5432,
-      autoStart: false,
-    });
-    setLabel("");
-    setLocalPort("");
-    setTargetPort("");
+    try {
+      await addTunnelRule({
+        vaultId,
+        label: label.trim(),
+        hostId: resolvedHostId,
+        direction,
+        bindAddress: "127.0.0.1",
+        localPort: parsedLocal,
+        targetHost: targetHost.trim() || "127.0.0.1",
+        targetPort: parsedTarget,
+        autoStart: false,
+      });
+      setLabel("");
+      setLocalPort("");
+      setTargetPort("");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteRule = async (ruleId: string) => {
+    setErrorMsg(null);
+    try {
+      await deleteTunnelRule(ruleId);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
   };
 
   return (
@@ -159,8 +184,8 @@ export function TunnelStudioView() {
       ) : isMobile ? (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           {rules.map((rule) => {
-            const live = activeTunnels.find((a) => a.ruleId === rule.id);
-            const hostLabel = hosts.find((h) => h.id === rule.hostId)?.label || rule.hostId;
+            const live = activeByRuleId.get(rule.id);
+            const hostLabel = hostsById.get(rule.hostId)?.label || rule.hostId;
             return (
               <div
                 key={rule.id}
@@ -201,7 +226,7 @@ export function TunnelStudioView() {
                         }
                       }}
                     />
-                    <Button size="sm" destructive onClick={() => void deleteTunnelRule(rule.id)}>
+                    <Button size="sm" destructive onClick={() => void handleDeleteRule(rule.id)}>
                       ×
                     </Button>
                   </div>
@@ -231,8 +256,8 @@ export function TunnelStudioView() {
             </thead>
             <tbody>
               {rules.map((rule) => {
-                const live = activeTunnels.find((a) => a.ruleId === rule.id);
-                const hostLabel = hosts.find((h) => h.id === rule.hostId)?.label || rule.hostId;
+                const live = activeByRuleId.get(rule.id);
+                const hostLabel = hostsById.get(rule.hostId)?.label || rule.hostId;
                 return (
                   <tr key={rule.id} style={{ borderBottom: "1px solid var(--tvx-border-soft)" }}>
                     <td style={{ padding: "12px 16px", fontWeight: 600 }}>{rule.label}</td>
@@ -260,7 +285,7 @@ export function TunnelStudioView() {
                             }
                           }}
                         />
-                        <Button size="sm" destructive onClick={() => void deleteTunnelRule(rule.id)}>
+                        <Button size="sm" destructive onClick={() => void handleDeleteRule(rule.id)}>
                           ×
                         </Button>
                       </div>
