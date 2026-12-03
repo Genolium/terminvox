@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Button, Input, Modal, SearchField, Select } from "glisse";
-import { resolveEffectiveHostConfig, TERMINVOX_THEMES, type EnvironmentKind, type HostGroup } from "@terminvox/core";
+import { exportHostsToOpenSshConfig, resolveEffectiveHostConfig, TERMINVOX_THEMES, type EnvironmentKind, type HostGroup } from "@terminvox/core";
 import { useIsMobile } from "../hooks/useIsMobile";
 import { useTerminvoxStore } from "../store/useTerminvoxStore";
 
@@ -9,6 +9,7 @@ export function HostsVaultView() {
   const snapshot = useTerminvoxStore((s) => s.snapshot);
   const tabs = useTerminvoxStore((s) => s.tabs);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
+  const upsertHost = useTerminvoxStore((s) => s.upsertHost);
   const openHostSession = useTerminvoxStore((s) => s.openHostSession);
   const openHostInSftp = useTerminvoxStore((s) => s.openHostInSftp);
   const openLocalShell = useTerminvoxStore((s) => s.openLocalShell);
@@ -19,9 +20,49 @@ export function HostsVaultView() {
 
   const [query, setQuery] = useState("");
   const [envFilter, setEnvFilter] = useState<"all" | EnvironmentKind>("all");
+  const [tagFilter, setTagFilter] = useState<string>("all");
   const [selectedGroupId, setSelectedGroupId] = useState<string>("all");
   const [copiedHostId, setCopiedHostId] = useState<string | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
+
+  const handleExportSshConfig = () => {
+    const configText = exportHostsToOpenSshConfig(activeHosts, groupsMap, idsMap);
+    if (!configText.trim()) return;
+    const blob = new Blob([configText], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "terminvox-ssh-config";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleDuplicateHost = async (host: typeof activeHosts[number]) => {
+    setVaultError(null);
+    try {
+      await upsertHost({
+        vaultId: host.vaultId,
+        groupId: host.groupId,
+        label: `${host.label} (копия)`,
+        address: host.address,
+        port: host.port,
+        protocol: host.protocol,
+        environment: host.environment,
+        tags: [...host.tags],
+        notes: host.notes,
+        username: host.username,
+        identityId: host.identityId,
+        keyId: host.keyId,
+        jumpHostId: host.jumpHostId,
+        themeId: host.themeId,
+        legacyKex: host.legacyKex,
+        agentForwarding: host.agentForwarding,
+        keepAliveSec: host.keepAliveSec,
+      });
+    } catch (err) {
+      setVaultError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const copySshCommand = async (host: typeof activeHosts[number], username: string) => {
     const portPart = host.port !== 22 ? ` -p ${host.port}` : "";
@@ -60,11 +101,22 @@ export function HostsVaultView() {
     [activeHosts, groupsMap, idsMap, keysMap, snapshot.defaultThemeId]
   );
 
+  const allTags = useMemo(() => {
+    const set = new Set<string>();
+    for (const h of activeHosts) {
+      for (const t of h.tags) {
+        if (t.trim()) set.add(t.trim());
+      }
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [activeHosts]);
+
   const filteredHosts = useMemo(() => {
     const q = query.trim().toLowerCase();
     return activeHosts
       .filter((h) => {
         if (envFilter !== "all" && h.environment !== envFilter) return false;
+        if (tagFilter !== "all" && !h.tags.includes(tagFilter)) return false;
         if (selectedGroupId === "ungrouped" && h.groupId) return false;
         if (selectedGroupId !== "all" && selectedGroupId !== "ungrouped" && h.groupId !== selectedGroupId) return false;
         if (!q) return true;
@@ -76,7 +128,7 @@ export function HostsVaultView() {
         );
       })
       .sort((a, b) => (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0));
-  }, [activeHosts, envFilter, selectedGroupId, query]);
+  }, [activeHosts, envFilter, tagFilter, selectedGroupId, query]);
 
   const openGroupEditor = (grp: HostGroup | null) => {
     setEditingGroup(grp);
@@ -142,6 +194,11 @@ export function HostsVaultView() {
           <Button size="sm" onClick={() => openGroupEditor(null)}>
             + Группа
           </Button>
+          {activeHosts.length > 0 && (
+            <Button size="sm" onClick={handleExportSshConfig} title="Экспортировать SSH-хосты в формат ~/.ssh/config">
+              Экспорт ssh config
+            </Button>
+          )}
           <Button size="sm" onClick={() => void openLocalShell("auto")}>
             Локальный шелл
           </Button>
@@ -171,6 +228,26 @@ export function HostsVaultView() {
               {item.label}
             </Button>
           ))}
+          {allTags.length > 0 && (
+            <div style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap", marginLeft: 6 }}>
+              <span style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Теги:</span>
+              {tagFilter !== "all" && (
+                <Button size="sm" variant="glass" onClick={() => setTagFilter("all")}>
+                  Все теги
+                </Button>
+              )}
+              {allTags.slice(0, 10).map((tag) => (
+                <Button
+                  key={tag}
+                  size="sm"
+                  variant={tagFilter === tag ? "filled" : "glass"}
+                  onClick={() => setTagFilter((cur) => (cur === tag ? "all" : tag))}
+                >
+                  #{tag}
+                </Button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -304,6 +381,9 @@ export function HostsVaultView() {
                     </Button>
                     <Button size="sm" onClick={() => void copySshCommand(host, eff.username)}>
                       {copiedHostId === host.id ? "Скопировано" : "ssh"}
+                    </Button>
+                    <Button size="sm" onClick={() => void handleDuplicateHost(host)} title="Дублировать хост">
+                      Копия
                     </Button>
                     <Button size="sm" onClick={() => openHostModal(host.id)}>
                       Изм.
@@ -531,6 +611,9 @@ export function HostsVaultView() {
                           </Button>
                           <Button size="sm" onClick={() => void copySshCommand(host, eff.username)}>
                             {copiedHostId === host.id ? "Скопировано" : "ssh"}
+                          </Button>
+                          <Button size="sm" onClick={() => void handleDuplicateHost(host)} title="Дублировать хост">
+                            Копия
                           </Button>
                           <Button size="sm" onClick={() => openHostModal(host.id)}>
                             Изм.

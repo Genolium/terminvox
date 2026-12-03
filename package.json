@@ -1,6 +1,6 @@
 {
   "name": "terminvox",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "private": true,
   "description": "Terminvox — Cross-platform Zero-Knowledge E2EE SSH/SFTP Client & Infrastructure Command Center",
   "workspaces": [
@@ -15,7 +15,7 @@
     "build:libs": "npm run build --workspace=@terminvox/core && npm run build --workspace=@terminvox/transport",
     "build": "npm run build --workspace=@terminvox/core && npm run build --workspace=@terminvox/transport && npm run build --workspace=@terminvox/gateway && npm run build --workspace=@terminvox/desktop && npm run build --workspace=@terminvox/cli",
     "typecheck": "npm run build:libs && npm run typecheck --workspace=@terminvox/core && npm run typecheck --workspace=@terminvox/transport && npm run typecheck --workspace=@terminvox/gateway && npm run typecheck --workspace=@terminvox/desktop && npm run typecheck --workspace=@terminvox/cli",
-    "test": "npm run build:libs && npm run test --workspace=@terminvox/core && npm run test --workspace=@terminvox/transport && npm run test --workspace=@terminvox/gateway",
+    "test": "npm run build:libs && npm run build --workspace=@terminvox/cli && npm run test --workspace=@terminvox/core && npm run test --workspace=@terminvox/transport && npm run test --workspace=@terminvox/gateway && npm run test --workspace=@terminvox/cli",
     "unslop": "npx --yes unslop-anything@3.4.0 detect apps/desktop/src"
   }
 }

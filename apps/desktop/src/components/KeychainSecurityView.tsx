@@ -374,7 +374,13 @@ export function KeychainSecurityView() {
             <Input aria-label="Название профиля" size="sm" value={idLabel} onValueChange={setIdLabel} placeholder="DevOps" />
             <Input aria-label="Логин" size="sm" value={idUser} onValueChange={setIdUser} placeholder="ubuntu" />
             <Input aria-label="Пароль" size="sm" type="password" value={idPass} onValueChange={setIdPass} placeholder="Пароль (опц.)" />
-            <Button className="tvx-span-full" size="sm" variant="filled" onClick={() => void handleAddIdentity()}>
+            <Button
+              className="tvx-span-full"
+              size="sm"
+              variant="filled"
+              style={{ whiteSpace: "nowrap" }}
+              onClick={() => void handleAddIdentity()}
+            >
               + Добавить
             </Button>
           </div>

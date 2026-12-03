@@ -30,6 +30,7 @@
   --tvx-sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI Variable", sans-serif;
   --tvx-mono: "Geist Mono", "Cascadia Mono", ui-monospace, monospace;
   --lg-fill: #38bdf8;
+  --tvx-on-accent: #0b0c0e;
   --lg-corner-shape: squircle;
   --lg-press-stretch: none;
   --tvx-safe-top: env(safe-area-inset-top, 0px);

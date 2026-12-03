@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import { Component, lazy, Suspense, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import { getThemeById } from "@terminvox/core";
 import { Button } from "glisse";
 import { AuthOnboardingFlow } from "./components/AuthOnboardingFlow";
@@ -36,6 +36,10 @@ class WorkspaceErrorBoundary extends Component<{ children: ReactNode }, { hasErr
 
   static getDerivedStateFromError(error: Error) {
     return { hasError: true, message: error.message || "Непредвиденная ошибка интерфейса" };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error("[Terminvox UI ErrorBoundary]", error.message, info.componentStack);
   }
 
   render() {
@@ -108,11 +112,40 @@ export function App() {
     return (sid && s.sessions[sid]?.themeId) || s.snapshot.defaultThemeId;
   });
 
+  const setSection = useTerminvoxStore((s) => s.setSection);
+  const lastActivityAtRef = useRef<number>(Date.now());
+  const lastWakeSyncAtRef = useRef<number>(0);
+
   const [mountedSections, setMountedSections] = useState<Set<AppSection>>(() => new Set(["hosts"]));
 
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  // Global Alt+1..Alt+6 section navigation shortcuts when focus is not inside inputs/modals
+  useEffect(() => {
+    if (lifecycle !== "ready") return;
+    const sectionsOrder: AppSection[] = ["hosts", "shell", "sftp", "tunnels", "keychain", "snippets"];
+    const onKey = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const num = Number.parseInt(e.key, 10);
+      if (num < 1 || num > sectionsOrder.length) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      setSection(sectionsOrder[num - 1]);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lifecycle, setSection]);
 
   // Keep previously opened sections & terminal workspace mounted across navigation switches
   useEffect(() => {
@@ -132,31 +165,57 @@ export function App() {
     applyAppTheme(getThemeById(resolvedThemeId, customThemes));
   }, [resolvedThemeId, customThemes]);
 
-  // Idle auto-lock timer when encrypted vault is unlocked (throttled every 5s)
+  // Sleep-proof idle auto-lock: enforces deadline across laptop sleep/background tabs
   useEffect(() => {
     if (lifecycle !== "ready" || !masterKey || autoLockMinutes <= 0) return;
+    const idleLimitMs = autoLockMinutes * 60_000;
+    lastActivityAtRef.current = Date.now();
     let timer: number | undefined;
-    let lastResetAt = 0;
-    const resetTimer = (force = false) => {
-      const now = Date.now();
-      if (!force && now - lastResetAt < 5_000) return;
-      lastResetAt = now;
+    let lastThrottleAt = 0;
+
+    const scheduleTimer = (remainingMs: number) => {
       if (timer) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
-        lockVault();
-      }, autoLockMinutes * 60_000);
+        if (Date.now() - lastActivityAtRef.current >= idleLimitMs) {
+          lockVault();
+        } else {
+          scheduleTimer(Math.max(1000, idleLimitMs - (Date.now() - lastActivityAtRef.current)));
+        }
+      }, remainingMs);
     };
+
+    const resetTimer = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastThrottleAt < 5_000) return;
+      lastThrottleAt = now;
+      lastActivityAtRef.current = now;
+      scheduleTimer(idleLimitMs);
+    };
+
+    const checkSleepExpiry = () => {
+      if (document.visibilityState === "hidden") return;
+      if (Date.now() - lastActivityAtRef.current >= idleLimitMs) {
+        lockVault();
+      }
+    };
+
     resetTimer(true);
     const onActivity = () => resetTimer(false);
+    const heartbeat = window.setInterval(checkSleepExpiry, 15_000);
     const events: Array<keyof WindowEventMap> = ["mousemove", "keydown", "mousedown", "touchstart"];
     for (const ev of events) window.addEventListener(ev, onActivity, { passive: true });
+    document.addEventListener("visibilitychange", checkSleepExpiry);
+    window.addEventListener("focus", checkSleepExpiry);
     return () => {
       if (timer) window.clearTimeout(timer);
+      window.clearInterval(heartbeat);
       for (const ev of events) window.removeEventListener(ev, onActivity);
+      document.removeEventListener("visibilitychange", checkSleepExpiry);
+      window.removeEventListener("focus", checkSleepExpiry);
     };
   }, [lifecycle, masterKey, autoLockMinutes, lockVault]);
 
-  // Automatic background E2EE VoxSync polling + focus/online sync
+  // Automatic background E2EE VoxSync polling + deduplicated focus/online sync
   useEffect(() => {
     if (lifecycle !== "ready" || !authUser || !masterKey || !gatewayOnline) return;
     void syncNow({ silent: true });
@@ -165,6 +224,9 @@ export function App() {
     }, 30_000);
     const onWakeSync = () => {
       if (document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (now - lastWakeSyncAtRef.current < 3_000) return;
+      lastWakeSyncAtRef.current = now;
       void syncNow({ silent: true });
     };
     window.addEventListener("focus", onWakeSync);
@@ -180,9 +242,11 @@ export function App() {
 
   if (activeMultiplayerRoomId) {
     return (
-      <Suspense fallback={<ViewFallback />}>
-        <MultiplayerRoomView roomId={activeMultiplayerRoomId} />
-      </Suspense>
+      <WorkspaceErrorBoundary>
+        <Suspense fallback={<ViewFallback />}>
+          <MultiplayerRoomView roomId={activeMultiplayerRoomId} />
+        </Suspense>
+      </WorkspaceErrorBoundary>
     );
   }
 

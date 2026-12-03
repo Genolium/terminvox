@@ -120,10 +120,15 @@ function safeDecodeParam(raw: string): string {
   }
 }
 
+function stripAuditControls(raw: unknown): string {
+  return String(raw ?? "").replace(/[\x00-\x1f\x7f\x80-\x9f]/g, " ").trim();
+}
+
 function resolveClientIp(req: http.IncomingMessage): string {
   const peer = req.socket.remoteAddress || "local";
   const fromLocalProxy = peer === "127.0.0.1" || peer === "::1" || peer === "::ffff:127.0.0.1";
-  if (fromLocalProxy) {
+  const trustProxy = fromLocalProxy || process.env.TERMINVOX_TRUST_PROXY === "1";
+  if (trustProxy) {
     const realIp = req.headers["x-real-ip"];
     if (typeof realIp === "string" && realIp.trim()) return realIp.trim();
     const xff = req.headers["x-forwarded-for"];
@@ -429,7 +434,7 @@ export async function createGatewayServer(dataDir?: string) {
           200,
           {
             ok: true,
-            version: "2.4.0",
+            version: "2.5.0",
             platform: process.platform,
             cwd: disableHostLocal ? "/" : os.homedir(),
             hostLocalDisabled: disableHostLocal,
@@ -481,6 +486,38 @@ export async function createGatewayServer(dataDir?: string) {
         return;
       }
 
+      const MAX_SESSIONS_PER_SCOPE = 32;
+      const MAX_TUNNELS_PER_SCOPE = 32;
+
+      const countOwnedSessions = (owner: string): number => {
+        let count = 0;
+        for (const sOwner of sessionOwners.values()) {
+          if (sOwner === owner) count += 1;
+        }
+        return count;
+      };
+
+      const disconnectWebSocketsByHashes = (revokedHashes: Set<string>, reason: string): void => {
+        if (revokedHashes.size === 0) return;
+        for (const [ws, tHash] of wsTokenHashes.entries()) {
+          if (!revokedHashes.has(tHash)) continue;
+          wsTokenHashes.delete(ws);
+          clients.delete(ws);
+          for (const [rid, subs] of roomSubscribers.entries()) {
+            subs.delete(ws);
+            if (subs.size === 0) roomSubscribers.delete(rid);
+          }
+          try {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: "auth-error", message: reason }));
+              ws.close(4001, reason);
+            }
+          } catch {
+            // Ignore
+          }
+        }
+      };
+
       if (req.method === "POST" && pathname === "/api/auth/logout") {
         if (authCtx) {
           const revokedHash = sha256Hex(authCtx.token);
@@ -490,28 +527,46 @@ export async function createGatewayServer(dataDir?: string) {
             target: "session",
           });
           await authManager.logout(authCtx.token);
-
-          // Disconnect and de-authorize any open WebSockets bound to the revoked token
-          for (const [ws, tHash] of wsTokenHashes.entries()) {
-            if (tHash === revokedHash) {
-              wsTokenHashes.delete(ws);
-              clients.delete(ws);
-              for (const [rid, subs] of roomSubscribers.entries()) {
-                subs.delete(ws);
-                if (subs.size === 0) roomSubscribers.delete(rid);
-              }
-              try {
-                if (ws.readyState === WebSocket.OPEN) {
-                  ws.send(JSON.stringify({ type: "auth-error", message: "Session logged out" }));
-                  ws.close(4001, "Logged out");
-                }
-              } catch {
-                // Ignore
-              }
-            }
-          }
+          disconnectWebSocketsByHashes(new Set([revokedHash]), "Logged out");
         }
         sendJson(res, 200, { ok: true }, origin);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/auth/logout-all") {
+        if (!authCtx) {
+          sendJson(res, 401, { error: "Необходима авторизация" }, origin);
+          return;
+        }
+        const revokedHashes = await authManager.logoutAll(authCtx.user.id, authCtx.token);
+        await syncStore.appendAudit(authCtx.user.id, {
+          actorEmail: authCtx.user.email,
+          action: "auth.logout_all",
+          target: `${revokedHashes.length} sessions`,
+        });
+        disconnectWebSocketsByHashes(new Set(revokedHashes), "Session revoked");
+        sendJson(res, 200, { ok: true, revoked: revokedHashes.length }, origin);
+        return;
+      }
+
+      if (req.method === "DELETE" && pathname.startsWith("/api/auth/sessions/")) {
+        if (!authCtx) {
+          sendJson(res, 401, { error: "Необходима авторизация" }, origin);
+          return;
+        }
+        const targetSessionId = safeDecodeParam(pathname.slice("/api/auth/sessions/".length));
+        const revokedHash = await authManager.revokeSessionById(authCtx.user.id, targetSessionId);
+        if (!revokedHash) {
+          sendJson(res, 404, { error: "Сессия устройства не найдена" }, origin);
+          return;
+        }
+        await syncStore.appendAudit(authCtx.user.id, {
+          actorEmail: authCtx.user.email,
+          action: "auth.revoke_device",
+          target: stripAuditControls(targetSessionId).slice(0, 64),
+        });
+        disconnectWebSocketsByHashes(new Set([revokedHash]), "Session revoked");
+        sendJson(res, 200, { revoked: true }, origin);
         return;
       }
 
@@ -528,10 +583,15 @@ export async function createGatewayServer(dataDir?: string) {
 
       if (req.method === "POST" && pathname === "/api/audit") {
         const b = await readJsonBody<{ action: string; target: string }>(req);
+        const safeAction = stripAuditControls(b.action).slice(0, 64);
+        const safeTarget = stripAuditControls(b.target).slice(0, 256);
+        if (!safeAction) {
+          throw new HttpError(400, "Укажите корректное событие аудита");
+        }
         await syncStore.appendAudit(scopeKey, {
           actorEmail: authCtx?.user.email ?? "local-device",
-          action: String(b.action || "").slice(0, 64),
-          target: String(b.target || "").slice(0, 256),
+          action: safeAction,
+          target: safeTarget,
         });
         sendJson(res, 200, { ok: true }, origin);
         return;
@@ -543,6 +603,9 @@ export async function createGatewayServer(dataDir?: string) {
           throw new HttpError(400, "Укажите sessionId и адрес хоста");
         }
         assertSessionAccess(body.sessionId, scopeKey);
+        if (!sessionOwners.has(body.sessionId) && countOwnedSessions(scopeKey) >= MAX_SESSIONS_PER_SCOPE) {
+          throw new HttpError(429, `Превышен лимит одновременных терминальных сессий (${MAX_SESSIONS_PER_SCOPE})`);
+        }
         sessionOwners.set(body.sessionId, scopeKey);
         try {
           const info = await sshManager.openSession(body);
@@ -565,6 +628,9 @@ export async function createGatewayServer(dataDir?: string) {
           throw new HttpError(400, "Укажите sessionId");
         }
         assertSessionAccess(body.sessionId, scopeKey);
+        if (!sessionOwners.has(body.sessionId) && countOwnedSessions(scopeKey) >= MAX_SESSIONS_PER_SCOPE) {
+          throw new HttpError(429, `Превышен лимит одновременных терминальных сессий (${MAX_SESSIONS_PER_SCOPE})`);
+        }
         sessionOwners.set(body.sessionId, scopeKey);
         try {
           const info = localManager.openSession(body);
@@ -684,6 +750,15 @@ export async function createGatewayServer(dataDir?: string) {
           throw new HttpError(400, "Укажите rule.id и host.address для запуска туннеля");
         }
         assertTunnelAccess(b.rule.id, scopeKey);
+        if (!tunnelOwners.has(b.rule.id)) {
+          let ownedTunnels = 0;
+          for (const tOwner of tunnelOwners.values()) {
+            if (tOwner === scopeKey) ownedTunnels += 1;
+          }
+          if (ownedTunnels >= MAX_TUNNELS_PER_SCOPE) {
+            throw new HttpError(429, `Превышен лимит активных туннелей на пользователя (${MAX_TUNNELS_PER_SCOPE})`);
+          }
+        }
         const hadPrev = tunnelOwners.has(b.rule.id);
         tunnelOwners.set(b.rule.id, scopeKey);
         try {

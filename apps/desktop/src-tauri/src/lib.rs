@@ -284,32 +284,42 @@ fn list_local_fs(path: Option<String>) -> Result<LocalFsListResult, String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn read_file_base64_bounded(valid_path: &str) -> Result<String, String> {
+    // Check path metadata before opening so special files (FIFOs/sockets/devices) never block on open()
+    let pre_meta = std::fs::metadata(valid_path).map_err(|e| format!("Не удалось открыть файл: {e}"))?;
+    if !pre_meta.is_file() {
+        return Err("Указанный локальный путь не является обычным файлом".to_string());
+    }
+    let file = std::fs::File::open(valid_path).map_err(|e| format!("Не удалось открыть файл: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("Не удалось прочитать метаданные файла: {e}"))?;
+    if !meta.is_file() {
+        return Err("Указанный локальный путь не является обычным файлом".to_string());
+    }
+    if meta.len() > MAX_LOCAL_TRANSFER_BYTES {
+        return Err(format!(
+            "Файл слишком велик для передачи через шлюз ({} байт; лимит {} байт)",
+            meta.len(),
+            MAX_LOCAL_TRANSFER_BYTES
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_LOCAL_TRANSFER_BYTES) as usize);
+    file.take(MAX_LOCAL_TRANSFER_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Ошибка чтения файла: {e}"))?;
+    if bytes.len() as u64 > MAX_LOCAL_TRANSFER_BYTES {
+        return Err(format!(
+            "Размер файла превысил лимит передачи ({MAX_LOCAL_TRANSFER_BYTES} байт)"
+        ));
+    }
+    Ok(base64_encode(&bytes))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
 async fn read_local_file_base64(path: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let valid_path = validate_local_fs_path(&path)?;
-        let file = std::fs::File::open(&valid_path).map_err(|e| format!("Не удалось открыть файл: {e}"))?;
-        let meta = file.metadata().map_err(|e| format!("Не удалось прочитать метаданные файла: {e}"))?;
-        if !meta.is_file() {
-            return Err("Указанный локальный путь не является обычным файлом".to_string());
-        }
-        if meta.len() > MAX_LOCAL_TRANSFER_BYTES {
-            return Err(format!(
-                "Файл слишком велик для передачи через шлюз ({} байт; лимит {} байт)",
-                meta.len(),
-                MAX_LOCAL_TRANSFER_BYTES
-            ));
-        }
-        let mut bytes = Vec::with_capacity(meta.len().min(MAX_LOCAL_TRANSFER_BYTES) as usize);
-        file.take(MAX_LOCAL_TRANSFER_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("Ошибка чтения файла: {e}"))?;
-        if bytes.len() as u64 > MAX_LOCAL_TRANSFER_BYTES {
-            return Err(format!(
-                "Размер файла превысил лимит передачи ({MAX_LOCAL_TRANSFER_BYTES} байт)"
-            ));
-        }
-        Ok(base64_encode(&bytes))
+        read_file_base64_bounded(&valid_path)
     })
     .await
     .map_err(|e| format!("FS read task failed: {e}"))?
@@ -793,5 +803,47 @@ mod tests {
     fn allowed_shell_rejects_arbitrary_binaries() {
         assert!(validate_allowed_shell(Some("/bin/evil".to_string())).is_err());
         assert!(validate_allowed_shell(Some("auto".to_string())).is_ok());
+    }
+
+    #[test]
+    fn utf8_streaming_handles_four_single_byte_chunks() {
+        let mut pending = Vec::new();
+        for b in [0xF0u8, 0x9F, 0xA7] {
+            pending.push(b);
+            assert_eq!(decode_utf8_streaming(&mut pending), "");
+        }
+        pending.push(0xAA);
+        assert_eq!(decode_utf8_streaming(&mut pending), "🧪");
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn base64_decode_rejects_non_base64_characters_and_bad_lengths() {
+        assert!(base64_decode("A").is_err());
+        assert!(base64_decode("AB!D").is_err());
+        assert!(base64_decode("Zm9\n").is_err());
+    }
+
+    #[test]
+    fn read_file_base64_bounded_rejects_directories_and_roundtrips_files() {
+        let dir = std::env::temp_dir().join(format!("tvx_read_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        assert!(super::read_file_base64_bounded(dir.to_str().unwrap()).is_err());
+
+        let file = dir.join("payload.bin");
+        write_bytes_atomic(&file, b"terminvox-bin-test").unwrap();
+        let b64 = super::read_file_base64_bounded(file.to_str().unwrap()).unwrap();
+        assert_eq!(base64_decode(&b64).unwrap(), b"terminvox-bin-test");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_leaves_no_temp_files_behind() {
+        let dir = std::env::temp_dir().join(format!("tvx_tmp_clean_{}", std::process::id()));
+        let target = dir.join("cfg.json");
+        write_bytes_atomic(&target, br#"{"ok":true}"#).unwrap();
+        let count = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -545,6 +545,15 @@ export class WsBridgeTransport implements TerminvoxBackend {
     }
   }
 
+  async authLogoutAll(): Promise<{ revoked: number }> {
+    const res = await this.request<{ ok: boolean; revoked: number }>("/api/auth/logout-all", "POST");
+    return { revoked: res.revoked ?? 0 };
+  }
+
+  async authRevokeSession(sessionId: string): Promise<void> {
+    await this.request(`/api/auth/sessions/${encodeURIComponent(sessionId)}`, "DELETE");
+  }
+
   listAuditLogs(): Promise<{ logs: AuditLogEntry[] }> {
     return this.request<{ logs: AuditLogEntry[] }>("/api/audit");
   }

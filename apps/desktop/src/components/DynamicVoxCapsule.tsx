@@ -324,23 +324,25 @@ export function DynamicVoxCapsule() {
           )}
         </div>
 
-        <SegmentedControl
-          aria-label="Разделы Terminvox"
-          size="sm"
-          value={section}
-          onValueChange={(v) => setSection(v as AppSection)}
-          items={[
-            { value: "hosts", label: "Хосты" },
-            { value: "shell", label: tabCount > 0 ? `Терминал (${tabCount})` : "Терминал" },
-            { value: "sftp", label: "SFTP" },
-            {
-              value: "tunnels",
-              label: activeTunnelCount > 0 ? `Туннели (${activeTunnelCount})` : "Туннели",
-            },
-            { value: "keychain", label: "Ключи" },
-            { value: "snippets", label: "Сниппеты" },
-          ]}
-        />
+        <div title="Переключение разделов: Alt+1..Alt+6">
+          <SegmentedControl
+            aria-label="Разделы Terminvox"
+            size="sm"
+            value={section}
+            onValueChange={(v) => setSection(v as AppSection)}
+            items={[
+              { value: "hosts", label: "Хосты" },
+              { value: "shell", label: tabCount > 0 ? `Терминал (${tabCount})` : "Терминал" },
+              { value: "sftp", label: "SFTP" },
+              {
+                value: "tunnels",
+                label: activeTunnelCount > 0 ? `Туннели (${activeTunnelCount})` : "Туннели",
+              },
+              { value: "keychain", label: "Ключи" },
+              { value: "snippets", label: "Сниппеты" },
+            ]}
+          />
+        </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
           <Button

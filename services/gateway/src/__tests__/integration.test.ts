@@ -104,6 +104,19 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
               });
             });
 
+            sftp.on("LSTAT", (reqid, reqPath) => {
+              const file = virtualFiles.get(reqPath);
+              if (!file) return sftp.status(reqid, 2);
+              sftp.attrs(reqid, {
+                mode: file.mode,
+                uid: 0,
+                gid: 0,
+                size: file.content.length,
+                atime: Math.floor(Date.now() / 1000),
+                mtime: Math.floor(Date.now() / 1000),
+              });
+            });
+
             sftp.on("OPENDIR", (reqid, dirPath) => {
               const handle = Buffer.alloc(4);
               handle.writeUInt32BE(nextHandle++, 0);
@@ -176,6 +189,14 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
 
             sftp.on("REMOVE", (reqid, reqPath) => {
               virtualFiles.delete(reqPath);
+              sftp.status(reqid, 0);
+            });
+
+            sftp.on("RENAME", (reqid, oldPath, newPath) => {
+              const file = virtualFiles.get(oldPath);
+              if (!file) return sftp.status(reqid, 2);
+              virtualFiles.delete(oldPath);
+              virtualFiles.set(newPath, file);
               sftp.status(reqid, 0);
             });
           });
@@ -703,5 +724,201 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
     offB();
     userA.dispose();
     userB.dispose();
+  });
+
+  it("enforces device session management (revoke single + logout-all), login password cap, audit sanitization, and SFTP Cyrillic/0-byte rename", async () => {
+    const baseUrl = `http://127.0.0.1:${gatewayPort}`;
+    const dev1 = new WsBridgeTransport(baseUrl);
+    const dev2 = new WsBridgeTransport(baseUrl);
+
+    // Oversized password (>512 chars) rejected prior to scrypt
+    const longRegRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: "capuser@terminvox.dev",
+        password: "x".repeat(600),
+      }),
+    });
+    expect(longRegRes.status).toBe(400);
+
+    const email = `sess_${Date.now()}@terminvox.dev`;
+    await dev1.authRegister({ email, password: "Str0ngPass#123", deviceName: "dev-primary" });
+    await dev2.authLogin({ email, password: "Str0ngPass#123", deviceName: "dev-secondary" });
+
+    const off1 = dev1.onEvent(() => {});
+    const off2 = dev2.onEvent(() => {});
+    await new Promise((r) => setTimeout(r, 150));
+
+    const meBefore = await dev1.authMe();
+    expect(meBefore.devices.length).toBeGreaterThanOrEqual(2);
+    const secondaryDevice = meBefore.devices.find((d) => d.deviceName === "dev-secondary");
+    expect(secondaryDevice?.id).toBeTruthy();
+
+    // Revoke single remote device session
+    await dev1.authRevokeSession(secondaryDevice!.id!);
+
+    const meAfterSingle = await dev1.authMe();
+    expect(meAfterSingle.devices.some((d) => d.id === secondaryDevice!.id)).toBe(false);
+
+    // Login a 3rd device and test logout-all keeping only dev1
+    const dev3 = new WsBridgeTransport(baseUrl);
+    await dev3.authLogin({ email, password: "Str0ngPass#123", deviceName: "dev-third" });
+    const allRes = await dev1.authLogoutAll();
+    expect(allRes.revoked).toBeGreaterThanOrEqual(1);
+
+    const meAfterAll = await dev1.authMe();
+    expect(meAfterAll.devices).toHaveLength(1);
+    expect(meAfterAll.devices[0].current).toBe(true);
+
+    // Audit control-character stripping
+    await dev1.appendAuditLog("test\x1b[31m-evil\nline", "host\x07-ctrl");
+    const { logs } = await dev1.listAuditLogs();
+    const foundAudit = logs.find((e) => e.action.includes("test"));
+    expect(foundAudit).toBeDefined();
+    expect(foundAudit?.action).not.toContain("\x1b");
+    expect(foundAudit?.action).not.toContain("\n");
+    expect(foundAudit?.target).not.toContain("\x07");
+
+    // SFTP UTF-8 Cyrillic + 0-byte file + Rename round-trip
+    const sftpSess = "sftp-cyrillic-sess";
+    await dev1.openSsh({
+      sessionId: sftpSess,
+      host: {
+        address: "127.0.0.1",
+        port: sshPort,
+        username: "deploy",
+        privateKeyPem: clientKeys.privateKeyPem,
+        expectedFingerprintSha256: serverHostFp,
+      },
+    });
+
+    await dev1.sftpWriteFile(sftpSess, "/пустой-файл.txt", "", false, "base64");
+    const emptyRead = await dev1.sftpReadFile(sftpSess, "/пустой-файл.txt", "base64");
+    expect(emptyRead.content).toBe("");
+
+    await dev1.sftpRename(sftpSess, "/пустой-файл.txt", "/переименован-файл.txt");
+    const renamedRead = await dev1.sftpReadFile(sftpSess, "/переименован-файл.txt", "base64");
+    expect(renamedRead.content).toBe("");
+    await dev1.sftpDelete(sftpSess, "/переименован-файл.txt", false);
+
+    await dev1.closeSession(sftpSess);
+    await dev1.authLogout();
+    off1();
+    off2();
+    dev1.dispose();
+    dev2.dispose();
+    dev3.dispose();
+  });
+
+  it("enforces hardened fail-closed mode (requireAuth + disableHostLocal + SSRF + trusted proxy IP)", async () => {
+    const prevTrustProxy = process.env.TERMINVOX_TRUST_PROXY;
+    const prevDisableLocal = process.env.TERMINVOX_DISABLE_HOST_LOCAL;
+    const prevRequireAuth = process.env.TERMINVOX_REQUIRE_AUTH;
+    process.env.TERMINVOX_TRUST_PROXY = "1";
+    process.env.TERMINVOX_DISABLE_HOST_LOCAL = "1";
+    process.env.TERMINVOX_REQUIRE_AUTH = "1";
+    const hardenedDir = await fs.mkdtemp(path.join(os.tmpdir(), "terminvox-hardened-"));
+    const hardened = await createGatewayServer(hardenedDir);
+    await new Promise<void>((resolve) => {
+      hardened.server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const addr = hardened.server.address();
+    if (!addr || typeof addr === "string") throw new Error("hardened port failed");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const healthRes = await fetch(`${baseUrl}/api/health`);
+      expect(healthRes.status).toBe(200);
+
+      const unauthAudit = await fetch(`${baseUrl}/api/audit`);
+      expect(unauthAudit.status).toBe(401);
+
+      const unauthPull = await fetch(`${baseUrl}/api/vault/pull`);
+      expect(unauthPull.status).toBe(401);
+
+      const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-For": "203.0.113.77, 10.0.0.2",
+        },
+        body: JSON.stringify({
+          email: "hardened@terminvox.dev",
+          password: "HardenedPass#999",
+          deviceName: "hardened-client",
+        }),
+      });
+      expect(regRes.status).toBe(200);
+      const regData = (await regRes.json()) as { token: string };
+      expect(regData.token).toBeTruthy();
+
+      // disableHostLocal rejects local PTY spawn with 403
+      const localRes = await fetch(`${baseUrl}/api/sessions/local`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${regData.token}`,
+        },
+        body: JSON.stringify({ sessionId: "forbidden-local" }),
+      });
+      expect(localRes.status).toBe(403);
+
+      // SSRF protection blocks private IPv4 endpoint with 403
+      const aiRes = await fetch(`${baseUrl}/api/ai/command`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${regData.token}`,
+        },
+        body: JSON.stringify({
+          provider: "openai",
+          apiKey: "sk-test",
+          endpoint: "http://192.168.1.10/v1",
+          prompt: "uptime",
+        }),
+      });
+      expect(aiRes.status).toBe(403);
+
+      // Trusted proxy IP isolation: 10 failed logins from IP1 lock IP1 (429), while IP2 stays unlocked (401)
+      for (let i = 0; i < 10; i += 1) {
+        await fetch(`${baseUrl}/api/auth/login`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Forwarded-For": "198.51.100.1",
+          },
+          body: JSON.stringify({ email: "hardened@terminvox.dev", password: "WrongPassword#1" }),
+        });
+      }
+      const lockedIp1 = await fetch(`${baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-For": "198.51.100.1",
+        },
+        body: JSON.stringify({ email: "hardened@terminvox.dev", password: "WrongPassword#1" }),
+      });
+      expect(lockedIp1.status).toBe(429);
+
+      const distinctIp2 = await fetch(`${baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-For": "198.51.100.2",
+        },
+        body: JSON.stringify({ email: "hardened@terminvox.dev", password: "WrongPassword#1" }),
+      });
+      expect(distinctIp2.status).toBe(401);
+    } finally {
+      await hardened.closeAll();
+      await fs.rm(hardenedDir, { recursive: true, force: true });
+      if (prevTrustProxy === undefined) delete process.env.TERMINVOX_TRUST_PROXY;
+      else process.env.TERMINVOX_TRUST_PROXY = prevTrustProxy;
+      if (prevDisableLocal === undefined) delete process.env.TERMINVOX_DISABLE_HOST_LOCAL;
+      else process.env.TERMINVOX_DISABLE_HOST_LOCAL = prevDisableLocal;
+      if (prevRequireAuth === undefined) delete process.env.TERMINVOX_REQUIRE_AUTH;
+      else process.env.TERMINVOX_REQUIRE_AUTH = prevRequireAuth;
+    }
   });
 });

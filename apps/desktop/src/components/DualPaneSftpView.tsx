@@ -155,12 +155,25 @@ export function DualPaneSftpView() {
   const [editorHostNode, setEditorHostNode] = useState<HTMLDivElement | null>(null);
   const editorViewRef = useRef<EditorView | null>(null);
 
-  // New folder, delete confirmation & chmod modal states
+  // New folder, rename, delete confirmation & chmod modal states
   const [mkdirTarget, setMkdirTarget] = useState<{ side: "left" | "right"; source: string; dirPath: string } | null>(null);
   const [mkdirName, setMkdirName] = useState("");
+  const [renameTarget, setRenameTarget] = useState<{ side: "left" | "right"; source: string; dirPath: string; entry: SftpEntry } | null>(null);
+  const [renameName, setRenameName] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<{ side: "left" | "right"; source: string; entry: SftpEntry } | null>(null);
   const [chmodTarget, setChmodTarget] = useState<{ side: "left" | "right"; sessionId: string; entry: SftpEntry } | null>(null);
   const [octalMode, setOctalMode] = useState("0644");
+  const [sortBy, setSortBy] = useState<"name" | "size" | "mode">("name");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
+
+  const toggleSort = (col: "name" | "size" | "mode") => {
+    if (sortBy === col) {
+      setSortDir((d) => (d === "asc" ? "desc" : "asc"));
+    } else {
+      setSortBy(col);
+      setSortDir("asc");
+    }
+  };
 
   const applyPaneSource = (side: "left" | "right", nextSource: string) => {
     const prevSource = side === "left" ? leftSource : rightSource;
@@ -467,11 +480,20 @@ export function DualPaneSftpView() {
     const setFilterTerm = side === "left" ? setLeftFilter : setRightFilter;
     const uploadRef = side === "left" ? leftUploadInputRef : rightUploadInputRef;
     const oppositeSource = side === "left" ? rightSource : leftSource;
-    const visible = entries.filter((e) => {
-      if (!showHidden && e.name.startsWith(".")) return false;
-      if (filterTerm && !e.name.toLowerCase().includes(filterTerm)) return false;
-      return true;
-    });
+    const visible = entries
+      .filter((e) => {
+        if (!showHidden && e.name.startsWith(".")) return false;
+        if (filterTerm && !e.name.toLowerCase().includes(filterTerm)) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+        let cmp = 0;
+        if (sortBy === "size") cmp = a.size - b.size;
+        else if (sortBy === "mode") cmp = a.modeOctal.localeCompare(b.modeOctal);
+        else cmp = a.name.localeCompare(b.name);
+        return sortDir === "asc" ? cmp : -cmp;
+      });
     const isDropZone = source && source !== "local";
     const breadcrumbs = source ? parseBreadcrumbSegments(pathVal) : [];
     return (
@@ -654,9 +676,35 @@ export function DualPaneSftpView() {
             <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
               <thead>
                 <tr style={{ color: "var(--tvx-muted)", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
-                  <th style={{ padding: "8px 6px", fontWeight: 500 }}>Имя</th>
-                  <th style={{ padding: "8px 6px", fontWeight: 500, textAlign: "right" }}>Размер</th>
-                  {!isMobile && <th style={{ padding: "8px 6px", fontWeight: 500, textAlign: "right" }}>Права</th>}
+                  <th style={{ padding: "8px 6px", fontWeight: 500 }}>
+                    <button
+                      type="button"
+                      onClick={() => toggleSort("name")}
+                      style={{ border: "none", background: "transparent", color: "inherit", font: "inherit", cursor: "pointer" }}
+                    >
+                      Имя {sortBy === "name" ? (sortDir === "asc" ? "↑" : "↓") : ""}
+                    </button>
+                  </th>
+                  <th style={{ padding: "8px 6px", fontWeight: 500, textAlign: "right" }}>
+                    <button
+                      type="button"
+                      onClick={() => toggleSort("size")}
+                      style={{ border: "none", background: "transparent", color: "inherit", font: "inherit", cursor: "pointer" }}
+                    >
+                      Размер {sortBy === "size" ? (sortDir === "asc" ? "↑" : "↓") : ""}
+                    </button>
+                  </th>
+                  {!isMobile && (
+                    <th style={{ padding: "8px 6px", fontWeight: 500, textAlign: "right" }}>
+                      <button
+                        type="button"
+                        onClick={() => toggleSort("mode")}
+                        style={{ border: "none", background: "transparent", color: "inherit", font: "inherit", cursor: "pointer" }}
+                      >
+                        Права {sortBy === "mode" ? (sortDir === "asc" ? "↑" : "↓") : ""}
+                      </button>
+                    </th>
+                  )}
                   <th style={{ padding: "8px 6px", fontWeight: 500, textAlign: "right" }}>Действия</th>
                 </tr>
               </thead>
@@ -715,6 +763,28 @@ export function DualPaneSftpView() {
                     )}
                     <td style={{ padding: "7px 6px", textAlign: "right" }}>
                       <div style={{ display: "inline-flex", gap: 6 }}>
+                        <Button
+                          size="sm"
+                          title="Скопировать путь"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(entry.path).catch(() => {});
+                            reportStatus(`Путь скопирован: ${entry.path}`);
+                          }}
+                        >
+                          Путь
+                        </Button>
+                        {source !== "local" && (
+                          <Button
+                            size="sm"
+                            title={`Переименовать ${entry.name}`}
+                            onClick={() => {
+                              setRenameName(entry.name);
+                              setRenameTarget({ side, source, dirPath: pathVal, entry });
+                            }}
+                          >
+                            Переим.
+                          </Button>
+                        )}
                         {!entry.isDirectory && (source === "local" ? Boolean(oppositeSource && oppositeSource !== "local") : true) && (
                           <Button size="sm" onClick={() => void handleTransfer(side, entry)}>
                             {side === "left" ? "→" : "←"}
@@ -802,17 +872,20 @@ export function DualPaneSftpView() {
             gap: 6,
           }}
         >
-          {transfers.slice(0, 2).map((tx) => (
-            <div key={tx.transferId} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
-                <span>{tx.fileName}</span>
-                <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-emerald)" }}>
-                  {tx.bytesSent} / {tx.totalBytes} Б ({tx.status})
-                </span>
+          {transfers.slice(0, 2).map((tx) => {
+            const pct = tx.totalBytes > 0 ? Math.min(100, Math.round((tx.bytesSent / tx.totalBytes) * 100)) : 100;
+            return (
+              <div key={tx.transferId} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
+                  <span>{tx.fileName}</span>
+                  <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-emerald)" }}>
+                    {formatFileSize(tx.bytesSent)} / {formatFileSize(tx.totalBytes)} ({pct}% · {tx.status})
+                  </span>
+                </div>
+                <Progress aria-label={`Прогресс ${tx.fileName}`} value={tx.bytesSent} max={Math.max(tx.totalBytes, 1)} />
               </div>
-              <Progress aria-label={`Прогресс ${tx.fileName}`} value={tx.bytesSent} max={Math.max(tx.totalBytes, 1)} />
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -926,6 +999,48 @@ export function DualPaneSftpView() {
             onValueChange={setMkdirName}
             placeholder="например, backups"
           />
+        </div>
+      </Modal>
+
+      {/* Rename Remote Item Modal */}
+      <Modal
+        open={Boolean(renameTarget)}
+        onOpenChange={(open) => {
+          if (!open) setRenameTarget(null);
+        }}
+        title={renameTarget ? `Переименовать: ${renameTarget.entry.name}` : "Переименовать"}
+        size="sm"
+        footer={
+          <div style={{ display: "flex", gap: 8 }}>
+            <Button onClick={() => setRenameTarget(null)}>Отмена</Button>
+            <Button
+              variant="filled"
+              onClick={async () => {
+                if (!renameTarget) return;
+                try {
+                  const safeNext = sanitizeFileName(renameName);
+                  const parentDir = getParentDirPath(renameTarget.entry.path);
+                  const newPath = parentDir === "/" ? `/${safeNext}` : `${parentDir}/${safeNext}`;
+                  await backend.sftpRename(renameTarget.source, renameTarget.entry.path, newPath);
+                  reportStatus(`Переименовано: ${safeNext}`);
+                  const { side, source, dirPath } = renameTarget;
+                  setRenameTarget(null);
+                  void loadPane(side, source, dirPath);
+                } catch (err) {
+                  reportStatus(err instanceof Error ? err.message : String(err), true);
+                }
+              }}
+            >
+              Переименовать
+            </Button>
+          </div>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <label htmlFor="sftp-rename-input" style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>
+            Новое имя объекта
+          </label>
+          <Input id="sftp-rename-input" value={renameName} onValueChange={setRenameName} />
         </div>
       </Modal>
 

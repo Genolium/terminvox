@@ -129,13 +129,14 @@ const TOKEN_SCANNER_RE = new RegExp(
     // 5. Quoted strings (escaped double-quotes, delimiter-guarded single quotes so English apostrophes pass untouched)
     `(?<dquote>"(?:[^"\\\\\\r\\n]|\\\\.){0,160}")`,
     `(?<sqDelim>^|[\\s=(\\[,:])(?<squote>'[^'\\r\\n]{0,160}')`,
-    // 6. Systemd unit names & HTTP methods
+    // 6. Systemd unit names, HTTP methods & HTTP status codes (strict context prefix prevents false positives on sizes)
     `(?<systemdUnit>\\b[a-zA-Z0-9@._-]+\\.(?:service|socket|timer|target|mount)\\b)`,
     `(?<httpMethod>\\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)(?=\\s+\\/))`,
+    `(?<httpStatusPrefix>(?:HTTP\\/[12](?:\\.\\d)?"?\\s+|status[=:]\\s*|code[=:]\\s*))(?<httpStatus>[2345]\\d{2})(?=\\b)`,
     // 7. Status / severity keywords (use explicit bracket groups instead of lookbehind for maximum WebView compatibility)
-    `(?<kwErr>\\b(?:ERROR|ERR|FATAL|CRITICAL|CRIT|FAIL|FAILED|FAILURE|PANIC|DENIED|REFUSED|UNAUTHORIZED|FORBIDDEN|EXCEPTION|TRACEBACK|KILLED|DEAD|OOM|DOWN|CrashLoopBackOff|ImagePullBackOff)\\b|\\[(?:error|crit|emerg|alert)\\])`,
-    `(?<kwWarn>\\b(?:WARN|WARNING|DEPRECATED|TIMEOUT|RETRY|RETRYING|ALERT|PENDING|STALE)\\b|\\[(?:warn|warning)\\])`,
-    `(?<kwOk>\\b(?:OK|SUCCESS|SUCCEEDED|ACTIVE|RUNNING|HEALTHY|CONNECTED|READY|PASSED|ONLINE|LISTEN|LISTENING|ESTABLISHED|ENABLED|UP|DONE|TRUE|true|active|running|healthy)\\b)`,
+    `(?<kwErr>\\b(?:ERROR|ERR|FATAL|CRITICAL|CRIT|FAIL|FAILED|FAILURE|PANIC|DENIED|REFUSED|UNAUTHORIZED|FORBIDDEN|EXCEPTION|TRACEBACK|KILLED|DEAD|OOM|DOWN|CrashLoopBackOff|ImagePullBackOff|ErrImagePull|OOMKilled|Evicted|CreateContainerConfigError)\\b|\\[(?:error|crit|emerg|alert)\\])`,
+    `(?<kwWarn>\\b(?:WARN|WARNING|DEPRECATED|TIMEOUT|RETRY|RETRYING|ALERT|PENDING|STALE|ContainerCreating|PodInitializing|Terminating)\\b|\\[(?:warn|warning)\\])`,
+    `(?<kwOk>\\b(?:OK|SUCCESS|SUCCEEDED|ACTIVE|RUNNING|HEALTHY|CONNECTED|READY|PASSED|ONLINE|LISTEN|LISTENING|ESTABLISHED|ENABLED|UP|DONE|COMPLETED|TRUE|true|active|running|healthy|completed)\\b)`,
     `(?<kwInfo>\\b(?:INFO|NOTICE|DEBUG|TRACE|FALSE|NULL|NONE|DISABLED|INACTIVE|false|null|disabled|inactive)\\b|\\[(?:info|notice|debug)\\])`,
     // 8. Login/meta labels
     `(?<metaLabel>^(?:Last login:|lastlog:|Welcome to)|\\bfrom\\b(?=\\s+(?:\\d{1,3}\\.){3}\\d{1,3}|\\s+[A-Za-z0-9.-]+$))`,
@@ -199,6 +200,10 @@ function highlightGeneralTokens(line: string, rst = "\x1b[22;24;39m"): string {
       out += paint("1;96", g.systemdUnit, rst);
     } else if (g.httpMethod) {
       out += paint("1;96", g.httpMethod, rst);
+    } else if (g.httpStatus) {
+      const codeNum = g.httpStatus.charCodeAt(0);
+      const statusColor = codeNum === 50 ? "1;92" : codeNum === 51 ? "96" : codeNum === 52 ? "1;93" : "1;91";
+      out += (g.httpStatusPrefix ?? "") + paint(statusColor, g.httpStatus, rst);
     } else if (g.kwErr) {
       out += paint("1;91", g.kwErr, rst);
     } else if (g.kwWarn) {
@@ -457,6 +462,13 @@ export function highlightTerminalLine(
 
   const lsCols = tryHighlightMultiColumnLs(line, rst);
   if (lsCols !== null) return lsCols;
+
+  // 7. Structured YAML / key: value output lines (e.g. kubectl describe, docker inspect, YAML configs)
+  const kvMatch = /^(\s*)([A-Za-z_][A-Za-z0-9_.-]{0,48})(:)(\s+.*|\s*)$/.exec(line);
+  if (kvMatch && kvMatch[2].toLowerCase() !== "http" && kvMatch[2].toLowerCase() !== "https") {
+    const [, indent, keyName, colon, rest] = kvMatch;
+    return indent + paint("96", keyName, rst) + paint("90", colon, rst) + highlightGeneralTokens(rest, rst);
+  }
 
   return highlightGeneralTokens(line, rst);
 }

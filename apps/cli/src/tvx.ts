@@ -73,14 +73,16 @@ function warnIfInsecureRemoteHttp(urlStr: string): void {
 }
 
 function printHelp() {
-  console.log(`Terminvox Companion CLI (tvx) v2.4.0
+  console.log(`Terminvox Companion CLI (tvx) v2.5.0
 
 Usage:
   tvx health                                  Check local/remote Terminvox gateway status
+  tvx doctor                                  Run diagnostics on gateway, token, and ~/.ssh/config
   tvx register <email> [password|-]           Register a VoxSync account (supports TVX_PASSWORD or stdin)
   tvx login <email> [password|-]              Sign in to VoxSync (supports TVX_PASSWORD or stdin)
   tvx whoami                                  Show current authenticated user & active devices
   tvx logout                                  Revoke saved CLI session token
+  tvx logout-all                              Revoke all other active device sessions
   tvx audit                                   List recent connection & auth audit events
   tvx tunnels                                 List active SSH port-forwarding tunnels
   tvx keygen [ed25519|rsa|ecdsa] [--out PATH] Generate a new OpenSSH keypair via gateway
@@ -144,6 +146,41 @@ async function main() {
         await saveToken(null);
       }
       console.log("Logged out.");
+      return;
+    }
+
+    case "logout-all": {
+      const res = await transport.authLogoutAll();
+      console.log(`Revoked ${res.revoked} other active device session(s).`);
+      return;
+    }
+
+    case "doctor": {
+      console.log(`Gateway URL: ${gatewayUrl}`);
+      try {
+        const h = await transport.health();
+        console.log(`[OK] Gateway healthy (v${h.version}, platform=${h.platform})`);
+      } catch (err) {
+        console.log(`[FAIL] Gateway unreachable: ${err instanceof Error ? err.message : String(err)}`);
+        process.exitCode = 1;
+      }
+      if (token) {
+        try {
+          const me = await transport.authMe();
+          console.log(`[OK] Token valid for ${me.user.email} (${me.devices.length} active device(s))`);
+        } catch (err) {
+          console.log(`[WARN] Saved CLI token invalid/expired: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      } else {
+        console.log(`[INFO] No saved CLI token at ${tokenFile}`);
+      }
+      const sshCfg = path.join(os.homedir(), ".ssh", "config");
+      try {
+        const raw = await fs.readFile(sshCfg, "utf8");
+        console.log(`[OK] Readable ${sshCfg} (${parseOpenSshConfig(raw).length} host block(s))`);
+      } catch {
+        console.log(`[INFO] No readable ${sshCfg}`);
+      }
       return;
     }
 

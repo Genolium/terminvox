@@ -40,6 +40,10 @@ function hashToken(rawToken: string): string {
   return crypto.createHash("sha256").update(rawToken, "utf8").digest("hex");
 }
 
+function stripControlChars(raw: string): string {
+  return raw.replace(/[\x00-\x1f\x7f\x80-\x9f]/g, "").trim();
+}
+
 export class AuthError extends Error {
   status: number;
   constructor(message: string, status = 400) {
@@ -200,7 +204,7 @@ export class AuthManager {
       const userRecord: StoredUserRecord = {
         id: `usr_${crypto.randomBytes(8).toString("hex")}`,
         email,
-        displayName: (params.displayName?.trim() || email.split("@")[0] || "Engineer").slice(0, 80),
+        displayName: (stripControlChars(params.displayName ?? "") || email.split("@")[0] || "Engineer").slice(0, 80),
         saltHex,
         passwordHashHex,
         createdAt: Date.now(),
@@ -230,6 +234,10 @@ export class AuthManager {
   ): Promise<{ token: string; user: AuthUser }> {
     const email = (params.email ?? "").trim().toLowerCase();
     this.checkRateLimit(`login:${clientIp}:${email}`);
+
+    if (typeof params.password === "string" && params.password.length > 512) {
+      throw new AuthError("Пароль аккаунта не должен превышать 512 символов.", 400);
+    }
 
     const userRecord = this.usersByEmail.get(email);
     if (!userRecord || !params.password) {
@@ -273,7 +281,7 @@ export class AuthManager {
       tokenHash,
       tokenPrefix: `${token.slice(0, 12)}...`,
       userId,
-      deviceName: (deviceName?.trim() || `${os.hostname()} (${os.platform()})`).slice(0, 100),
+      deviceName: (stripControlChars(deviceName ?? "") || `${os.hostname()} (${os.platform()})`).slice(0, 100),
       createdAt: now,
       lastSeenAt: now,
     };
@@ -323,6 +331,7 @@ export class AuthManager {
     for (const s of this.sessions.values()) {
       if (s.userId === userId && now - s.lastSeenAt <= SESSION_TTL_MS) {
         devices.push({
+          id: s.tokenHash.slice(0, 16),
           tokenPrefix: s.tokenPrefix,
           deviceName: s.deviceName,
           createdAt: s.createdAt,
@@ -332,6 +341,34 @@ export class AuthManager {
       }
     }
     return devices.sort((a, b) => b.lastSeenAt - a.lastSeenAt);
+  }
+
+  async logoutAll(userId: string, exceptToken?: string): Promise<string[]> {
+    const keepHash = exceptToken ? hashToken(this.extractToken(exceptToken) || "") : null;
+    const revokedHashes: string[] = [];
+    for (const [hash, s] of this.sessions.entries()) {
+      if (s.userId === userId && hash !== keepHash) {
+        this.sessions.delete(hash);
+        revokedHashes.push(hash);
+      }
+    }
+    if (revokedHashes.length > 0) {
+      await this.persistSessions();
+    }
+    return revokedHashes;
+  }
+
+  async revokeSessionById(userId: string, sessionId: string): Promise<string | null> {
+    const cleanId = sessionId.trim();
+    if (!cleanId) return null;
+    for (const [hash, s] of this.sessions.entries()) {
+      if (s.userId === userId && (hash.slice(0, 16) === cleanId || s.tokenPrefix === cleanId)) {
+        this.sessions.delete(hash);
+        await this.persistSessions();
+        return hash;
+      }
+    }
+    return null;
   }
 
   async logout(authHeaderOrToken?: string): Promise<void> {

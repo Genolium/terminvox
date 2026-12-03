@@ -10,6 +10,7 @@ import {
   deriveMasterKey,
   deriveMasterKeyAsync,
   encryptPayload,
+  exportHostsToOpenSshConfig,
   extractSnippetParams,
   generateSalt,
   generateTeamKeypair,
@@ -739,5 +740,189 @@ Host *
     const parsedTheme = parseItermColorsXml(xml, "Тест Тема");
     expect(parsedTheme.isDark).toBe(true);
     expect(parsedTheme.id.startsWith("custom-")).toBe(true);
+  });
+
+  it("highlights K8s statuses, context-guarded HTTP codes, YAML keys and handles 10k lines without ReDoS", () => {
+    const hl = new TerminalSyntaxHighlighter({ enabled: true });
+
+    const k8s = hl.processChunk(
+      "pod/api-7b9   0/1   CrashLoopBackOff   OOMKilled   Evicted   ContainerCreating   Completed\r\n"
+    );
+    expect(k8s).toContain("CrashLoopBackOff");
+    expect(k8s).toContain("OOMKilled");
+    expect(k8s).toContain("Evicted");
+    expect(k8s).toContain("ContainerCreating");
+    expect(k8s).toContain("Completed");
+    expect(k8s).toContain("\x1b[");
+
+    const http = hl.processChunk("HTTP/1.1 200 OK status=502 code: 404 version 5000\r\n");
+    expect(http).toContain("200");
+    expect(http).toContain("502");
+    expect(http).toContain("404");
+
+    const yaml = hl.processChunk("  replicas: 3\r\n");
+    expect(yaml).toContain("\x1b[");
+
+    const sampleLine =
+      "2026-12-03T12:00:00.000Z INFO GET https://terminvox.learnkit.ru/api/health HTTP/1.1 200 192.168.10.25 status=200 pod/web Running path=/var/log/terminvox.log ";
+    const started = performance.now();
+    for (let i = 0; i < 10_000; i += 1) {
+      hl.processChunk(sampleLine + (i % 97) + "\n");
+    }
+    const elapsedMs = performance.now() - started;
+    expect(elapsedMs).toBeLessThan(1500);
+
+    // Pathological backtracking input must also finish quickly
+    const evil = "https://" + "a/".repeat(500) + " " + "ERROR ".repeat(200) + "\n";
+    const evilStart = performance.now();
+    hl.processChunk(evil);
+    expect(performance.now() - evilStart).toBeLessThan(250);
+  });
+
+  it("satisfies CRDT commutativity, idempotency, and associativity across 50 randomized vault snapshots", () => {
+    let seed = 0x517cc1b7;
+    const nextRand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+
+    const makeSnapshot = (nodeId: string, iter: number): VaultSnapshot => {
+      const baseTs = 1730000000000 + iter * 100;
+      const hosts: HostConfig[] = [];
+      for (let h = 0; h < 4; h += 1) {
+        const id = `host-${h}`;
+        const ts = baseTs + Math.floor(nextRand() * 5000);
+        const hlc = `${ts}:${Math.floor(nextRand() * 5)}:${nodeId}`;
+        const deleted = nextRand() < 0.25;
+        hosts.push({
+          id,
+          vaultId: "v1",
+          groupId: null,
+          label: `${nodeId}-${h}-${iter}`,
+          address: `10.0.${h}.10`,
+          port: 22,
+          protocol: "ssh",
+          environment: "dev",
+          tags: ["fuzz"],
+          notes: "",
+          legacyKex: false,
+          agentForwarding: false,
+          keepAliveSec: 15,
+          updatedAt: ts,
+          hlc,
+          deleted,
+        });
+      }
+      return {
+        version: 1,
+        vaults: [],
+        groups: [],
+        hosts,
+        identities: [],
+        keys: [],
+        knownHosts: [],
+        tunnels: [],
+        snippets: [],
+        workspaces: [],
+        customThemes: [],
+        defaultThemeId: "terminvox-dark",
+      };
+    };
+
+    const byId = (list: HostConfig[]) => [...list].sort((x, y) => x.id.localeCompare(y.id));
+
+    for (let i = 0; i < 50; i += 1) {
+      const a = makeSnapshot("node-a", i);
+      const b = makeSnapshot("node-b", i + 100);
+      const c = makeSnapshot("node-c", i + 200);
+
+      // Commutativity: merge(a, b) === merge(b, a)
+      const ab = mergeVaultSnapshots(a, b);
+      const ba = mergeVaultSnapshots(b, a);
+      expect(byId(ab.hosts)).toEqual(byId(ba.hosts));
+
+      // Idempotency: merge(ab, b) === ab
+      const abb = mergeVaultSnapshots(ab, b);
+      expect(byId(abb.hosts)).toEqual(byId(ab.hosts));
+
+      // Associativity: merge(merge(a, b), c) === merge(a, merge(b, c))
+      const abcLeft = mergeVaultSnapshots(mergeVaultSnapshots(a, b), c);
+      const abcRight = mergeVaultSnapshots(a, mergeVaultSnapshots(b, c));
+      expect(byId(abcLeft.hosts)).toEqual(byId(abcRight.hosts));
+    }
+  });
+
+  it("round-trips exportHostsToOpenSshConfig -> parseOpenSshConfig without leaking secrets", () => {
+    const now = Date.now();
+    const groups = new Map<string, HostGroup>([
+      ["grp-prod", { id: "grp-prod", vaultId: "v1", parentId: null, name: "Production", updatedAt: now, hlc: `${now}:0:a` }],
+    ]);
+    const identities = new Map<string, IdentityRecord>([
+      [
+        "id-ops",
+        {
+          id: "id-ops",
+          vaultId: "v1",
+          label: "Ops Identity",
+          username: "deploy",
+          keyId: "key-1",
+          updatedAt: now,
+          hlc: `${now}:0:a`,
+        },
+      ],
+    ]);
+    const hosts: HostConfig[] = [
+      {
+        id: "bastion-1",
+        vaultId: "v1",
+        groupId: null,
+        label: "bastion-eu",
+        address: "198.51.100.10",
+        port: 2222,
+        protocol: "ssh",
+        environment: "prod",
+        username: "jump",
+        password: "SUPER_SECRET_PASSWORD_DO_NOT_EXPORT",
+        tags: ["edge", "eu"],
+        notes: "",
+        legacyKex: false,
+        agentForwarding: false,
+        keepAliveSec: 15,
+        updatedAt: now,
+        hlc: `${now}:0:a`,
+      },
+      {
+        id: "app-1",
+        vaultId: "v1",
+        groupId: "grp-prod",
+        label: "prod-api",
+        address: "10.20.30.40",
+        port: 22,
+        protocol: "ssh",
+        environment: "prod",
+        identityId: "id-ops",
+        jumpHostId: "bastion-1",
+        agentForwarding: true,
+        tags: ["api", "k8s"],
+        notes: "",
+        legacyKex: false,
+        keepAliveSec: 15,
+        updatedAt: now,
+        hlc: `${now}:0:a`,
+      },
+    ];
+
+    const exported = exportHostsToOpenSshConfig(hosts, groups, identities);
+    expect(exported).not.toContain("SUPER_SECRET_PASSWORD_DO_NOT_EXPORT");
+    expect(exported).toContain("ProxyJump bastion-eu");
+    expect(exported).toContain("User deploy");
+    expect(exported).toContain("ForwardAgent yes");
+
+    const reimported = parseOpenSshConfig(exported);
+    expect(reimported).toHaveLength(2);
+    const reApi = reimported.find((h) => h.label === "prod-api");
+    expect(reApi?.address).toBe("10.20.30.40");
+    expect(reApi?.username).toBe("deploy");
+    expect(reApi?.proxyJump).toBe("bastion-eu");
   });
 });

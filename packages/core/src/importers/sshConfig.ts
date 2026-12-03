@@ -1,5 +1,5 @@
 import { randomUuid } from "../crypto/e2ee.js";
-import type { HostConfig, PortForwardRule } from "../models/vault.js";
+import type { HostConfig, HostGroup, IdentityRecord, PortForwardRule } from "../models/vault.js";
 
 export interface ImportedHostDraft {
   label: string;
@@ -470,4 +470,47 @@ export function buildImportedEntities(
   }
 
   return { hosts, tunnels };
+}
+
+function sanitizeSshToken(raw: string): string {
+  return raw.replace(/[\r\n\0]/g, "").trim();
+}
+
+/**
+ * Exports active SSH HostConfig entries into clean ~/.ssh/config text without exporting secrets.
+ */
+export function exportHostsToOpenSshConfig(
+  hosts: HostConfig[],
+  groupsMap: Map<string, HostGroup> = new Map(),
+  idsMap: Map<string, IdentityRecord> = new Map()
+): string {
+  const active = hosts.filter((h) => !h.deleted && h.protocol === "ssh" && h.address.trim());
+  const byId = new Map(active.map((h) => [h.id, h]));
+  const blocks: string[] = [];
+
+  for (const h of active) {
+    const rawAlias = sanitizeSshToken(h.label).replace(/\s+/g, "-").replace(/[*?]/g, "") || h.address;
+    const hostName = sanitizeSshToken(h.address);
+    if (!hostName) continue;
+
+    const grp = h.groupId ? groupsMap.get(h.groupId) : undefined;
+    const ident = h.identityId ? idsMap.get(h.identityId) : undefined;
+    const resolvedUser = sanitizeSshToken(h.username || (!ident?.deleted ? ident?.username : "") || (!grp?.deleted ? grp?.username : "") || "");
+    const resolvedJumpId = h.jumpHostId || (!grp?.deleted ? grp?.jumpHostId : undefined);
+    const jumpHost = resolvedJumpId && resolvedJumpId !== h.id ? byId.get(resolvedJumpId) : undefined;
+
+    const lines = [`Host ${rawAlias}`, `  HostName ${hostName}`];
+    if (resolvedUser) lines.push(`  User ${resolvedUser}`);
+    if (h.port && h.port !== 22) lines.push(`  Port ${h.port}`);
+    if (jumpHost) {
+      const jumpAlias = sanitizeSshToken(jumpHost.label).replace(/\s+/g, "-").replace(/[*?]/g, "") || jumpHost.address;
+      lines.push(`  ProxyJump ${jumpAlias}`);
+    }
+    if (h.agentForwarding) {
+      lines.push("  ForwardAgent yes");
+    }
+    blocks.push(lines.join("\n"));
+  }
+
+  return blocks.join("\n\n") + (blocks.length > 0 ? "\n" : "");
 }

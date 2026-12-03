@@ -1,4 +1,4 @@
-# Архитектура и API Terminvox (`v2.4.0`)
+# Архитектура и API Terminvox (`v2.5.0`)
 
 ## 1. Общая гексагональная архитектура
 
@@ -55,12 +55,14 @@ Booting ──(найден vault.enc.json)────────────�
 ### Авторизация и аудит
 | Метод | Путь | Описание |
 |---|---|---|
-| `GET` / `HEAD` | `/api/health` | Статус шлюза, версия `2.4.0`, платформа, флаг `hostLocalDisabled`, флаг `authRequired`, `Cache-Control: no-store` |
+| `GET` / `HEAD` | `/api/health` | Статус шлюза, версия `2.5.0`, платформа, флаг `hostLocalDisabled`, флаг `authRequired`, `Cache-Control: no-store` |
 | `POST` | `/api/auth/register` | Регистрация (`email`, `password`, `displayName`, `deviceName`) с защитой от дублирующих гонок и rate limit |
-| `POST` | `/api/auth/login` | Вход (`email`, `password`) + rate limit 10 попыток/мин |
-| `GET` | `/api/auth/me` | Текущий профиль и список активных устройств (`Bearer`) |
-| `POST` | `/api/auth/logout` | Отзыв токена текущей сессии |
-| `GET` / `POST` | `/api/audit` | Журнал событий подключений и авторизации (до 200 записей на пользователя) |
+| `POST` | `/api/auth/login` | Вход (`email`, `password` <= 512 символов) + rate limit 10 попыток/мин (`TERMINVOX_TRUST_PROXY=1` учитывает `X-Forwarded-For`) |
+| `GET` | `/api/auth/me` | Текущий профиль и список активных устройств (`DeviceSessionInfo` с `id`, `Bearer`) |
+| `POST` | `/api/auth/logout` | Отзыв токена текущей сессии и разрыв связанных WS |
+| `POST` | `/api/auth/logout-all` | Отзыв всех прочих активных сессий устройств (кроме текущей) |
+| `DELETE` | `/api/auth/sessions/:sessionId` | Точечный отзыв конкретной сессии устройства по `id` |
+| `GET` / `POST` | `/api/audit` | Журнал событий подключений и авторизации (до 200 записей на пользователя, очистка управляющих символов) |
 
 ### Сейф и CRDT-синхронизация (изолированы по `userId` или `"local"`)
 | Метод | Путь | Описание |

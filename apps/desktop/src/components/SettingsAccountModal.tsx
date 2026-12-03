@@ -42,6 +42,8 @@ export function SettingsAccountModal() {
   const registerAccount = useTerminvoxStore((s) => s.registerAccount);
   const loginAccount = useTerminvoxStore((s) => s.loginAccount);
   const logoutAccount = useTerminvoxStore((s) => s.logoutAccount);
+  const revokeAuthSession = useTerminvoxStore((s) => s.revokeAuthSession);
+  const logoutOtherDevices = useTerminvoxStore((s) => s.logoutOtherDevices);
 
   const syncServerUrl = useTerminvoxStore((s) => s.syncServerUrl);
   const setSyncServerUrl = useTerminvoxStore((s) => s.setSyncServerUrl);
@@ -412,12 +414,59 @@ export function SettingsAccountModal() {
                 </div>
 
                 {authDevices.length > 0 && (
-                  <div style={{ borderTop: "1px solid var(--tvx-border)", paddingTop: 8 }}>
-                    <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Активные устройства ({authDevices.length})</div>
-                    {authDevices.slice(0, 4).map((d) => (
-                      <div key={d.tokenPrefix} style={{ fontSize: 12, color: "var(--tvx-text-secondary)", display: "flex", justifyContent: "space-between" }}>
-                        <span>{d.deviceName}{d.current ? " (текущее)" : ""}</span>
-                        <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)" }}>{d.tokenPrefix}</span>
+                  <div style={{ borderTop: "1px solid var(--tvx-border)", paddingTop: 8, display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <div style={{ fontSize: 12, fontWeight: 600 }}>Активные устройства ({authDevices.length})</div>
+                      {authDevices.some((d) => !d.current) && (
+                        <Button
+                          size="sm"
+                          onClick={async () => {
+                            try {
+                              const count = await logoutOtherDevices();
+                              setFeedback(`Отозвано других устройств: ${count}`);
+                            } catch (err) {
+                              setFeedback(err instanceof Error ? err.message : String(err));
+                            }
+                          }}
+                        >
+                          Завершить остальные
+                        </Button>
+                      )}
+                    </div>
+                    {authDevices.slice(0, 6).map((d) => (
+                      <div
+                        key={d.id || d.tokenPrefix}
+                        style={{
+                          fontSize: 12,
+                          color: "var(--tvx-text-secondary)",
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 8,
+                        }}
+                      >
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {d.deviceName}{d.current ? " (текущее)" : ""}
+                        </span>
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                          <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)" }}>{d.tokenPrefix}</span>
+                          {!d.current && d.id && (
+                            <Button
+                              size="sm"
+                              destructive
+                              onClick={async () => {
+                                try {
+                                  await revokeAuthSession(d.id!);
+                                  setFeedback(`Сеанс "${d.deviceName}" отозван.`);
+                                } catch (err) {
+                                  setFeedback(err instanceof Error ? err.message : String(err));
+                                }
+                              }}
+                            >
+                              ×
+                            </Button>
+                          )}
+                        </div>
                       </div>
                     ))}
                   </div>

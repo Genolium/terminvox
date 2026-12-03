@@ -120,6 +120,7 @@ export interface AuthUser {
 }
 
 export interface DeviceSessionInfo {
+  id?: string;
   tokenPrefix: string;
   deviceName: string;
   createdAt: number;
@@ -173,6 +174,8 @@ export interface TerminvoxBackend {
   authLogin(params: { email: string; password: string; deviceName?: string }): Promise<AuthSessionResponse>;
   authMe(): Promise<{ user: AuthUser; devices: DeviceSessionInfo[] }>;
   authLogout(): Promise<void>;
+  authLogoutAll(): Promise<{ revoked: number }>;
+  authRevokeSession(sessionId: string): Promise<void>;
   listAuditLogs(): Promise<{ logs: AuditLogEntry[] }>;
   appendAuditLog(action: string, target: string): Promise<void>;
 

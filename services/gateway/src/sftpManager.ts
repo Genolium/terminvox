@@ -9,9 +9,14 @@ import type { SftpEntry, TerminalServerEvent } from "@terminvox/transport";
 import { execSshCommand, type SshManager } from "./sshManager.js";
 
 const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_WRITE_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_LOCAL_ENTRIES = 5_000;
 const STAT_CONCURRENCY = 32;
 const PROGRESS_THROTTLE_MS = 150;
+
+function isRegularMode(mode: number): boolean {
+  return (mode & 0o170000) === 0o100000;
+}
 
 function toOctal(mode: number): string {
   return "0" + (mode & 0o777).toString(8).padStart(3, "0");
@@ -144,9 +149,12 @@ export class SftpManager {
     }
     const safePath = assertValidRemotePath(remotePath);
     const sftp = await this.getSftp(sessionId);
-    const stat = await new Promise<{ size: number }>((resolve, reject) => {
+    const stat = await new Promise<{ size: number; mode: number }>((resolve, reject) => {
       sftp.stat(safePath, (err, st) => (err ? reject(err) : resolve(st)));
     });
+    if (!isRegularMode(stat.mode)) {
+      throw new Error("Можно открывать только обычные файлы (не директории, FIFO или устройства)");
+    }
     if (stat.size > MAX_READ_FILE_BYTES) {
       throw new Error(`Файл слишком велик для встроенного редактора/передачи (${stat.size} байт; лимит ${MAX_READ_FILE_BYTES} байт).`);
     }
@@ -184,6 +192,9 @@ export class SftpManager {
       throw new Error(`Неподдерживаемая кодировка записи: ${String(encoding)}`);
     }
     const buf = Buffer.from(content, encoding);
+    if (buf.length > MAX_WRITE_FILE_BYTES) {
+      throw new Error(`Размер записываемого файла превышает лимит ${MAX_WRITE_FILE_BYTES} байт`);
+    }
     if (!useSudo) {
       const sftp = await this.getSftp(sessionId);
       await new Promise<void>((resolve, reject) => {
@@ -325,8 +336,8 @@ export class SftpManager {
     const stat = await new Promise<{ size: number; mode: number }>((resolve, reject) => {
       sftp.stat(safeRemote, (err, st) => (err ? reject(err) : resolve(st)));
     });
-    if ((stat.mode & 0o170000) === 0o040000) {
-      throw new Error("Нельзя скачать директорию как файл");
+    if (!isRegularMode(stat.mode)) {
+      throw new Error("Можно скачивать только обычные файлы (не директории или специальные узлы)");
     }
     await fsp.mkdir(path.dirname(safeLocal), { recursive: true });
     const rs = sftp.createReadStream(safeRemote);
@@ -343,9 +354,12 @@ export class SftpManager {
     const safeSrc = assertValidRemotePath(srcPath, "srcPath");
     const safeDst = assertValidRemotePath(dstPath, "dstPath");
     const [srcSftp, dstSftp] = await Promise.all([this.getSftp(srcSessionId), this.getSftp(dstSessionId)]);
-    const stat = await new Promise<{ size: number }>((resolve, reject) => {
+    const stat = await new Promise<{ size: number; mode: number }>((resolve, reject) => {
       srcSftp.stat(safeSrc, (err, st) => (err ? reject(err) : resolve(st)));
     });
+    if (!isRegularMode(stat.mode)) {
+      throw new Error("Можно передавать только обычные файлы");
+    }
     const rs = srcSftp.createReadStream(safeSrc);
     const ws = dstSftp.createWriteStream(safeDst);
     return await this.trackTransfer(srcSessionId, path.posix.basename(safeSrc), stat.size, rs, ws);
@@ -363,12 +377,13 @@ export class SftpManager {
         batch.map(async (d): Promise<SftpEntry | null> => {
           const full = path.join(target, d.name);
           try {
-            const st = await fsp.stat(full);
+            const sym = d.isSymbolicLink();
+            const st = await fsp.stat(full).catch(() => fsp.lstat(full));
             return {
               name: d.name,
               path: full,
               isDirectory: st.isDirectory(),
-              isSymlink: d.isSymbolicLink(),
+              isSymlink: sym,
               size: st.isDirectory() ? 0 : st.size,
               mode: st.mode,
               modeOctal: toOctal(st.mode),

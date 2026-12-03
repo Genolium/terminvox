@@ -11,6 +11,7 @@ import type { VoxPulseMetrics } from "@terminvox/transport";
 import { useIsMobile } from "../hooks/useIsMobile";
 import {
   backend,
+  clearSessionScrollback,
   collectLeafPanes,
   getSessionBuffer,
   subscribeSessionData,
@@ -49,6 +50,7 @@ interface SuggestionAnchor {
 }
 
 const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
+  status,
   environment,
   title,
   routeLabel,
@@ -68,6 +70,8 @@ const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   onToggleAi,
   onTogglePulse,
   onToggleRecording,
+  onExportLog,
+  onClearTerminal,
   onOpenShare,
   onSplitVertical,
   onSplitHorizontal,
@@ -75,6 +79,7 @@ const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   onToggleTouchBar,
   onClosePane,
 }: {
+  status: LiveSession["status"];
   environment: LiveSession["environment"];
   title: string;
   routeLabel: string;
@@ -94,6 +99,8 @@ const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   onToggleAi: () => void;
   onTogglePulse: () => void;
   onToggleRecording: () => void;
+  onExportLog: () => void;
+  onClearTerminal: () => void;
   onOpenShare: () => void;
   onSplitVertical: () => void;
   onSplitHorizontal: () => void;
@@ -102,30 +109,72 @@ const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   onClosePane: () => void;
 }) {
   const isMobile = useIsMobile();
+  const statusColor =
+    status === "connected"
+      ? "var(--tvx-emerald)"
+      : status === "connecting" || status === "awaiting-credentials"
+        ? "var(--tvx-warning)"
+        : "var(--tvx-danger)";
   return (
     <div
-      className="tvx-no-scrollbar"
+      className={isMobile ? "tvx-no-scrollbar" : undefined}
       style={{
-        height: 40,
-        padding: "4px 12px",
+        height: isMobile ? 40 : undefined,
+        minHeight: 40,
+        padding: isMobile ? "4px 12px" : "5px 12px",
         display: "flex",
         alignItems: "center",
         justifyContent: "space-between",
+        flexWrap: isMobile ? "nowrap" : "wrap",
         borderBottom: "1px solid var(--tvx-border-soft)",
         background: "var(--tvx-toolbar-bg)",
         fontSize: 12,
         color: "var(--tvx-muted)",
-        gap: 8,
-        overflowX: "auto",
+        rowGap: 6,
+        columnGap: 8,
+        overflowX: isMobile ? "auto" : "visible",
         minWidth: 0,
       }}
     >
-      <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 7,
+          minWidth: 0,
+          flexShrink: isMobile ? 0 : 1,
+        }}
+      >
+        <span
+          aria-label={`Статус: ${status}`}
+          title={`Статус: ${status}`}
+          style={{
+            width: 8,
+            height: 8,
+            borderRadius: "50%",
+            background: statusColor,
+            flexShrink: 0,
+          }}
+        />
         {environment === "prod" && (
-          <span style={{ color: "var(--tvx-danger)", fontWeight: 700, fontSize: 11 }}>PROD</span>
+          <span style={{ color: "var(--tvx-danger)", fontWeight: 700, fontSize: 11, flexShrink: 0 }}>PROD</span>
         )}
-        <span style={{ color: "var(--tvx-text)", fontWeight: 600 }}>{title}</span>
-        {!isMobile && <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11 }}>{routeLabel}</span>}
+        <span style={{ color: "var(--tvx-text)", fontWeight: 600, whiteSpace: "nowrap" }}>{title}</span>
+        {!isMobile && (
+          <span
+            style={{
+              fontFamily: "var(--tvx-mono)",
+              fontSize: 11,
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              maxWidth: 165,
+            }}
+            title={routeLabel}
+          >
+            {routeLabel}
+          </span>
+        )}
         {latencyMs != null && (
           <span
             style={{
@@ -159,7 +208,7 @@ const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
               fontFamily: "var(--tvx-mono)",
               fontSize: 11,
               cursor: "pointer",
-              maxWidth: isMobile ? 150 : 260,
+              maxWidth: isMobile ? 140 : 180,
               overflow: "hidden",
               textOverflow: "ellipsis",
               whiteSpace: "nowrap",
@@ -174,7 +223,15 @@ const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
         )}
       </div>
 
-      <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 5,
+          flexWrap: isMobile ? "nowrap" : "wrap",
+          flexShrink: isMobile ? 0 : 1,
+        }}
+      >
         <Select
           aria-label="Тема панели"
           size="sm"
@@ -209,6 +266,12 @@ const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
         )}
         <Button size="sm" destructive={recording} onClick={onToggleRecording}>
           {recording ? "Стоп .cast" : "Запись"}
+        </Button>
+        <Button size="sm" onClick={onExportLog} title="Скачать чистый текстовый лог сессии">
+          Лог
+        </Button>
+        <Button size="sm" onClick={onClearTerminal} title="Очистить буфер терминала">
+          Очистить
         </Button>
         <Button size="sm" onClick={onOpenShare}>
           Share
@@ -987,6 +1050,25 @@ const TerminalPane = memo(function TerminalPane({
     });
   }, [session.id, session.kind]);
   const handleToggleRecording = useCallback(() => toggleRecording(), [recording, session.id, session.title]);
+  const handleExportLog = useCallback(() => {
+    const rawBuf = getSessionBuffer(session.id);
+    const cleanText = rawBuf
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
+    const blob = new Blob([cleanText], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${session.title.replace(/[^a-zA-Z0-9_-]/g, "_")}.log`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, [session.id, session.title]);
+  const handleClearTerminal = useCallback(() => {
+    clearSessionScrollback(session.id);
+    termRef.current?.clear();
+    highlighterRef.current?.reset();
+    termRef.current?.focus();
+  }, [session.id]);
   const handleOpenShare = useCallback(() => setShareOpen(true), []);
   const handleSplitVertical = useCallback(() => void splitPane(paneId, "vertical"), [splitPane, paneId]);
   const handleSplitHorizontal = useCallback(() => void splitPane(paneId, "horizontal"), [splitPane, paneId]);
@@ -1013,6 +1095,7 @@ const TerminalPane = memo(function TerminalPane({
     >
       {/* Pane Toolbar (memoized to prevent keystroke re-renders) */}
       <TerminalPaneToolbar
+        status={session.status}
         environment={session.environment}
         title={session.title}
         routeLabel={session.routeLabel}
@@ -1032,6 +1115,8 @@ const TerminalPane = memo(function TerminalPane({
         onToggleAi={handleToggleAi}
         onTogglePulse={handleTogglePulse}
         onToggleRecording={handleToggleRecording}
+        onExportLog={handleExportLog}
+        onClearTerminal={handleClearTerminal}
         onOpenShare={handleOpenShare}
         onSplitVertical={handleSplitVertical}
         onSplitHorizontal={handleSplitHorizontal}

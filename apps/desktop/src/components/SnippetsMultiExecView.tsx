@@ -1,6 +1,12 @@
 import { useMemo, useState } from "react";
 import { Button, Checkbox, Input, Modal } from "glisse";
-import { extractSnippetParams, renderSnippet, resolveEffectiveHostConfig, type SnippetRecord } from "@terminvox/core";
+import {
+  extractSnippetParams,
+  parseSafeJson,
+  renderSnippet,
+  resolveEffectiveHostConfig,
+  type SnippetRecord,
+} from "@terminvox/core";
 import type { MultiExecItemResult } from "@terminvox/transport";
 import { backend, getActiveTabSessionId, useTerminvoxStore } from "../store/useTerminvoxStore";
 
@@ -122,7 +128,79 @@ export function SnippetsMultiExecView() {
           gap: 14,
         }}
       >
-        <h2 style={{ fontSize: 16, fontWeight: 600 }}>Сниппеты с переменными {"{{var=default}}"}</h2>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <h2 style={{ fontSize: 16, fontWeight: 600 }}>Сниппеты с переменными {"{{var=default}}"}</h2>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {snippets.length > 0 && (
+              <Button
+                size="sm"
+                onClick={() => {
+                  const json = JSON.stringify(
+                    snippets.map((s) => ({ packageName: s.packageName, name: s.name, script: s.script, tags: s.tags })),
+                    null,
+                    2
+                  );
+                  const blob = new Blob([json], { type: "application/json" });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement("a");
+                  a.href = url;
+                  a.download = "terminvox-snippets.json";
+                  a.click();
+                  setTimeout(() => URL.revokeObjectURL(url), 1000);
+                }}
+              >
+                Экспорт JSON
+              </Button>
+            )}
+            <label style={{ display: "inline-flex", alignItems: "center", cursor: "pointer" }}>
+              <input
+                type="file"
+                accept="application/json,.json"
+                style={{ display: "none" }}
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  const vaultId = snapshot.vaults[0]?.id;
+                  if (!file || !vaultId) return;
+                  setMultiError(null);
+                  try {
+                    const parsed = parseSafeJson<unknown>(await file.text());
+                    if (!Array.isArray(parsed)) throw new Error("Ожидается JSON-массив сниппетов");
+                    for (const item of parsed.slice(0, 100)) {
+                      if (!item || typeof item !== "object") continue;
+                      const obj = item as Record<string, unknown>;
+                      const name = typeof obj.name === "string" ? obj.name.trim() : "";
+                      const script = typeof obj.script === "string" ? obj.script.trim() : "";
+                      if (!name || !script) continue;
+                      await addSnippet({
+                        vaultId,
+                        packageName: typeof obj.packageName === "string" && obj.packageName.trim() ? obj.packageName.trim() : "Imported",
+                        name: name.slice(0, 100),
+                        script: script.slice(0, 4000),
+                        tags: Array.isArray(obj.tags) ? obj.tags.filter((t): t is string => typeof t === "string").slice(0, 10) : [],
+                      });
+                    }
+                  } catch (err) {
+                    setMultiError(err instanceof Error ? err.message : String(err));
+                  } finally {
+                    e.target.value = "";
+                  }
+                }}
+              />
+              <span
+                style={{
+                  fontSize: 12,
+                  padding: "5px 10px",
+                  borderRadius: 999,
+                  border: "1px solid var(--tvx-border)",
+                  background: "var(--tvx-subtle)",
+                  color: "var(--tvx-text)",
+                }}
+              >
+                Импорт JSON
+              </span>
+            </label>
+          </div>
+        </div>
 
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <div style={{ flex: "1 1 140px", minWidth: 0 }}>
@@ -324,11 +402,22 @@ export function SnippetsMultiExecView() {
                 fontSize: 12,
               }}
             >
-              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 6 }}>
                 <span style={{ fontWeight: 600 }}>{r.label}</span>
-                <span style={{ color: r.exitCode === 0 ? "var(--tvx-emerald)" : "var(--tvx-danger)" }}>
-                  {r.error ? `Error: ${r.error}` : `Exit ${r.exitCode} · ${r.durationMs} мс`}
-                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ color: r.exitCode === 0 ? "var(--tvx-emerald)" : "var(--tvx-danger)" }}>
+                    {r.error ? `Error: ${r.error}` : `Exit ${r.exitCode} · ${r.durationMs} мс`}
+                  </span>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      const text = r.stdout || r.stderr || r.error || "";
+                      void navigator.clipboard?.writeText(text).catch(() => {});
+                    }}
+                  >
+                    Копировать
+                  </Button>
+                </div>
               </div>
               <pre style={{ whiteSpace: "pre-wrap", color: "var(--tvx-text-secondary)" }}>{r.stdout || r.stderr || r.error}</pre>
             </div>

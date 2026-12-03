@@ -1,4 +1,4 @@
-# Руководство по развёртыванию (`v2.4.0`)
+# Руководство по развёртыванию (`v2.5.0`)
 
 Terminvox поддерживает три сценария запуска: **Web PWA (GitHub Pages)**, **Self-Hosted сервер / Bastion (Docker)** и **Нативные приложения (`Tauri v2` для 5 платформ)**.
 
@@ -35,9 +35,11 @@ docker compose ps
 curl -i http://127.0.0.1:47821/api/health
 ```
 
-Ключевые переменные в [docker-compose.yml](file:///d:/Projects/thereminvox-ssh/docker-compose.yml):
-- `HOST=0.0.0.0`, `PORT=47821`
-- `TERMINVOX_DATA_DIR=/data` — volume для зашифрованных сейфов, пользователей и аудита (`0o600`).
+Ключевые переменные в [docker-compose.yml](file:///d:/Projects/thereminvox-ssh/docker-compose.yml) и `.env`:
+- `TERMINVOX_BIND_HOST=127.0.0.1` — **рекомендуется за Nginx/Caddy**: публикует порт `47821` только на loopback-интерфейс сервера вместо `0.0.0.0`.
+- `TERMINVOX_TRUST_PROXY=1` — доверять заголовкам `X-Forwarded-For` / `X-Real-IP` от локального reverse proxy при подсчёте rate-limiting.
+- `HOST=0.0.0.0`, `PORT=47821` — внутренний bind процесса внутри Docker-сети.
+- `TERMINVOX_DATA_DIR=/data` — volume для зашифрованных сейфов, пользователей и аудита (`0o600`; контейнер работает с `read_only: true`, `tmpfs` `/tmp` `64m noexec` и `pids_limit: 256`).
 - `TERMINVOX_DISABLE_HOST_LOCAL=1` — **обязательно для публичного сервера**: отключает локальный шелл контейнера, ФС контейнера и приватные AI-эндпоинты (для разрешения локального Ollama добавьте `TERMINVOX_ALLOW_PRIVATE_AI=1`).
 - `TERMINVOX_REQUIRE_AUTH=1` — опциональное требование Bearer-аутентификации на всех приватных маршрутах шлюза (кроме `/api/health`, `/api/auth/login`, `/api/auth/register`).
 - `TERMINVOX_ALLOWED_ORIGINS` — дополнительные разрешённые `Origin` через запятую (запросы к собственному `Host` сервера и `https://genolium.github.io` разрешены автоматически).

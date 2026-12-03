@@ -1,6 +1,6 @@
-# Аудит надёжности и безопасности Terminvox (`v2.4.0`)
+# Аудит надёжности и безопасности Terminvox (`v2.5.0`)
 
-Документ фиксирует результаты помодульных аудитов (`v2.3.0` → `v2.4.0`) всех 6 компонентов (`@terminvox/core`, `@terminvox/transport`, `@terminvox/gateway`, `@terminvox/cli`, `@terminvox/desktop`, `src-tauri`) на гонки состояний, утечки ресурсов, необработанные исключения, проблемы с кодировками/часовыми поясами, производительность и уязвимости OWASP Top 10.
+Документ фиксирует результаты помодульных аудитов (`v2.3.0` → `v2.4.0` → `v2.5.0`) всех 6 компонентов (`@terminvox/core`, `@terminvox/transport`, `@terminvox/gateway`, `@terminvox/cli`, `@terminvox/desktop`, `src-tauri`) на гонки состояний, утечки ресурсов, необработанные исключения, проблемы с кодировками/часовыми поясами, производительность и уязвимости OWASP Top 10.
 
 ---
 
@@ -109,3 +109,24 @@
 - **`@terminvox/desktop` & `src-tauri`**:
   - Неблокирующий `Arc<Mutex<Box<dyn Write + Send>>>` писатель PTY в Rust (исключён deadlock под тяжёлым выводом), фикс хвоста потокового UTF-8 декодера, async FS команды (`spawn_blocking`) и строгий `CSP` в `tauri.conf.json`.
   - Чанковый кольцевой буфер вывода сессий, сериализованная очередь `persistQueue`, отказ от хранения паролей в открытом `LiveSession` UI-состоянии, проверка `knownHosts` MitM в `Keychain` и `VoxTunnel`, санитизация имён файлов SFTP + лимит загрузки `15 МБ` в браузере, доступ к `rwx` правам в `chmod`, sticky `Ctrl`/`Alt` + `^L`/`^R`/`Home`/`End` на сенсорной панели и WCAG AA (`4.5`) контраст акцентов темы.
+
+---
+
+## 5. Усиления второго раунда и верификация (`v2.5.0`)
+
+- **Контейнерная изоляция и проксирование IP (`docker-compose.yml`, `server.ts`)**:
+  - Поддержка `TERMINVOX_BIND_HOST` (для привязки к `127.0.0.1:47821` за Nginx/Caddy без прямой публикации порта наружу) и `TERMINVOX_TRUST_PROXY=1` в `resolveClientIp()` для точного rate-limiting по `X-Forwarded-For` за доверенным обратным прокси.
+  - В `docker-compose.yml` включены `read_only: true`, эфемерный `tmpfs: [/tmp:size=64m,noexec,nosuid,nodev]` и `pids_limit: 256` (при сохранённом volume `/data`).
+- **Управление сессиями устройств, DoS-ограничения и санитизация (`authManager.ts`, `server.ts`)**:
+  - Предварительное отклонение паролей длиннее `512` символов на `POST /api/auth/login` до запуска ресурсоёмкого `scrypt`.
+  - Эндпоинты `POST /api/auth/logout-all` и `DELETE /api/auth/sessions/:sessionId` с мгновенным закрытием отозванных WebSocket-соединений через `disconnectWebSocketsByHashes()` и аудитом.
+  - Очистка управляющих/ANSI-символов (`stripControlChars` / `stripAuditControls`) в `POST /api/audit` и именах устройств; квоты `MAX_SESSIONS_PER_SCOPE = 32` и `MAX_TUNNELS_PER_SCOPE = 32`.
+- **SFTP & VoxPulse (`sftpManager.ts`, `sshManager.ts`)**:
+  - Обязательная проверка регулярного типа файла (`isRegularMode(mode)`) в `readRemoteFile`, `downloadLocal` и `transferRemoteToRemote`, ограничение записи `MAX_WRITE_FILE_BYTES = 16 МБ`, безопасная обработка битых симлинков в `listLocal` через `fsp.lstat`.
+  - Резервный расчёт RAM из `/proc/meminfo` для Alpine/BusyBox в `fetchVoxPulse`.
+- **Rust Tauri Core (`src-tauri/src/lib.rs`) & Frontend (`App.tsx`)**:
+  - Предварительная проверка метаданных перед открытием файла в `read_file_base64_bounded` (отклонение директорий до чтения) + `10` unit-тестов (`cargo test`).
+  - Стойкая к спящему режиму автоблокировка по дедлайну времени (`visibilitychange`/`focus` + 15s тикер), защита от шторма sync при пробуждении (debounce `3s`) и `WorkspaceErrorBoundary` с логированием ошибок.
+- **CI и тестовое покрытие**:
+  - В `.github/workflows/ci.yml` добавлены `cargo test` (`verify-rust-core`) и `npm audit --omit=dev --audit-level=high`.
+  - Расширены тесты: 50-итерационный фаззинг коммутативности/ассоциативности CRDT, бенчмарк `10 000` строк + ReDoS-проверка `TerminalSyntaxHighlighter`, round-trip тест `exportHostsToOpenSshConfig` без утечки паролей, тест отзыва устройств/UTF-8 SFTP/rename и отдельный fail-closed тест `{ TERMINVOX_REQUIRE_AUTH=1, TERMINVOX_DISABLE_HOST_LOCAL=1, TERMINVOX_TRUST_PROXY=1 }`.

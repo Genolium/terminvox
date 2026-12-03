@@ -624,7 +624,7 @@ export class SshManager {
       "echo '===CPU==='",
       "{ read -r _ u1 n1 s1 i1 w1 q1 sq1 _ < /proc/stat && sleep 0.25 && read -r _ u2 n2 s2 i2 w2 q2 sq2 _ < /proc/stat && awk -v u1=\"$u1\" -v n1=\"$n1\" -v s1=\"$s1\" -v i1=\"$i1\" -v w1=\"$w1\" -v q1=\"$q1\" -v sq1=\"$sq1\" -v u2=\"$u2\" -v n2=\"$n2\" -v s2=\"$s2\" -v i2=\"$i2\" -v w2=\"$w2\" -v q2=\"$q2\" -v sq2=\"$sq2\" 'BEGIN{t1=u1+n1+s1+i1+w1+q1+sq1; t2=u2+n2+s2+i2+w2+q2+sq2; dt=t2-t1; di=(i2+w2)-(i1+w1); if(dt>0) printf \"%.1f\\n\", ((dt-di)*100)/dt; else print 0}'; } 2>/dev/null || top -bn1 2>/dev/null | head -n 5",
       "echo '===MEM==='",
-      "free -m 2>/dev/null | awk '/Mem:/{print $3, $2}' || echo '0 0'",
+      "{ free -m 2>/dev/null | awk '/Mem:/{print $3, $2; ok=1} END{if(!ok) exit 1}'; } || awk '/MemTotal:/{t=int($2/1024)} /MemAvailable:/{a=int($2/1024)} END{if(t>0) print (t-a), t; else print \"0 0\"}' /proc/meminfo 2>/dev/null || echo '0 0'",
       "echo '===DISK==='",
       "df -P / 2>/dev/null | tail -n 1 | awk '{print $5, $6}' || echo '0% /'",
       "echo '===UPTIME==='",

@@ -496,6 +496,8 @@ export interface TerminvoxState {
     importedTunnels?: PortForwardRule[];
   }) => Promise<void>;
   logoutAccount: () => Promise<void>;
+  revokeAuthSession: (sessionId: string) => Promise<void>;
+  logoutOtherDevices: () => Promise<number>;
   refreshAuditLogs: () => Promise<void>;
 
   unlockVault: (password: string) => Promise<void>;
@@ -1158,6 +1160,25 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         accountMode: "local",
         syncStatus: "Выход выполнен (Локальный режим)",
       });
+    },
+
+    revokeAuthSession: async (sessionId) => {
+      await backend.authRevokeSession(sessionId);
+      const me = await backend.authMe().catch(() => null);
+      if (me) {
+        set({ authUser: me.user, authDevices: me.devices });
+      }
+      await get().refreshAuditLogs();
+    },
+
+    logoutOtherDevices: async () => {
+      const res = await backend.authLogoutAll();
+      const me = await backend.authMe().catch(() => null);
+      if (me) {
+        set({ authUser: me.user, authDevices: me.devices });
+      }
+      await get().refreshAuditLogs();
+      return res.revoked;
     },
 
     refreshAuditLogs: async () => {
