@@ -2,12 +2,13 @@ import { useEffect, useState } from "react";
 import { Button, Checkbox, Glass, Input, SegmentedControl } from "glisse";
 import { buildImportedEntities, parseOpenSshConfig, type HostConfig, type PortForwardRule } from "@terminvox/core";
 import { useIsMobile } from "../hooks/useIsMobile";
-import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
+import { backend, isMixedContentBlocked, useTerminvoxStore } from "../store/useTerminvoxStore";
 import { TerminvoxLogo } from "./TerminvoxLogo";
 
 export function AuthOnboardingFlow() {
   const isMobile = useIsMobile();
   const gatewayOnline = useTerminvoxStore((s) => s.gatewayOnline);
+  const refreshGatewayHealth = useTerminvoxStore((s) => s.refreshGatewayHealth);
   const syncServerUrl = useTerminvoxStore((s) => s.syncServerUrl);
   const setSyncServerUrl = useTerminvoxStore((s) => s.setSyncServerUrl);
   const registerAccount = useTerminvoxStore((s) => s.registerAccount);
@@ -64,6 +65,10 @@ export function AuthOnboardingFlow() {
       setError("Введите email и пароль аккаунта.");
       return;
     }
+    if (authTab === "register" && password.length < 6) {
+      setError("Пароль должен содержать не менее 6 символов.");
+      return;
+    }
     setBusy(true);
     try {
       if (authTab === "register") {
@@ -76,7 +81,14 @@ export function AuthOnboardingFlow() {
       }
       setStep(2);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Не удалось выполнить вход.");
+      const msg = err instanceof Error ? err.message : "Не удалось выполнить вход.";
+      if (/failed to fetch|networkerror|load failed|timed out|abort/i.test(msg)) {
+        setError(
+          `Не удалось подключиться к серверу ${syncServerUrl || "VoxSync"}. Проверьте URL, порт и доступность шлюза.`
+        );
+      } else {
+        setError(msg);
+      }
     } finally {
       setBusy(false);
     }
@@ -232,7 +244,14 @@ export function AuthOnboardingFlow() {
                     <label htmlFor="onb-srv" style={{ fontSize: 12, color: "var(--tvx-text-secondary)" }}>
                       Сервер VoxSync (Self-Hosted / Gateway)
                     </label>
-                    <Input id="onb-srv" size="sm" style={{ width: "100%" }} value={syncServerUrl} onValueChange={setSyncServerUrl} />
+                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                      <div style={{ flex: 1 }}>
+                        <Input id="onb-srv" size="sm" style={{ width: "100%" }} value={syncServerUrl} onValueChange={setSyncServerUrl} />
+                      </div>
+                      <Button size="sm" onClick={() => void refreshGatewayHealth()}>
+                        Проверить
+                      </Button>
+                    </div>
                   </div>
                 ) : (
                   <button
@@ -257,13 +276,7 @@ export function AuthOnboardingFlow() {
 
                 {!gatewayOnline && (() => {
                   const trimmedUrl = syncServerUrl.trim();
-                  const isMixedContentBlocked =
-                    typeof window !== "undefined" &&
-                    window.location.protocol === "https:" &&
-                    trimmedUrl.startsWith("http://") &&
-                    !trimmedUrl.includes("127.0.0.1") &&
-                    !trimmedUrl.includes("localhost");
-                  if (isMixedContentBlocked) {
+                  if (isMixedContentBlocked(trimmedUrl)) {
                     return (
                       <div
                         style={{
@@ -289,14 +302,14 @@ export function AuthOnboardingFlow() {
                   }
                   return (
                     <div style={{ fontSize: 12, color: "var(--tvx-warning)" }}>
-                      Шлюз {syncServerUrl} сейчас недоступен — для работы без сервера выберите локальный режим ниже.
+                      Шлюз {syncServerUrl} пока недоступен — нажмите «Войти» после запуска сервера, проверьте URL или выберите локальный режим ниже.
                     </div>
                   );
                 })()}
 
                 {error && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{error}</div>}
 
-                <Button type="submit" variant="filled" loading={busy} disabled={!gatewayOnline}>
+                <Button type="submit" variant="filled" loading={busy} disabled={busy}>
                   {authTab === "register" ? "Создать аккаунт и продолжить" : "Войти и продолжить"}
                 </Button>
               </form>

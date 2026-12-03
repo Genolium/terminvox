@@ -10,7 +10,7 @@ import {
   type HostConfig,
   type TerminalTheme,
 } from "@terminvox/core";
-import { DEFAULT_VOXAI_MODELS, formatLocalDateStamp, useTerminvoxStore, type SettingsTab } from "../store/useTerminvoxStore";
+import { DEFAULT_VOXAI_MODELS, formatLocalDateStamp, isMixedContentBlocked, useTerminvoxStore, type SettingsTab } from "../store/useTerminvoxStore";
 
 const auditDateFormatter = new Intl.DateTimeFormat("ru-RU", {
   year: "numeric",
@@ -41,6 +41,8 @@ export function SettingsAccountModal() {
   const syncNow = useTerminvoxStore((s) => s.syncNow);
   const syncStatus = useTerminvoxStore((s) => s.syncStatus);
   const gatewayOnline = useTerminvoxStore((s) => s.gatewayOnline);
+  const gatewayError = useTerminvoxStore((s) => s.gatewayError);
+  const refreshGatewayHealth = useTerminvoxStore((s) => s.refreshGatewayHealth);
 
   const masterKey = useTerminvoxStore((s) => s.masterKey);
   const initializeVaultWithPassword = useTerminvoxStore((s) => s.initializeVaultWithPassword);
@@ -65,6 +67,8 @@ export function SettingsAccountModal() {
   const [email, setEmail] = useState("");
   const [pass, setPass] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [checkingServer, setCheckingServer] = useState(false);
   const [busy, setBusy] = useState(false);
 
   // Security password form
@@ -96,18 +100,35 @@ export function SettingsAccountModal() {
   const handleAuth = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
+    setAuthError(null);
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail || !pass) {
+      setAuthError("Введите email и пароль аккаунта.");
+      return;
+    }
+    if (authMode === "register" && pass.length < 6) {
+      setAuthError("Пароль должен содержать не менее 6 символов.");
+      return;
+    }
     setBusy(true);
     try {
       if (authMode === "register") {
-        await registerAccount(email.trim(), pass);
+        await registerAccount(trimmedEmail, pass);
         setFeedback("Аккаунт создан и подключён.");
       } else {
-        await loginAccount(email.trim(), pass);
+        await loginAccount(trimmedEmail, pass);
         setFeedback("Вход выполнен.");
       }
       setPass("");
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "Ошибка входа");
+      const msg = err instanceof Error ? err.message : "Ошибка входа";
+      if (/failed to fetch|networkerror|load failed|timed out|abort/i.test(msg)) {
+        setAuthError(
+          `Не удалось подключиться к серверу ${syncServerUrl || "VoxSync"}. Проверьте адрес, порт и доступность шлюза.`
+        );
+      } else {
+        setAuthError(msg);
+      }
     } finally {
       setBusy(false);
     }
@@ -236,12 +257,7 @@ export function SettingsAccountModal() {
     }
   };
 
-  const isMixedContentBlocked =
-    typeof window !== "undefined" &&
-    window.location.protocol === "https:" &&
-    syncServerUrl.trim().startsWith("http://") &&
-    !syncServerUrl.includes("127.0.0.1") &&
-    !syncServerUrl.includes("localhost");
+  const mixedContentBlocked = isMixedContentBlocked(syncServerUrl);
 
   return (
     <Modal
@@ -279,8 +295,44 @@ export function SettingsAccountModal() {
               <label htmlFor="set-sync-url" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
                 URL сервера VoxSync (Cloud или Self-Hosted Docker)
               </label>
-              <Input id="set-sync-url" size="sm" value={syncServerUrl} onValueChange={setSyncServerUrl} />
-              {isMixedContentBlocked && (
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <div style={{ flex: 1 }}>
+                  <Input id="set-sync-url" size="sm" value={syncServerUrl} onValueChange={setSyncServerUrl} />
+                </div>
+                <Button
+                  size="sm"
+                  loading={checkingServer}
+                  disabled={checkingServer}
+                  onClick={async () => {
+                    setCheckingServer(true);
+                    try {
+                      await refreshGatewayHealth();
+                    } finally {
+                      setCheckingServer(false);
+                    }
+                  }}
+                >
+                  Проверить
+                </Button>
+              </div>
+              {!mixedContentBlocked && (
+                <div
+                  style={{
+                    fontSize: 11.5,
+                    color: gatewayOnline ? "var(--tvx-emerald)" : "var(--tvx-warning)",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                    marginTop: 2,
+                  }}
+                >
+                  <span>{gatewayOnline ? "● Шлюз онлайн и готов ко входу" : "● Шлюз пока недоступен"}</span>
+                  {!gatewayOnline && gatewayError && (
+                    <span style={{ color: "var(--tvx-muted)", fontFamily: "var(--tvx-mono)" }}>({gatewayError})</span>
+                  )}
+                </div>
+              )}
+              {mixedContentBlocked && (
                 <div
                   style={{
                     marginTop: 4,
@@ -375,7 +427,10 @@ export function SettingsAccountModal() {
                     size="sm"
                     style={{ "--lg-tab-width": "104px" } as React.CSSProperties}
                     value={authMode}
-                    onValueChange={(v) => setAuthMode(v as "login" | "register")}
+                    onValueChange={(v) => {
+                      setAuthMode(v as "login" | "register");
+                      setAuthError(null);
+                    }}
                     items={[
                       { value: "login", label: "Вход" },
                       { value: "register", label: "Регистрация" },
@@ -399,10 +454,11 @@ export function SettingsAccountModal() {
                     onValueChange={setPass}
                     placeholder="Пароль"
                   />
-                  <Button type="submit" size="sm" variant="filled" loading={busy} disabled={!gatewayOnline}>
+                  <Button type="submit" size="sm" variant="filled" loading={busy} disabled={busy}>
                     {authMode === "register" ? "Создать" : "Войти"}
                   </Button>
                 </div>
+                {authError && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{authError}</div>}
               </form>
             )}
 

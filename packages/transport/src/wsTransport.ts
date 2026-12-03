@@ -21,7 +21,29 @@ const AUTH_TOKEN_KEY = "terminvox_auth_token";
 const MAX_PENDING_WS_MESSAGES = 256;
 const HTTP_TIMEOUT_MS = 25_000;
 
+function isTauriRuntime(): boolean {
+  if (typeof window === "undefined") return false;
+  if ("__TAURI_INTERNALS__" in window) return true;
+  const proto = window.location?.protocol ?? "";
+  const host = (window.location?.hostname ?? "").toLowerCase();
+  return proto === "tauri:" || host === "tauri.localhost";
+}
+
+export function normalizeGatewayUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("Укажите URL шлюза");
+  }
+  const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ? trimmed : `http://${trimmed}`;
+  const parsed = new URL(withScheme);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("URL шлюза должен использовать протокол http:// или https://");
+  }
+  return parsed.toString().replace(/\/+$/, "");
+}
+
 function isMixedContentUrl(url: string): boolean {
+  if (isTauriRuntime()) return false;
   if (typeof window === "undefined" || window.location?.protocol !== "https:") return false;
   try {
     const parsed = new URL(url);
@@ -60,11 +82,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
   }
 
   setBaseUrl(url: string): void {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error("URL шлюза должен использовать протокол http:// или https://");
-    }
-    this.baseUrl = parsed.toString().replace(/\/+$/, "");
+    this.baseUrl = normalizeGatewayUrl(url);
     if (this.ws) {
       this.ws.close();
       this.ws = null;

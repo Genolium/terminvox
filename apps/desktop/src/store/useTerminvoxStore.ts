@@ -27,6 +27,8 @@ import {
 } from "@terminvox/core";
 import {
   createTransportBackend,
+  isTauriEnvironment,
+  normalizeGatewayUrl,
   type ActiveTunnelInfo,
   type AuditLogEntry,
   type AuthUser,
@@ -169,11 +171,17 @@ function clearSessionBuffer(sessionId: string): void {
 const MIXED_CONTENT_STATUS =
   "Блокировка Mixed Content: со страницы HTTPS браузер запрещает HTTP-шлюз. Откройте напрямую сам сервер или настройте HTTPS.";
 
-function isMixedContentBlocked(url: string, err?: unknown): boolean {
+export function isMixedContentBlocked(url: string, err?: unknown): boolean {
+  if (isTauriEnvironment()) return false;
+  if (typeof window !== "undefined") {
+    const proto = window.location?.protocol ?? "";
+    const host = (window.location?.hostname ?? "").toLowerCase();
+    if (proto === "tauri:" || host === "tauri.localhost") return false;
+  }
   if ((err as { code?: string } | null)?.code === "MIXED_CONTENT") return true;
   if (typeof window === "undefined" || window.location.protocol !== "https:") return false;
   try {
-    const parsed = new URL(url.trim());
+    const parsed = new URL(normalizeGatewayUrl(url));
     if (parsed.protocol !== "http:" && parsed.protocol !== "ws:") return false;
     const host = parsed.hostname.toLowerCase();
     return host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]";
@@ -368,6 +376,7 @@ export interface TerminvoxState {
   authDevices: DeviceSessionInfo[];
   auditLogs: AuditLogEntry[];
   gatewayOnline: boolean;
+  gatewayError: string | null;
   gatewayPlatform: string;
 
   section: AppSection;
@@ -706,6 +715,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     authDevices: [],
     auditLogs: [],
     gatewayOnline: false,
+    gatewayError: null,
     gatewayPlatform: "windows",
 
     section: "hosts",
@@ -758,7 +768,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
 
         try {
           const health = await backend.health();
-          set({ gatewayOnline: health.ok, gatewayPlatform: health.platform });
+          set({ gatewayOnline: health.ok, gatewayError: null, gatewayPlatform: health.platform });
 
           let loggedUser: AuthUser | null = null;
           let devices: DeviceSessionInfo[] = [];
@@ -832,8 +842,10 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
             }
           }
           const isMixedContent = isMixedContentBlocked(backend.getBaseUrl(), err);
+          const msg = err instanceof Error ? err.message : "Шлюз недоступен";
           set({
             gatewayOnline: false,
+            gatewayError: isMixedContent ? MIXED_CONTENT_STATUS : msg,
             snapshot: nextSnap,
             lifecycle: done ? "ready" : "onboarding",
             section: "hosts",
@@ -846,12 +858,27 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
 
     refreshGatewayHealth: async () => {
       try {
+        const trimmed = get().syncServerUrl.trim();
+        if (trimmed) {
+          try {
+            const normalized = normalizeGatewayUrl(trimmed);
+            if (normalized !== backend.getBaseUrl()) {
+              backend.setBaseUrl(normalized);
+              localStorage.setItem("terminvox_gateway_url", normalized);
+            }
+          } catch {
+            // Keep current backend URL if input is still incomplete
+          }
+        }
         const health = await backend.health();
-        set({ gatewayOnline: health.ok, gatewayPlatform: health.platform });
+        set({ gatewayOnline: health.ok, gatewayError: null, gatewayPlatform: health.platform });
       } catch (err) {
+        const mixed = isMixedContentBlocked(backend.getBaseUrl(), err);
+        const msg = err instanceof Error ? err.message : "Шлюз недоступен";
         set({
           gatewayOnline: false,
-          ...(isMixedContentBlocked(backend.getBaseUrl(), err) ? { syncStatus: MIXED_CONTENT_STATUS } : {}),
+          gatewayError: mixed ? MIXED_CONTENT_STATUS : msg,
+          ...(mixed ? { syncStatus: MIXED_CONTENT_STATUS } : {}),
         });
       }
     },
@@ -879,6 +906,16 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     registerAccount: async (email, password, displayName) => {
+      const targetUrl = get().syncServerUrl.trim();
+      if (targetUrl) {
+        const normalized = normalizeGatewayUrl(targetUrl);
+        backend.setBaseUrl(normalized);
+        try {
+          localStorage.setItem("terminvox_gateway_url", normalized);
+        } catch {
+          // Ignore storage quota errors
+        }
+      }
       const res = await backend.authRegister({
         email,
         password,
@@ -889,6 +926,8 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       set({
         authUser: res.user,
         accountMode: "cloud",
+        gatewayOnline: true,
+        gatewayError: null,
         syncRevision: loadSavedSyncRevision(res.user.id),
         syncStatus: `Аккаунт ${res.user.email} подключён`,
       });
@@ -911,6 +950,16 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     loginAccount: async (email, password) => {
+      const targetUrl = get().syncServerUrl.trim();
+      if (targetUrl) {
+        const normalized = normalizeGatewayUrl(targetUrl);
+        backend.setBaseUrl(normalized);
+        try {
+          localStorage.setItem("terminvox_gateway_url", normalized);
+        } catch {
+          // Ignore storage quota errors
+        }
+      }
       const res = await backend.authLogin({
         email,
         password,
@@ -920,6 +969,8 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       set({
         authUser: res.user,
         accountMode: "cloud",
+        gatewayOnline: true,
+        gatewayError: null,
         syncRevision: loadSavedSyncRevision(res.user.id),
         syncStatus: `Вход выполнен: ${res.user.email}`,
       });
@@ -1782,8 +1833,9 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const trimmed = url.trim();
       if (!trimmed) return;
       try {
-        backend.setBaseUrl(trimmed);
-        localStorage.setItem("terminvox_gateway_url", backend.getBaseUrl());
+        const normalized = normalizeGatewayUrl(trimmed);
+        backend.setBaseUrl(normalized);
+        localStorage.setItem("terminvox_gateway_url", normalized);
         if (healthCheckTimer) clearTimeout(healthCheckTimer);
         healthCheckTimer = setTimeout(() => {
           healthCheckTimer = null;

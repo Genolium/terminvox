@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { WsBridgeTransport } from "../dist/index.js";
+import { WsBridgeTransport, normalizeGatewayUrl } from "../dist/index.js";
 
 function withGlobals(overrides, fn) {
   const prevWindow = globalThis.window;
@@ -153,4 +153,39 @@ test("WsBridgeTransport handles non-JSON HTML 502 proxy errors cleanly instead o
       );
     }
   );
+});
+
+test("WsBridgeTransport allows http://<VPS> from Tauri WebView (https://tauri.localhost / __TAURI_INTERNALS__)", async () => {
+  let fetchCalled = 0;
+
+  await withGlobals(
+    {
+      window: {
+        __TAURI_INTERNALS__: {},
+        location: { protocol: "https:", hostname: "tauri.localhost" },
+      },
+      fetch: async (url) => {
+        fetchCalled += 1;
+        assert.equal(url, "http://5.42.220.14:47821/api/health");
+        return new Response(JSON.stringify({ ok: true, version: "2.3.1", platform: "linux", cwd: "/" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    },
+    async () => {
+      const transport = new WsBridgeTransport("http://5.42.220.14:47821", null);
+      const h = await transport.health();
+      assert.equal(h.ok, true);
+      assert.equal(fetchCalled, 1);
+    }
+  );
+});
+
+test("normalizeGatewayUrl normalizes bare host:port and rejects non-HTTP schemes", () => {
+  assert.equal(normalizeGatewayUrl("5.42.220.14:47821/"), "http://5.42.220.14:47821");
+  assert.equal(normalizeGatewayUrl("  https://vox.example.com/  "), "https://vox.example.com");
+  assert.throws(() => normalizeGatewayUrl("javascript:alert(1)"));
+  assert.throws(() => normalizeGatewayUrl("ftp://5.42.220.14"));
+  assert.throws(() => normalizeGatewayUrl("   "));
 });
