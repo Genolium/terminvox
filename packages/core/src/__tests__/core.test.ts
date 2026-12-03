@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  TERMIUS_THEMES,
+  TERMINVOX_THEMES,
   compareHlc,
   decryptPayload,
   deriveMasterKey,
@@ -158,14 +158,18 @@ describe("@terminvox/core", () => {
     expect(effective.inheritedFrom.themeId).toBe("host");
   });
 
-  it("ships 54 valid Termius+Terminvox themes and parses .itermcolors XML", () => {
-    expect(TERMIUS_THEMES.length).toBeGreaterThanOrEqual(48);
+  it("ships 60 valid Terminvox themes and parses .itermcolors XML", () => {
+    expect(TERMINVOX_THEMES.length).toBeGreaterThanOrEqual(48);
     const hexRe = /^#[0-9A-Fa-f]{6}$/;
-    for (const theme of TERMIUS_THEMES) {
+    for (const theme of TERMINVOX_THEMES) {
       expect(theme.background).toMatch(hexRe);
       expect(theme.foreground).toMatch(hexRe);
       expect(theme.brightCyan).toMatch(hexRe);
+      expect(theme.id.toLowerCase()).not.toContain("termius");
+      expect(theme.name.toLowerCase()).not.toContain("termius");
     }
+    expect(getThemeById("terminvox-dark").name).toBe("Terminvox Dark");
+    expect(getThemeById("terminvox-light").name).toBe("Terminvox Light");
     expect(getThemeById("dracula").name).toBe("Dracula");
     expect(getThemeById("cyberpunk-scarlet").isDark).toBe(true);
 
@@ -351,7 +355,7 @@ Host v6-node
     expect(VaultSnapshotSchema.parse(validSnap).version).toBe(1);
 
     // 6. All 60 built-in themes pass schema and new specialty themes avoid literal game titles
-    expect(TERMIUS_THEMES.length).toBeGreaterThanOrEqual(60);
+    expect(TERMINVOX_THEMES.length).toBeGreaterThanOrEqual(60);
     const expectedSpecialtyIds = [
       "liberty-overcast",
       "vinewood-sunburst",

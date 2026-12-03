@@ -26,8 +26,8 @@
 | **Утечка удалённых записей** | `vault/inheritance.ts` | Удалённые `IdentityRecord`/`SshKeyRecord` (`deleted: true`) продолжали наследоваться хостами | Явная фильтрация `!raw.deleted` при разрешении `identity` и `key` |
 | **Кодировка / Исключения** | `importers/sshConfig.ts` | `decodeURIComponent()` падал с `URIError`; `#` ломал кавычки; не парсился IPv6 `[host]:port` | `safeDecodeUriComponent()`, `stripUnquotedComment()`, `splitHostAndPort()` |
 | **Гонка RegExp** | `snippets/template.ts` | Мутабельный глобальный `RegExp` с флагом `/g` | Фабрика `createParamRegex()` для каждого вызова |
-| **Оптимизация рендера** | `themes/termiusThemes.ts` | Линейный `O(N)` перебор 60 тем в `getThemeById()` при каждом рендере | Добавлен `Map` (`TERMIUS_THEMES_MAP`) для поиска за `O(1)` |
-| **XSS / ReDoS** | `themes/termiusThemes.ts` | Неограниченный `.itermcolors` XML и слабая проверка цветов | Лимит `512 КБ`, ограниченные квантификаторы, `sanitizeHexColor()` |
+| **Оптимизация рендера** | `themes/terminvoxThemes.ts` | Линейный `O(N)` перебор 60 тем в `getThemeById()` при каждом рендере | Добавлен `Map` (`TERMINVOX_THEMES_MAP`) для поиска за `O(1)` |
+| **XSS / ReDoS** | `themes/terminvoxThemes.ts` | Неограниченный `.itermcolors` XML и слабая проверка цветов | Лимит `512 КБ`, ограниченные квантификаторы, `sanitizeHexColor()` |
 
 ---
 

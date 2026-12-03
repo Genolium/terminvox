@@ -6,7 +6,7 @@ import {
   parseQuickConnect,
   renderSnippet,
   resolveEffectiveHostConfig,
-  TERMIUS_THEMES,
+  TERMINVOX_THEMES,
   buildImportedEntities,
 } from "@terminvox/core";
 import { useIsMobile } from "../hooks/useIsMobile";
@@ -89,7 +89,7 @@ export function CommandPalette() {
   const filteredThemes = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return [];
-    return TERMIUS_THEMES.filter((t) => t.name.toLowerCase().includes(q) || t.id.toLowerCase().includes(q)).slice(0, 3);
+    return TERMINVOX_THEMES.filter((t) => t.name.toLowerCase().includes(q) || t.id.toLowerCase().includes(q)).slice(0, 3);
   }, [query]);
 
   const filteredHistory = useMemo(() => {

@@ -50,10 +50,10 @@ const THEME_DEFS: ThemeTuple[] = [
   ["terminvox-aether", "Terminvox Aether", "core", true, "#0B0C0E", "#E4E4E7", "#34D399", "#27303F",
     ["#18181B", "#F87171", "#34D399", "#FBBF24", "#60A5FA", "#C084FC", "#38BDF8", "#E4E4E7"],
     ["#52525B", "#FCA5A5", "#6EE7B7", "#FDE68A", "#93C5FD", "#D8B4FE", "#7DD3FC", "#FAFAFA"]],
-  ["termius-dark", "Termius Dark", "core", true, "#141724", "#DCE2F0", "#00D68F", "#2B324A",
+  ["terminvox-dark", "Terminvox Dark", "core", true, "#141724", "#DCE2F0", "#00D68F", "#2B324A",
     ["#1F2437", "#FF5C5C", "#00D68F", "#FFB84D", "#4D8BFF", "#B066FF", "#2DE2E6", "#DCE2F0"],
     ["#4E587A", "#FF8080", "#33E6A8", "#FFCC70", "#73A4FF", "#C48AFF", "#66ECEF", "#FFFFFF"]],
-  ["termius-light", "Termius Light", "core", false, "#F7F8FA", "#1C212E", "#009E6B", "#D9E2F3",
+  ["terminvox-light", "Terminvox Light", "core", false, "#F7F8FA", "#1C212E", "#009E6B", "#D9E2F3",
     ["#2B3242", "#D92B2B", "#00875A", "#B86E00", "#1E66F5", "#8839EF", "#008B94", "#6B7280"],
     ["#4B5563", "#EF4444", "#10B981", "#D97706", "#3B82F6", "#A855F7", "#06B6D4", "#111827"]],
   ["classic-dark", "Classic Dark", "core", true, "#111111", "#E5E5E5", "#FFFFFF", "#333333",
@@ -192,7 +192,7 @@ const THEME_DEFS: ThemeTuple[] = [
     ["#040804", "#008F11", "#00FF41", "#66FF88", "#00CC33", "#00AA2B", "#39FF14", "#B8FFC9"],
     ["#1A4D1E", "#00B317", "#39FF14", "#88FF99", "#00FF41", "#22DD44", "#66FF88", "#E6FFEE"]],
 
-  // Specialty & Seasonal Termius Themes (8)
+  // Specialty & Seasonal Terminvox Themes (14)
   ["cyberpunk", "Cyberpunk", "specialty", true, "#14081A", "#00F0FF", "#FF2A6D", "#391347",
     ["#1F1229", "#FF2A6D", "#05D9E8", "#F9C80E", "#7B2CBF", "#FF00A0", "#00F0FF", "#E2D4F0"],
     ["#533A6B", "#FF5E91", "#65F3FF", "#FFE14D", "#9D4EDD", "#FF66C4", "#80F7FF", "#FFFFFF"]],
@@ -237,18 +237,18 @@ const THEME_DEFS: ThemeTuple[] = [
     ["#666670", "#FF3355", "#7AEBA9", "#FFD633", "#6AA7FF", "#ED64AC", "#68E3F0", "#FFFFFF"]],
 ];
 
-export const TERMIUS_THEMES: TerminalTheme[] = THEME_DEFS.map(makeTheme);
+export const TERMINVOX_THEMES: TerminalTheme[] = THEME_DEFS.map(makeTheme);
 
-const TERMIUS_THEMES_MAP = new Map<string, TerminalTheme>(TERMIUS_THEMES.map((t) => [t.id, t]));
+const TERMINVOX_THEMES_MAP = new Map<string, TerminalTheme>(TERMINVOX_THEMES.map((t) => [t.id, t]));
 
 export function getThemeById(id: string | undefined, customThemes: TerminalTheme[] = []): TerminalTheme {
   if (id) {
     const custom = customThemes.find((t) => t.id === id);
     if (custom) return custom;
-    const builtin = TERMIUS_THEMES_MAP.get(id);
+    const builtin = TERMINVOX_THEMES_MAP.get(id);
     if (builtin) return builtin;
   }
-  return TERMIUS_THEMES[0];
+  return TERMINVOX_THEMES[0];
 }
 
 function rgbFloatToHex(r: number, g: number, b: number): string {

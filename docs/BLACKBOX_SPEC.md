@@ -1,4 +1,4 @@
-# Terminvox (Терминвокс) — Полная Black-Box спецификация (Termius 100%+)
+# Terminvox (Терминвокс) — Полная Black-Box спецификация (Full Feature Specification)
 
 Документ описывает внешнее поведение, структуры данных, протоколы и пользовательские сценарии кроссплатформенного SSH/SFTP-клиента **Terminvox**, спроектированного методом «чёрного ящика» (Clean-Room Engineering).
 
@@ -14,7 +14,7 @@
 - **Иерархия групп и каскадное наследование (Group Inheritance):** произвольная вложенность папок; параметры уровня группы (`Identity`, `SSH Key`, `Proxy`, `Jump Host`, `Terminal Theme`, `Env Vars`, `Startup Snippet`) автоматически наследуются дочерними группами и хостами с пометкой источника (`Inherited from <Group>`) и точечным переопределением.
 - **Карточка хоста:** `Label`, `Address` (IPv4/IPv6/FQDN), `Port`, `Protocol` (`SSH`, `Mosh`, `Telnet`, `Serial`, `Local`), `Group`, `Tags`, `Markdown Notes`, `Environment` (`prod` / `staging` / `dev`), автодетект ОС при первом входе (`Ubuntu`, `Debian`, `Alpine`, `Arch`, `RHEL`, `FreeBSD`, `macOS`, `Windows`, `Docker`, `MikroTik`, `Cisco`).
 - **Навигация:** глобальная палитра `Cmd/Ctrl + K` (fuzzy-поиск по хостам, тегам, сниппетам, открытым вкладкам и командам), строка **Quick Connect** с парсингом `ssh user@host -p 2222 -i key`, режимы `Grid / List / Tree`, мультивыбор для массовых действий и `Recents / History`.
-- **Импорт и Экспорт:** `~/.ssh/config` (включая `ProxyJump`, `IdentityFile`, `LocalForward` + режим авто-отслеживания), `Termius JSON/CSV`, `PuTTY (.reg)`, `MobaXterm`, `SecureCRT`, `FileZilla`, `WinSCP`.
+- **Импорт и Экспорт:** `~/.ssh/config` (включая `ProxyJump`, `IdentityFile`, `LocalForward` + режим авто-отслеживания), `JSON/CSV`, `PuTTY (.reg)`, `MobaXterm`, `SecureCRT`, `FileZilla`, `WinSCP`.
 
 ## Модуль 2. Сетевое ядро и Протоколы
 - **SSHv2:** KEX (`mlkem768x25519-sha256`, `curve25519-sha256`, `ecdh-sha2-nistp*`, `diffie-hellman-group14/16/18`), шифры (`chacha20-poly1305`, `aes256-gcm`, `aes256-ctr`), MAC (`hmac-sha2-256/512-etm`).
@@ -34,11 +34,11 @@
 
 ## Модуль 4. Коллекция из 48 цветовых тем + Theme Studio
 Глобальное или индивидуальное (на хост/группу) переключение с live-preview:
-- **Core:** `Terminvox Aether`, `Termius Dark`, `Termius Light`, `Classic Dark`, `Classic Light`, `Pro`, `Novel`, `Ocean`, `Homebrew`, `Grass`, `Man Page`, `Red Sands`, `Silver Aerogel`.
+- **Core:** `Terminvox Aether`, `Terminvox Dark`, `Terminvox Light`, `Classic Dark`, `Classic Light`, `Pro`, `Novel`, `Ocean`, `Homebrew`, `Grass`, `Man Page`, `Red Sands`, `Silver Aerogel`.
 - **Dev Classics:** `Dracula`, `Nord Dark`, `Nord Light`, `Monokai`, `Solarized Dark`, `Solarized Light`, `Gruvbox Dark`, `Gruvbox Light`, `One Dark`, `One Light`, `Material Dark`, `Material Light`.
 - **Modern:** `Catppuccin Mocha`, `Catppuccin Macchiato`, `Catppuccin Frappé`, `Catppuccin Latte`, `Ayu Dark`, `Ayu Mirage`, `Ayu Light`, `Flexoki Dark`, `Flexoki Light`, `Tokyo Night`, `Tokyo Night Storm`, `Rosé Pine`, `Kanagawa`, `Everforest Dark`.
 - **Retro:** `Tomorrow Night`, `Tomorrow`, `Twilight`, `Zenburn`, `Cobalt2`, `Ubuntu`, `Matrix`.
-- **Specialty Termius:** `Cyberpunk`, `Cyberpunk Scarlet`, `Manhattan`, `Plastic World`, `Diwali`, `Movember`, `Halloween`, `Dia De Muertos`.
+- **Specialty Terminvox:** `Cyberpunk`, `Cyberpunk Scarlet`, `Manhattan`, `Plastic World`, `Diwali`, `Movember`, `Halloween`, `Dia De Muertos`.
 - **Theme Studio:** визуальный редактор 16 ANSI цветов + импорт/экспорт `.itermcolors`, Windows Terminal JSON и TOML.
 
 ## Модуль 5. Встроенный SFTP-клиент и Редактор кода (`VoxTransfer`)

@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Button, Input, Modal, SearchField, Select } from "glisse";
-import { resolveEffectiveHostConfig, TERMIUS_THEMES, type EnvironmentKind, type HostGroup } from "@terminvox/core";
+import { resolveEffectiveHostConfig, TERMINVOX_THEMES, type EnvironmentKind, type HostGroup } from "@terminvox/core";
 import { useIsMobile } from "../hooks/useIsMobile";
 import { useTerminvoxStore } from "../store/useTerminvoxStore";
 
@@ -610,7 +610,7 @@ export function HostsVaultView() {
               onValueChange={setGrpThemeId}
               items={[
                 { value: "", label: "Глобальная тема" },
-                ...TERMIUS_THEMES.map((t) => ({ value: t.id, label: t.name })),
+                ...TERMINVOX_THEMES.map((t) => ({ value: t.id, label: t.name })),
               ]}
             />
           </div>

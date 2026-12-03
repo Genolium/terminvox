@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Button, Input, Modal, Select, Switch } from "glisse";
-import { buildImportedEntities, parseOpenSshConfig, parsePuttyReg, TERMIUS_THEMES, type EnvironmentKind } from "@terminvox/core";
+import { buildImportedEntities, parseOpenSshConfig, parsePuttyReg, TERMINVOX_THEMES, type EnvironmentKind } from "@terminvox/core";
 import { useTerminvoxStore } from "../store/useTerminvoxStore";
 
 export function HostEditorModal() {
@@ -255,7 +255,7 @@ export function HostEditorModal() {
               onValueChange={setThemeId}
               items={[
                 { value: "", label: "Наследовать / Глобальная" },
-                ...TERMIUS_THEMES.map((t) => ({ value: t.id, label: t.name })),
+                ...TERMINVOX_THEMES.map((t) => ({ value: t.id, label: t.name })),
               ]}
             />
           </div>

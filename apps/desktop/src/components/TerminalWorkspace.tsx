@@ -6,7 +6,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Button, Checkbox, Dialog, Glass, Input, Modal, Select } from "glisse";
 import { FolderOpen, History, X } from "lucide-react";
-import { renderSnippet, TERMIUS_THEMES, getThemeById } from "@terminvox/core";
+import { renderSnippet, TERMINVOX_THEMES, getThemeById } from "@terminvox/core";
 import type { VoxPulseMetrics } from "@terminvox/transport";
 import { useIsMobile } from "../hooks/useIsMobile";
 import {
@@ -307,7 +307,7 @@ function TerminalPane({
 
   const theme = useMemo(() => getThemeById(session.themeId, customThemes), [session.themeId, customThemes]);
   const themeItems = useMemo(
-    () => [...TERMIUS_THEMES, ...customThemes].map((t) => ({ value: t.id, label: t.name })),
+    () => [...TERMINVOX_THEMES, ...customThemes].map((t) => ({ value: t.id, label: t.name })),
     [customThemes]
   );
   const isFocused = activePaneId === paneId;

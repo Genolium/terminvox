@@ -5,7 +5,7 @@ import {
   parseItermColorsXml,
   parseSafeJson,
   randomUuid,
-  TERMIUS_THEMES,
+  TERMINVOX_THEMES,
   VaultSnapshotSchema,
   type HostConfig,
   type TerminalTheme,
@@ -81,7 +81,7 @@ export function SettingsAccountModal() {
   const [cloudMsg, setCloudMsg] = useState<string | null>(null);
 
   const allThemes: TerminalTheme[] = useMemo(
-    () => [...snapshot.customThemes, ...TERMIUS_THEMES],
+    () => [...snapshot.customThemes, ...TERMINVOX_THEMES],
     [snapshot.customThemes]
   );
 

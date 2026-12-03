@@ -33,8 +33,8 @@
 - **`sync/crdt.ts`**:
   - `parseHlc()`, `compareHlc()`, `tickHlc()` — Hybrid Logical Clock с ограничением дрейфа часов в будущее (`MAX_FUTURE_DRIFT_MS = 5 мин`) и нормализацией некорректных значений.
   - `mergeVaultSnapshots()` — детерминированное LWW-слияние записей, пользовательских тем и дедуплицированной истории команд (`commandHistory`, до 300 записей).
-- **`themes/termiusThemes.ts`**:
-  - `TERMIUS_THEMES` (60 встроенных тем) и `TERMIUS_THEMES_MAP` для поиска по ID за `O(1)`, плюс парсер `.itermcolors` XML (`parseItermColorsXml`, лимит 512 КБ).
+- **`themes/terminvoxThemes.ts`**:
+  - `TERMINVOX_THEMES` (60 встроенных тем) и `TERMINVOX_THEMES_MAP` для поиска по ID за `O(1)`, плюс парсер `.itermcolors` XML (`parseItermColorsXml`, лимит 512 КБ).
 - **`importers/sshConfig.ts`** и **`snippets/template.ts`**:
   - Парсинг `~/.ssh/config`, PuTTY `.reg`, quick-connect строк с IPv6 и безопасным `safeDecodeUriComponent`, а также безсостояний экстрактор/рендерер параметров `{{var=default}}` (`extractSnippetParams`, `renderSnippet`).
 
