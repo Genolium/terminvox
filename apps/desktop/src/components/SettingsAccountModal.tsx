@@ -18,12 +18,7 @@ import {
 import { normalizeGatewayUrl } from "@terminvox/transport";
 import { DEFAULT_VOXAI_MODELS, formatLocalDateStamp, isMixedContentBlocked, useTerminvoxStore, type SettingsTab } from "../store/useTerminvoxStore";
 import { downloadTextFile } from "../utils/downloadBlob";
-
-function csvSafeCell(val: unknown): string {
-  const s = String(val ?? "");
-  const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
-  return `"${safe.replace(/"/g, '""')}"`;
-}
+import { csvSafeCell } from "../utils/textHelpers";
 
 function formatAuditTimestamp(ts: number): string {
   try {

@@ -4,6 +4,13 @@
 
 ---
 
+## `v2.8.1` — Cloud-Bastion SSH SSRF Guard, Pure Diff/CSV Tests & Expanded E2E Coverage
+
+- **SSH SSRF-защита бастионного шлюза (`server.ts`):** добавлена проверка `assertAllowedSshTarget()` + `isCloudMetadataOrUnspecifiedIp()` (DNS-резолв + проверка крайнего внешнего хопа `jumpHost` и прокси на loopback/metadata-адреса `127.0.0.0/8`, `169.254.0.0/16`, `0.0.0.0`, `::1`, `fe80:*`, `metadata.google.internal`) во всех 4 SSH-эндпоинтах (`/api/sessions/ssh`, `/api/tunnels/start`, `/api/keys/copy-id`, `/api/multiexec`).
+- **Модульные тесты & E2E (`textHelpers.ts`, `diffAndCsv.test.ts`, `integration.test.ts`, `e2e-playwright.mjs`):** вынесены и покрыты юнит-тестами чистые функции LCS diff (`buildDiffSummary`) и CSV-санитизации (`csvSafeCell`), добавлены интеграционные проверки 403 SSRF для 2-хопных JumpHost и расширен сценарий `npm run test:e2e` (выбор хостов/панель батч-действий, inline-переименование вкладки, поиск/фильтры журнала аудита).
+
+---
+
 ## `v2.8.0` — Multi-Hop JumpHost MitM Verification, Real-Time WS Sync, Audit Viewer, SFTP LCS Diff & Batch Hosts
 
 ### Безопасность, криптография и Backend (`@terminvox/transport`, `@terminvox/gateway`, `@terminvox/desktop`, Rust, CLI)

@@ -155,6 +155,9 @@ async function main() {
   if (await sortSel.isVisible()) {
     await sortSel.selectOption("name");
   }
+  await page.getByRole("checkbox", { name: "Выбрать e2e-zulu" }).first().click();
+  await page.getByText("Выбрано хостов: 1").waitFor({ state: "visible", timeout: 5000 });
+  await page.getByRole("button", { name: "Снять выбор" }).click();
 
   // 4. CommandPalette (Ctrl+K) focus, combobox role, ssh:// URL parsing & Escape close
   await page.keyboard.press("Control+k");
@@ -172,6 +175,13 @@ async function main() {
   await page.getByRole("button", { name: "Поиск" }).first().click();
   await page.getByRole("button", { name: "Сплит ⫿" }).first().click();
   await page.waitForFunction(() => document.querySelectorAll(".xterm").length >= 2, { timeout: 10000 });
+
+  // Double-click tab to inline-rename and verify updated title
+  await page.getByRole("tab").first().dblclick();
+  const renameInput = page.getByRole("textbox", { name: "Новое имя вкладки" });
+  await renameInput.fill("Prod Tab");
+  await renameInput.press("Enter");
+  await page.getByRole("tab", { name: "Prod Tab" }).waitFor({ state: "visible", timeout: 5000 });
 
   // Dispatch synthetic paste event with dangerous payload on first .xterm pane
   await page.evaluate(() => {
@@ -205,6 +215,9 @@ async function main() {
     throw new Error("Expected .tvx.json download, got " + dlName);
   }
   await page.getByText("Зашифрованная резервная копия (.tvx.json) сохранена.").waitFor({ state: "visible", timeout: 5000 });
+  await page.getByText("Аккаунт", { exact: true }).first().click();
+  await page.getByPlaceholder("Действие, цель или email...").waitFor({ state: "visible", timeout: 5000 });
+  await page.getByRole("button", { name: "SFTP", exact: true }).first().waitFor({ state: "visible", timeout: 5000 });
   await page.getByRole("button", { name: "Готово" }).click();
 
   // 7. Mobile viewport (390x844): zero horizontal overflow & touch target >= 40px

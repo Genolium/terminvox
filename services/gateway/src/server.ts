@@ -545,7 +545,7 @@ export async function createGatewayServer(dataDir?: string) {
           200,
           {
             ok: true,
-            version: "2.8.0",
+            version: "2.8.1",
             platform: process.platform,
             cwd: disableHostLocal ? "/" : os.homedir(),
             hostLocalDisabled: disableHostLocal,
@@ -683,6 +683,7 @@ export async function createGatewayServer(dataDir?: string) {
           throw new HttpError(400, "Укажите sessionId и адрес хоста");
         }
         assertSessionAccess(body.sessionId, scopeKey);
+        await assertAllowedSshTarget(body.host, disableHostLocal);
         if (!sessionOwners.has(body.sessionId) && countOwnedSessions(scopeKey) >= MAX_SESSIONS_PER_SCOPE) {
           throw new HttpError(429, `Превышен лимит одновременных терминальных сессий (${MAX_SESSIONS_PER_SCOPE})`);
         }
@@ -864,6 +865,7 @@ export async function createGatewayServer(dataDir?: string) {
           throw new HttpError(400, "Укажите rule.id и host.address для запуска туннеля");
         }
         assertTunnelAccess(b.rule.id, scopeKey);
+        await assertAllowedSshTarget(b.host, disableHostLocal);
         if (!tunnelOwners.has(b.rule.id)) {
           let ownedTunnels = 0;
           for (const tOwner of tunnelOwners.values()) {
@@ -921,6 +923,7 @@ export async function createGatewayServer(dataDir?: string) {
         if (!isValidOpenSshPublicKey(b.publicKey)) {
           throw new HttpError(400, "Некорректный формат публичного OpenSSH-ключа");
         }
+        await assertAllowedSshTarget(b.host, disableHostLocal);
         await sshManager.copyPublicKey(b.host, b.publicKey);
         void syncStore
           .appendAudit(scopeKey, {
@@ -958,6 +961,9 @@ export async function createGatewayServer(dataDir?: string) {
         }
         if (b.targets.length > 50) {
           throw new HttpError(400, "Максимум 50 хостов за один запуск MultiExec");
+        }
+        for (const tgt of b.targets) {
+          await assertAllowedSshTarget(tgt.host, disableHostLocal);
         }
         const results = await sshManager.runMultiExec(b.targets, b.command);
         void syncStore
@@ -1292,6 +1298,60 @@ function isLoopbackHostOrIp(rawHost: string): boolean {
   if (/^127(?:\.\d{1,3}){3}$/.test(host)) return true;
   if (host.startsWith("::ffff:127.")) return true;
   return false;
+}
+
+function isCloudMetadataOrUnspecifiedIp(rawHost: string): boolean {
+  let host = rawHost.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  if (!host) return false;
+  if (host.startsWith("::ffff:")) host = host.slice(7);
+  return (
+    host === "0.0.0.0" ||
+    host === "::" ||
+    host === "fd00:ec2::254" ||
+    host === "metadata.google.internal" ||
+    host === "metadata.goog" ||
+    host === "100.100.100.200" ||
+    host.startsWith("169.254.") ||
+    /^fe[89ab][0-9a-f]:/i.test(host) ||
+    host.startsWith("fe80:")
+  );
+}
+
+async function assertAllowedSshTarget(host: SshConnectRequest["host"], disableHostLocal: boolean): Promise<void> {
+  if (!disableHostLocal) return;
+  let outer: { address: string } = host;
+  let curJump = host.jumpHost;
+  let depth = 0;
+  while (curJump && depth < 4) {
+    outer = curJump;
+    curJump = curJump.jumpHost;
+    depth += 1;
+  }
+
+  const checkAddress = async (rawAddr: string) => {
+    const clean = rawAddr.trim().replace(/^\[|\]$/g, "");
+    if (!clean) return;
+    if (isLoopbackHostOrIp(clean) || isCloudMetadataOrUnspecifiedIp(clean)) {
+      throw new HttpError(403, "Подключение к loopback и metadata-адресам шлюза отключено в облачном Bastion-режиме");
+    }
+    if (!net.isIP(clean)) {
+      try {
+        const resolved = await dns.lookup(clean, { all: true });
+        for (const entry of resolved) {
+          if (isLoopbackHostOrIp(entry.address) || isCloudMetadataOrUnspecifiedIp(entry.address)) {
+            throw new HttpError(403, "Целевой SSH-адрес разрешается в запрещённый loopback или metadata IP");
+          }
+        }
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
+      }
+    }
+  };
+
+  await checkAddress(outer.address);
+  if (host.proxy?.host && !host.jumpHost) {
+    await checkAddress(host.proxy.host);
+  }
 }
 
 function parseSafeAiJson(raw: string): { command: string; explanation: string; risk: "safe" | "modifies" | "destructive" } | null {

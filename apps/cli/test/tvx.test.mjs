@@ -67,7 +67,7 @@ test("tvx health, doctor, probe, tunnel stop, ai, and audit strip ANSI/guard dat
   const server = http.createServer((req, res) => {
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/api/health") {
-      res.end(JSON.stringify({ ok: true, version: "2.8.0", platform: "linux", cwd: "/" }));
+      res.end(JSON.stringify({ ok: true, version: "2.8.1", platform: "linux", cwd: "/" }));
       return;
     }
     if (req.url === "/api/audit") {

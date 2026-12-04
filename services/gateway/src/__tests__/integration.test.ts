@@ -964,6 +964,74 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
       expect(probeJson.results.find((r) => r.id === "loop-alt")?.reachable).toBe(false);
       expect(probeJson.results.find((r) => r.id === "loop-v6")?.reachable).toBe(false);
 
+      // Bastion mode rejects SSH, tunnel, ssh-copy-id & multiexec dialing loopback / cloud metadata (even on outer JumpHost)
+      const bastionSshLoop = await fetch(`${baseUrl}/api/sessions/ssh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${regData.token}` },
+        body: JSON.stringify({
+          sessionId: "bastion_ssrf_1",
+          host: { address: "127.0.0.1", port: sshPort, username: "ops" },
+        }),
+      });
+      expect(bastionSshLoop.status).toBe(403);
+
+      const bastionSshMeta = await fetch(`${baseUrl}/api/sessions/ssh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${regData.token}` },
+        body: JSON.stringify({
+          sessionId: "bastion_ssrf_2",
+          host: {
+            address: "203.0.113.10",
+            port: 22,
+            username: "ops",
+            jumpHost: { address: "127.0.0.2", port: 22, username: "bastion" },
+          },
+        }),
+      });
+      expect(bastionSshMeta.status).toBe(403);
+
+      const bastionTunnel = await fetch(`${baseUrl}/api/tunnels/start`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${regData.token}` },
+        body: JSON.stringify({
+          rule: {
+            id: "tun_ssrf",
+            vaultId: "v1",
+            hostId: "h1",
+            label: "ssrf",
+            direction: "local",
+            bindAddress: "127.0.0.1",
+            localPort: 19999,
+            targetHost: "127.0.0.1",
+            targetPort: 80,
+            updatedAt: 1,
+            hlc: "1:0:t",
+          },
+          host: { address: "169.254.169.254", port: 22, username: "ops" },
+        }),
+      });
+      expect(bastionTunnel.status).toBe(403);
+
+      const bastionCopyId = await fetch(`${baseUrl}/api/keys/copy-id`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${regData.token}` },
+        body: JSON.stringify({
+          host: { address: "127.0.0.1", port: sshPort, username: "ops" },
+          publicKey: clientKeys.publicKey,
+        }),
+      });
+      expect(bastionCopyId.status).toBe(403);
+
+      const bastionMultiExec = await fetch(`${baseUrl}/api/multiexec`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${regData.token}` },
+        body: JSON.stringify({
+          targets: [{ hostId: "h1", label: "loop", host: { address: "169.254.169.254", port: 22, username: "ops" } }],
+          command: "id",
+        }),
+      });
+      expect(bastionMultiExec.status).toBe(403);
+
       // Trusted rightmost XFF IP: spoofing different leftmost IPs still hits rate limit on rightmost 198.51.100.1
       for (let i = 0; i < 10; i += 1) {
         await fetch(`${baseUrl}/api/auth/login`, {

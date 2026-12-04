@@ -171,5 +171,6 @@
 - **Шлюз, Rust и аудит (`server.ts`, `lib.rs`, `SettingsAccountModal.tsx`)**:
   - `POST /api/audit` ограничен rate-limit `60/min`; на сервере фиксируются `sftp.delete`, `tunnel.start`, `key.copy_id`, `multiexec.run`; при закрытии сессии удаляются активные комнаты мультиплеера; сохраняется заголовок `Vary: Origin, Accept-Encoding` при gzip-сжатии статики.
   - Экспорт аудита `.csv` защищён от CSV formula injection (`=`, `+`, `-`, `@`); `read_local_ssh_config_bounded` проверяет обычный файл и лимит `2 MiB`.
-- **Верификация `v2.8.0`**:
-  - Юнит/интеграционные тесты: `packages/core` (`20`), `packages/transport` (`9`), `services/gateway` (`15`), `apps/desktop` (`19`), `apps/cli` (`7`) и Rust `cargo test` (`15`), а также `npm run test:e2e`, `npm run unslop` и `npm audit --omit=dev --audit-level=high`.
+- **Верификация `v2.8.0`–`v2.8.1`**:
+  - В `v2.8.1` добавлена SSRF-проверка `assertAllowedSshTarget()` крайнего внешнего SSH/JumpHost/Proxy-адреса (DNS + loopback + cloud metadata) во всех 4 SSH-эндпоинтах в режиме `TERMINVOX_DISABLE_HOST_LOCAL=1`.
+  - Юнит/интеграционные тесты: `packages/core` (`20`), `packages/transport` (`9`), `services/gateway` (`15`), `apps/desktop` (`24`), `apps/cli` (`7`) и Rust `cargo test` (`15`), а также расширенный прогон `npm run test:e2e`, `npm run unslop` и `npm audit --omit=dev --audit-level=high`.

@@ -7,7 +7,7 @@ import readline from "node:readline/promises";
 import { parseOpenSshConfig, parseQuickConnect, TERMINVOX_THEMES } from "@terminvox/core";
 import { WsBridgeTransport, normalizeGatewayUrl } from "@terminvox/transport";
 
-const CLI_VERSION = "2.8.0";
+const CLI_VERSION = "2.8.1";
 
 const rawArgs = process.argv.slice(2);
 const jsonMode = rawArgs.includes("--json");
