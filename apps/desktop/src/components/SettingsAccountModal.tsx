@@ -19,6 +19,12 @@ import { normalizeGatewayUrl } from "@terminvox/transport";
 import { DEFAULT_VOXAI_MODELS, formatLocalDateStamp, isMixedContentBlocked, useTerminvoxStore, type SettingsTab } from "../store/useTerminvoxStore";
 import { downloadTextFile } from "../utils/downloadBlob";
 
+function csvSafeCell(val: unknown): string {
+  const s = String(val ?? "");
+  const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
 function formatAuditTimestamp(ts: number): string {
   try {
     return new Intl.DateTimeFormat("ru-RU", {
@@ -118,6 +124,8 @@ export function SettingsAccountModal() {
   const [itermXml, setItermXml] = useState("");
 
   // Cloud JSON import
+  const [auditQuery, setAuditQuery] = useState("");
+  const [auditCategory, setAuditCategory] = useState<"all" | "auth" | "ssh" | "sftp" | "tunnel">("all");
   const [cloudJson, setCloudJson] = useState("");
   const [cloudMsg, setCloudMsg] = useState<{ text: string; isError: boolean } | null>(null);
 
@@ -642,35 +650,127 @@ export function SettingsAccountModal() {
               </form>
             )}
 
-            <div style={{ borderTop: "1px solid var(--tvx-border)", paddingTop: 10 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+            <div style={{ borderTop: "1px solid var(--tvx-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <span style={{ fontSize: 13, fontWeight: 600 }}>Журнал аудита подключений ({auditLogs.length})</span>
-                <Button size="sm" onClick={() => void refreshAuditLogs()}>
-                  Обновить
-                </Button>
-              </div>
-              {auditLogs.slice(0, 5).map((log) => (
-                <div
-                  key={log.id}
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    flexWrap: "wrap",
-                    fontSize: 12,
-                    padding: "3px 0",
-                    color: "var(--tvx-text-secondary)",
-                  }}
-                >
-                  <span>
-                    {log.action} · <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-accent)" }}>{log.target}</span>
-                  </span>
-                  <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)" }}>
-                    {formatAuditTimestamp(log.timestamp)}
-                  </span>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <Button
+                    size="sm"
+                    disabled={auditLogs.length === 0}
+                    onClick={() => {
+                      const header = ["Timestamp", "Actor", "Action", "Target"].map(csvSafeCell).join(",");
+                      const rows = auditLogs.map((l) =>
+                        [formatAuditTimestamp(l.timestamp), l.actorEmail, l.action, l.target].map(csvSafeCell).join(",")
+                      );
+                      downloadTextFile(`terminvox-audit-${formatLocalDateStamp()}.csv`, [header, ...rows].join("\n"));
+                    }}
+                  >
+                    Экспорт .csv
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={auditLogs.length === 0}
+                    onClick={() =>
+                      downloadTextFile(
+                        `terminvox-audit-${formatLocalDateStamp()}.json`,
+                        JSON.stringify(auditLogs, null, 2)
+                      )
+                    }
+                  >
+                    Экспорт .json
+                  </Button>
+                  <Button size="sm" onClick={() => void refreshAuditLogs()}>
+                    Обновить
+                  </Button>
                 </div>
-              ))}
-              {auditLogs.length === 0 && <div style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Событий пока нет.</div>}
+              </div>
+
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <div style={{ flex: "1 1 180px", minWidth: 0 }}>
+                  <SearchField
+                    aria-label="Поиск по журналу аудита"
+                    size="sm"
+                    value={auditQuery}
+                    onValueChange={setAuditQuery}
+                    placeholder="Действие, цель или email..."
+                  />
+                </div>
+                {(
+                  [
+                    { id: "all", label: "Все" },
+                    { id: "auth", label: "Auth" },
+                    { id: "ssh", label: "SSH" },
+                    { id: "sftp", label: "SFTP" },
+                    { id: "tunnel", label: "Туннели" },
+                  ] as const
+                ).map((cat) => (
+                  <Button
+                    key={cat.id}
+                    size="sm"
+                    variant={auditCategory === cat.id ? "filled" : "glass"}
+                    onClick={() => setAuditCategory(cat.id)}
+                  >
+                    {cat.label}
+                  </Button>
+                ))}
+              </div>
+
+              <div
+                style={{
+                  maxHeight: 240,
+                  overflowY: "auto",
+                  border: "1px solid var(--tvx-border-soft)",
+                  borderRadius: 10,
+                  padding: "4px 10px",
+                  background: "var(--tvx-surface)",
+                }}
+              >
+                {(() => {
+                  const q = auditQuery.trim().toLowerCase();
+                  const filteredAudit = auditLogs.filter((log) => {
+                    const act = log.action.toLowerCase();
+                    if (auditCategory === "auth" && !act.startsWith("auth")) return false;
+                    if (auditCategory === "ssh" && !act.startsWith("ssh") && !act.startsWith("multiexec") && !act.startsWith("key")) return false;
+                    if (auditCategory === "sftp" && !act.startsWith("sftp")) return false;
+                    if (auditCategory === "tunnel" && !act.startsWith("tunnel")) return false;
+                    if (!q) return true;
+                    return (
+                      act.includes(q) ||
+                      log.target.toLowerCase().includes(q) ||
+                      log.actorEmail.toLowerCase().includes(q)
+                    );
+                  });
+                  if (filteredAudit.length === 0) {
+                    return <div style={{ fontSize: 12, color: "var(--tvx-muted)", padding: "8px 0" }}>Нет записей по фильтру.</div>;
+                  }
+                  return filteredAudit.map((log) => (
+                    <div
+                      key={log.id}
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                        fontSize: 12,
+                        padding: "5px 0",
+                        borderBottom: "1px solid var(--tvx-border-soft)",
+                        color: "var(--tvx-text-secondary)",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <span style={{ fontWeight: 600 }}>{log.action}</span>
+                        {" · "}
+                        <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-accent)" }}>{log.target}</span>
+                        <span style={{ color: "var(--tvx-muted)", marginLeft: 6 }}>({log.actorEmail})</span>
+                      </div>
+                      <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11, color: "var(--tvx-muted)" }}>
+                        {formatAuditTimestamp(log.timestamp)}
+                      </span>
+                    </div>
+                  ));
+                })()}
+              </div>
             </div>
           </div>
         )}

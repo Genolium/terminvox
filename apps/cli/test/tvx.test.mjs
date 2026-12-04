@@ -67,7 +67,7 @@ test("tvx health, doctor, probe, tunnel stop, ai, and audit strip ANSI/guard dat
   const server = http.createServer((req, res) => {
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/api/health") {
-      res.end(JSON.stringify({ ok: true, version: "2.7.0", platform: "linux", cwd: "/" }));
+      res.end(JSON.stringify({ ok: true, version: "2.8.0", platform: "linux", cwd: "/" }));
       return;
     }
     if (req.url === "/api/audit") {
@@ -239,6 +239,59 @@ test("tvx probe parser handles IPv6 bracketed and bare targets accurately and ke
 
     const badKg = await runTvx(["keygen", "--out"], env);
     assert.notEqual(badKg.code, 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("tvx --help works with invalid TERMINVOX_GATEWAY_URL, tvx revoke works, and tvx audit supports --limit & --action", async () => {
+  const helpBadEnv = await runTvx(["--help"], { TERMINVOX_GATEWAY_URL: "javascript:bad" });
+  assert.equal(helpBadEnv.code, 0);
+  assert.match(helpBadEnv.stdout, /revoke/);
+
+  const verBadEnv = await runTvx(["--version"], { TERMINVOX_GATEWAY_URL: "javascript:bad" });
+  assert.equal(verBadEnv.code, 0);
+
+  const revokedIds = [];
+  const server = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.url?.startsWith("/api/auth/sessions/") && req.method === "DELETE") {
+      revokedIds.push(decodeURIComponent(req.url.slice("/api/auth/sessions/".length)));
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.url === "/api/audit") {
+      res.end(
+        JSON.stringify({
+          logs: [
+            { id: "1", timestamp: 1700000003000, actorEmail: "a@b.io", action: "ssh.open", target: "srv1" },
+            { id: "2", timestamp: 1700000002000, actorEmail: "a@b.io", action: "ssh.close", target: "srv2" },
+            { id: "3", timestamp: 1700000001000, actorEmail: "a@b.io", action: "sftp.delete", target: "/x" },
+          ],
+        })
+      );
+      return;
+    }
+    res.statusCode = 404;
+    res.end("{}");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "tvx-cli-c13-"));
+  const env = { HOME: tmpDir, USERPROFILE: tmpDir, TERMINVOX_GATEWAY_URL: `http://127.0.0.1:${port}` };
+
+  try {
+    const rev = await runTvx(["revoke", "sess_999", "--json"], env);
+    assert.equal(rev.code, 0);
+    assert.deepEqual(revokedIds, ["sess_999"]);
+    assert.equal(JSON.parse(rev.stdout).revoked, "sess_999");
+
+    const aud = await runTvx(["audit", "--limit", "1", "--action", "ssh.", "--json"], env);
+    assert.equal(aud.code, 0);
+    const logs = JSON.parse(aud.stdout);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].action, "ssh.open");
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await fs.rm(tmpDir, { recursive: true, force: true });

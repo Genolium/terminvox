@@ -524,7 +524,7 @@ export async function createGatewayServer(dataDir?: string) {
           if (compressible && /\bgzip\b/i.test(acceptEncoding)) {
             const gz = await gzipAsync(data);
             headers["Content-Encoding"] = "gzip";
-            headers["Vary"] = "Accept-Encoding";
+            headers["Vary"] = headers["Vary"] ? `${headers["Vary"]}, Accept-Encoding` : "Accept-Encoding";
             headers["Content-Length"] = String(gz.length);
             res.writeHead(200, headers);
             res.end(gz);
@@ -545,7 +545,7 @@ export async function createGatewayServer(dataDir?: string) {
           200,
           {
             ok: true,
-            version: "2.7.0",
+            version: "2.8.0",
             platform: process.platform,
             cwd: disableHostLocal ? "/" : os.homedir(),
             hostLocalDisabled: disableHostLocal,
@@ -661,6 +661,7 @@ export async function createGatewayServer(dataDir?: string) {
       }
 
       if (req.method === "POST" && pathname === "/api/audit") {
+        checkRouteRateLimit(`audit:${scopeKey}:${clientIp}`, 60);
         const b = await readJsonBody<{ action: string; target: string }>(req);
         const safeAction = stripAuditControls(b.action).slice(0, 64);
         const safeTarget = stripAuditControls(b.target).slice(0, 256);
@@ -732,6 +733,24 @@ export async function createGatewayServer(dataDir?: string) {
         const hadSsh = sshManager.close(id);
         localManager.close(id);
         sftpManager.invalidateSession(id);
+        const removedRoomIds = syncStore.removeRoomsForSession(id);
+        for (const rId of removedRoomIds) {
+          const subs = roomSubscribers.get(rId);
+          if (subs) {
+            for (const sub of subs) {
+              if (sub.readyState === WebSocket.OPEN) {
+                sub.send(
+                  JSON.stringify({
+                    type: "multiplayer-error",
+                    roomId: rId,
+                    message: "Трансляция завершена владельцем",
+                  })
+                );
+              }
+            }
+            roomSubscribers.delete(rId);
+          }
+        }
         if (hadSsh && closingEntry) {
           // Only remove ownership if a new session with the same ID hasn't been created since
           setTimeout(() => {
@@ -782,6 +801,13 @@ export async function createGatewayServer(dataDir?: string) {
         const b = await readJsonBody<{ sessionId: string; path: string; isDir: boolean }>(req);
         assertSessionAccess(b.sessionId, scopeKey, true);
         await sftpManager.delete(b.sessionId, b.path, b.isDir);
+        void syncStore
+          .appendAudit(scopeKey, {
+            actorEmail: authCtx?.user.email ?? "local-device",
+            action: "sftp.delete",
+            target: stripAuditControls(`${b.isDir ? "dir:" : "file:"}${b.path}`).slice(0, 256),
+          })
+          .catch(() => {});
         sendJson(res, 200, { ok: true }, origin);
         return;
       }
@@ -850,7 +876,15 @@ export async function createGatewayServer(dataDir?: string) {
         const hadPrev = tunnelOwners.has(b.rule.id);
         tunnelOwners.set(b.rule.id, scopeKey);
         try {
-          sendJson(res, 200, await tunnelManager.start(b.rule, b.host), origin);
+          const started = await tunnelManager.start(b.rule, b.host);
+          void syncStore
+            .appendAudit(scopeKey, {
+              actorEmail: authCtx?.user.email ?? "local-device",
+              action: "tunnel.start",
+              target: stripAuditControls(`${b.rule.direction} ${b.rule.localPort} -> ${b.host.address}`).slice(0, 256),
+            })
+            .catch(() => {});
+          sendJson(res, 200, started, origin);
         } catch (err) {
           if (!hadPrev) tunnelOwners.delete(b.rule.id);
           throw err;
@@ -888,6 +922,13 @@ export async function createGatewayServer(dataDir?: string) {
           throw new HttpError(400, "Некорректный формат публичного OpenSSH-ключа");
         }
         await sshManager.copyPublicKey(b.host, b.publicKey);
+        void syncStore
+          .appendAudit(scopeKey, {
+            actorEmail: authCtx?.user.email ?? "local-device",
+            action: "key.copy_id",
+            target: stripAuditControls(`${b.host.username}@${b.host.address}:${b.host.port}`).slice(0, 256),
+          })
+          .catch(() => {});
         sendJson(res, 200, { ok: true }, origin);
         return;
       }
@@ -918,7 +959,15 @@ export async function createGatewayServer(dataDir?: string) {
         if (b.targets.length > 50) {
           throw new HttpError(400, "Максимум 50 хостов за один запуск MultiExec");
         }
-        sendJson(res, 200, await sshManager.runMultiExec(b.targets, b.command), origin);
+        const results = await sshManager.runMultiExec(b.targets, b.command);
+        void syncStore
+          .appendAudit(scopeKey, {
+            actorEmail: authCtx?.user.email ?? "local-device",
+            action: "multiexec.run",
+            target: stripAuditControls(`${b.targets.length} hosts: ${b.command}`).slice(0, 256),
+          })
+          .catch(() => {});
+        sendJson(res, 200, results, origin);
         return;
       }
 

@@ -318,4 +318,133 @@ describe("Store workspace, session lifecycle, and buffer invariants", () => {
     storeMod.clearSessionScrollback("buf_sess");
     expect(storeMod.getSessionBuffer("buf_sess")).toBe("");
   });
+
+  it("buildSshHostConnectPayload resolves multi-hop JumpHost chains with MitM verification, cycle guard & deleted skip", () => {
+    const base = storeMod.createEmptySnapshot();
+    const mkHost = (id: string, address: string, jumpHostId?: string): HostConfig => ({
+      id,
+      vaultId: "vault_personal",
+      groupId: null,
+      label: id,
+      address,
+      port: 22,
+      protocol: "ssh",
+      environment: "dev",
+      tags: [],
+      notes: "",
+      username: "ops",
+      jumpHostId,
+      legacyKex: false,
+      agentForwarding: false,
+      keepAliveSec: 15,
+      updatedAt: 1,
+      hlc: "1:0:t",
+    });
+
+    const outer = mkHost("outer", "10.0.1.1");
+    const inner = mkHost("inner", "10.0.2.1", "outer");
+    const deletedHop = { ...mkHost("del", "10.0.3.1"), deleted: true };
+    const cycA = mkHost("cycA", "10.0.4.1", "cycB");
+    const cycB = mkHost("cycB", "10.0.4.2", "cycA");
+    const target = mkHost("target", "10.0.5.1", "inner");
+    const targetDeletedJump = mkHost("targetDel", "10.0.5.2", "del");
+
+    const snap = {
+      ...base,
+      hosts: [outer, inner, deletedHop, cycA, cycB, target, targetDeletedJump],
+      knownHosts: [
+        {
+          id: "kh_inner",
+          host: "10.0.2.1",
+          port: 22,
+          keyType: "ssh-ed25519",
+          fingerprintSha256: "SHA256:InnerPinned",
+          publicKeyBase64: "",
+          firstSeenAt: 1,
+          lastSeenAt: 1,
+          updatedAt: 1,
+          hlc: "1:0:t",
+        },
+      ],
+    };
+
+    const payload = storeMod.buildSshHostConnectPayload(snap, target, true);
+    expect(payload.jumpHost?.address).toBe("10.0.2.1");
+    expect(payload.jumpHost?.expectedFingerprintSha256).toBe("SHA256:InnerPinned");
+    expect(payload.jumpHost?.trustOnFirstUse).toBe(false);
+    expect(payload.jumpHost?.jumpHost?.address).toBe("10.0.1.1");
+    expect(payload.jumpHost?.jumpHost?.expectedFingerprintSha256).toBeUndefined();
+    expect(payload.jumpHost?.jumpHost?.trustOnFirstUse).toBe(true);
+
+    const skippedPayload = storeMod.buildSshHostConnectPayload(snap, targetDeletedJump, true);
+    expect(skippedPayload.jumpHost).toBeUndefined();
+
+    const cyclicPayload = storeMod.buildSshHostConnectPayload(snap, cycA, true);
+    expect(cyclicPayload.jumpHost?.address).toBe("10.0.4.2");
+    expect(cyclicPayload.jumpHost?.jumpHost).toBeUndefined();
+  });
+
+  it("handles ws-status disconnected, auth-error token wipe, sync-update, openQuickConnect profile, renameTab, duplicateSession & unreadTabIds", async () => {
+    expect(capturedEventCb).toBeTruthy();
+    storeMod.useTerminvoxStore.setState({
+      gatewayOnline: true,
+      authUser: { id: "u1", email: "ops@example.com", displayName: "Ops", createdAt: 1 },
+    });
+    const clearTokenSpy = vi.spyOn(storeMod.backend, "setAuthToken");
+
+    capturedEventCb?.({ type: "ws-status", status: "disconnected" });
+    expect(storeMod.useTerminvoxStore.getState().gatewayOnline).toBe(false);
+
+    vi.useFakeTimers();
+    try {
+      const pullSpy = vi.spyOn(storeMod.backend, "syncPull").mockResolvedValue({ envelopes: [], latestRevision: 5 });
+      storeMod.useTerminvoxStore.setState({
+        lifecycle: "ready",
+        gatewayOnline: true,
+        masterKey: new Uint8Array(32),
+        syncRevision: 1,
+        authUser: { id: "u1", email: "ops@example.com", displayName: "Ops", createdAt: 1 },
+      });
+      capturedEventCb?.({ type: "sync-update", vaultId: "vault_personal", revision: 5 });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(pullSpy).toHaveBeenCalled();
+      pullSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    capturedEventCb?.({ type: "auth-error", message: "Revoked" });
+    expect(clearTokenSpy).toHaveBeenCalledWith(null);
+    expect(storeMod.useTerminvoxStore.getState().authUser).toBeNull();
+
+    // openQuickConnect("wsl") must pass "wsl" instead of "auto"
+    const openLocalSpy = vi.spyOn(storeMod.useTerminvoxStore.getState(), "openLocalShell").mockResolvedValue("sess_wsl");
+    await storeMod.useTerminvoxStore.getState().openQuickConnect("wsl");
+    expect(openLocalSpy).toHaveBeenCalledWith("wsl");
+    openLocalSpy.mockRestore();
+
+    // Tab rename, background unread tracking, and duplicateSession
+    let seq = 0;
+    vi.spyOn(storeMod.backend, "openLocalShell").mockImplementation(async ({ sessionId }) => {
+      seq += 1;
+      return { sessionId, kind: "local", cwd: `/tmp/${seq}`, osHint: "linux" };
+    });
+    const firstSessId = await storeMod.useTerminvoxStore.getState().openLocalShell("bash");
+    const firstTabId = storeMod.useTerminvoxStore.getState().tabs[0].id;
+    storeMod.useTerminvoxStore.getState().renameTab(firstTabId, "  Prod Console  ");
+    expect(storeMod.useTerminvoxStore.getState().tabs[0].title).toBe("Prod Console");
+    storeMod.useTerminvoxStore.getState().renameTab(firstTabId, "   ");
+    expect(storeMod.useTerminvoxStore.getState().tabs[0].title).toBe("Prod Console");
+
+    // Duplicate opens a second tab (becomes active) while firstTabId goes to background
+    await storeMod.useTerminvoxStore.getState().duplicateSession(firstSessId);
+    expect(storeMod.useTerminvoxStore.getState().tabs).toHaveLength(2);
+    expect(storeMod.useTerminvoxStore.getState().activeTabId).not.toBe(firstTabId);
+
+    // Data event for background tab sets unreadTabIds; switching back clears it
+    capturedEventCb?.({ type: "data", sessionId: firstSessId, data: "bg output\r\n" });
+    expect(storeMod.useTerminvoxStore.getState().unreadTabIds).toContain(firstTabId);
+    storeMod.useTerminvoxStore.getState().setActiveTab(firstTabId);
+    expect(storeMod.useTerminvoxStore.getState().unreadTabIds).not.toContain(firstTabId);
+  });
 });

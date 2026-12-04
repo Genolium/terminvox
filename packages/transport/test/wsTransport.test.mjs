@@ -322,3 +322,61 @@ test("WsBridgeTransport still schedules reconnect when error fires before close"
     }
   );
 });
+
+test("WsBridgeTransport emits auth-error, stops reconnect storm on 4001/auth-error, and resumes after setAuthToken", async () => {
+  const sockets = [];
+  class RevokeMockWebSocket {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    static CLOSED = 3;
+    readyState = 0;
+    listeners = new Map();
+    constructor(url) {
+      this.url = url;
+      sockets.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, payload) {
+      for (const fn of [...(this.listeners.get(type) ?? [])]) fn(payload);
+    }
+    send() {}
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  await withGlobals(
+    {
+      window: { location: { protocol: "http:" } },
+      WebSocket: RevokeMockWebSocket,
+    },
+    async () => {
+      const transport = new WsBridgeTransport("http://127.0.0.1:47821", "revoked-token");
+      const events = [];
+      const off = transport.onEvent((ev) => events.push(ev));
+      try {
+        assert.equal(sockets.length, 1);
+        sockets[0].readyState = 1;
+        sockets[0].emit("open", {});
+        sockets[0].emit("message", { data: JSON.stringify({ type: "auth-error", message: "Token revoked" }) });
+        sockets[0].readyState = 3;
+        sockets[0].emit("close", { code: 4001 });
+
+        assert.equal(events.some((e) => e.type === "auth-error" && e.message === "Token revoked"), true);
+        await new Promise((r) => setTimeout(r, 800));
+        assert.equal(sockets.length, 1, "Must not reconnect in a loop after token revocation");
+
+        // Supplying a fresh token re-enables socket establishment
+        transport.setAuthToken("fresh-token");
+        transport.writeTerminal("s1", "pwd\r");
+        assert.equal(sockets.length, 2);
+      } finally {
+        off();
+        transport.dispose();
+      }
+    }
+  );
+});

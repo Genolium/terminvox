@@ -160,3 +160,16 @@
 - **Верификация `v2.7.0`**:
   - Юнит/интеграционные тесты: `packages/core` (`20`), `packages/transport` (`8`), `services/gateway` (`14`), `apps/desktop` (`17`), `apps/cli` (`6`) и Rust `cargo test` (`14`).
   - Воспроизводимый E2E-прогон `npm run test:e2e` (`scripts/e2e-playwright.mjs`) на `1440×900` и `390×844` с `0` ошибок консоли, а также `npm run unslop` и `npm audit --omit=dev --audit-level=high` (`0` уязвимостей).
+
+---
+
+## 8. Усиления четвертого этапа (`v2.8.0`)
+
+- **Защита многошагового JumpHost и WS-авторизации (`types.ts`, `wsTransport.ts`, `useTerminvoxStore.ts`)**:
+  - Устранена слепая доверчивость бастионным хостам в `buildSshHostConnectPayload()`: для каждого хопа (глубиной до 3, с пропуском `deleted` и защитой от циклов) принудительно передаётся `expectedFingerprintSha256` и `trustOnFirstUse: false` при наличии записи в `knownHosts`.
+  - В `WsBridgeTransport` устранена шторм-петля реконнекта при отзыве токена (`4001`/`4008`/`auth-error`), а клиентский стор немедленно затирает недействительный токен.
+- **Шлюз, Rust и аудит (`server.ts`, `lib.rs`, `SettingsAccountModal.tsx`)**:
+  - `POST /api/audit` ограничен rate-limit `60/min`; на сервере фиксируются `sftp.delete`, `tunnel.start`, `key.copy_id`, `multiexec.run`; при закрытии сессии удаляются активные комнаты мультиплеера; сохраняется заголовок `Vary: Origin, Accept-Encoding` при gzip-сжатии статики.
+  - Экспорт аудита `.csv` защищён от CSV formula injection (`=`, `+`, `-`, `@`); `read_local_ssh_config_bounded` проверяет обычный файл и лимит `2 MiB`.
+- **Верификация `v2.8.0`**:
+  - Юнит/интеграционные тесты: `packages/core` (`20`), `packages/transport` (`9`), `services/gateway` (`15`), `apps/desktop` (`19`), `apps/cli` (`7`) и Rust `cargo test` (`15`), а также `npm run test:e2e`, `npm run unslop` и `npm audit --omit=dev --audit-level=high`.

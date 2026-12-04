@@ -10,8 +10,8 @@ import {
   tickHlc,
   type SnippetRecord,
 } from "@terminvox/core";
-import type { MultiExecItemResult, SshConnectRequest } from "@terminvox/transport";
-import { backend, formatLocalDateStamp, getActiveTabSessionId, useTerminvoxStore } from "../store/useTerminvoxStore";
+import type { MultiExecItemResult } from "@terminvox/transport";
+import { backend, buildSshHostConnectPayload, formatLocalDateStamp, getActiveTabSessionId, useTerminvoxStore } from "../store/useTerminvoxStore";
 import { downloadTextFile } from "../utils/downloadBlob";
 
 export function SnippetsMultiExecView() {
@@ -132,52 +132,14 @@ export function SnippetsMultiExecView() {
     setRunning(true);
     try {
       const snap = useTerminvoxStore.getState().snapshot;
-      const groupsMap = new Map(snap.groups.map((g) => [g.id, g]));
-      const idsMap = new Map(snap.identities.map((i) => [i.id, i]));
-      const keysMap = new Map(snap.keys.map((k) => [k.id, k]));
-
-      const hostsById = new Map(snap.hosts.map((x) => [x.id, x]));
-
       const targets = hosts
         .filter((h) => activeSelectedIds.includes(h.id))
         .map((h) => {
-          const eff = resolveEffectiveHostConfig(h, groupsMap, idsMap, keysMap, snap.defaultThemeId);
           const known = knownByEndpoint.get(`${h.address}:${h.port}`);
-          let jumpHost: SshConnectRequest["host"]["jumpHost"] | undefined;
-          if (eff.jumpHostId) {
-            const jHost = hostsById.get(eff.jumpHostId);
-            if (jHost) {
-              const jEff = resolveEffectiveHostConfig(jHost, groupsMap, idsMap, keysMap, snap.defaultThemeId);
-              const jKnown = knownByEndpoint.get(`${jHost.address}:${jHost.port}`);
-              jumpHost = {
-                address: jHost.address,
-                port: jHost.port,
-                username: jEff.username,
-                password: jEff.password,
-                privateKeyPem: jEff.privateKeyPem,
-                passphrase: jEff.passphrase,
-                expectedFingerprintSha256: jKnown?.fingerprintSha256,
-                trustOnFirstUse: !jKnown,
-              };
-            }
-          }
           return {
             hostId: h.id,
             label: h.label,
-            host: {
-              address: h.address,
-              port: h.port,
-              username: eff.username,
-              password: eff.password,
-              privateKeyPem: eff.privateKeyPem,
-              passphrase: eff.passphrase,
-              expectedFingerprintSha256: known?.fingerprintSha256,
-              trustOnFirstUse: !known,
-              legacyKex: h.legacyKex,
-              agentForwarding: h.agentForwarding,
-              keepAliveSec: h.keepAliveSec,
-              jumpHost,
-            },
+            host: buildSshHostConnectPayload(snap, h, !known),
           };
         });
 

@@ -4,6 +4,22 @@
 
 ---
 
+## `v2.8.0` — Multi-Hop JumpHost MitM Verification, Real-Time WS Sync, Audit Viewer, SFTP LCS Diff & Batch Hosts
+
+### Безопасность, криптография и Backend (`@terminvox/transport`, `@terminvox/gateway`, `@terminvox/desktop`, Rust, CLI)
+- **Рекурсивная защита JumpHost (`types.ts`, `useTerminvoxStore.ts`):** добавлен рекурсивный тип `SshJumpHostConfig` и единый хелпер `buildSshHostConnectPayload()` (глубина до `3` переходов, пропуск `deleted`-бастионов, защита от циклов и обязательная сверка `expectedFingerprintSha256` / `trustOnFirstUse: false` для сохранённых `knownHosts` на каждом хопе); переиспользуется в `openHostSession`, `toggleTunnel`, `SnippetsMultiExecView` и `KeychainSecurityView`.
+- **Реалтайм-синхронизация и защита от цикла реконнектов (`wsTransport.ts`, `useTerminvoxStore.ts`):** обработка `sync-update` по WS (`scheduleAutoSync(250)`), сброс `gatewayOnline: false` на `ws-status: "disconnected"`, эмиссия `auth-error` с подавлением повторного переподключения на `4001`/`4008` до вызова `setAuthToken` и очистка устаревшего токена/сессии в сторе.
+- **Шлюз (`server.ts`) и Rust (`lib.rs`):** сохранение `Vary: Origin, Accept-Encoding` на сжатой статике, rate-limit `60/min` на `POST /api/audit`, мгновенная очистка `syncStore.removeRoomsForSession(id)` и подписчиков `roomSubscribers` при `DELETE /api/sessions/:id`, серверное логирование `sftp.delete`, `tunnel.start`, `key.copy_id`, `multiexec.run` в аудит, а также ограниченное чтение `read_local_ssh_config_bounded` (обычный файл `<= 2 MiB`) в Rust.
+- **CLI (`tvx.ts`):** ленивое чтение `TERMINVOX_GATEWAY_URL` (локальные команды `--help`/`--version`/`themes`/`parse` больше не падают при невалидной переменной окружения), новая команда `tvx revoke <sessionId>` и фильтры `--limit` / `--action` в `tvx audit`.
+
+### Интерфейс и продуктивность (`@terminvox/desktop`)
+- **Терминал и палитра (`useTerminvoxStore.ts`, `TerminalWorkspace.tsx`, `TerminalPaneToolbar.tsx`):** исправлен запуск локального профиля (`pwsh`, `cmd`, `wsl`, `bash`, `zsh`) через быстрый вход ⌘K, добавлены переименование вкладок по двойному клику (`renameTab`), пункт «Дублировать сессию» (`duplicateSession`) и индикатор фоновой активности `UPD` (`unreadTabIds`).
+- **Журнал аудита (`SettingsAccountModal.tsx`):** полноценный прокручиваемый список событий аудита с поиском, фильтрацией по категориям (`Все`, `Auth`, `SSH`, `SFTP`, `Туннели`), отображением `actorEmail` и экспортом `.csv` (с экранированием формул) / `.json`.
+- **SFTP и редактор кода (`DualPaneSftpView.tsx`, `RemoteFileEditorModal.tsx`):** кнопка `+ Файл` на удалённой панели SFTP, настоящий LCS unified diff и переключатель `Перенос строк` через CodeMirror `Compartment`.
+- **Хосты (`HostsVaultView.tsx`):** отображение цепочек маршрутизации `bastion ⟶ host` на карточках/строках и панель массовых действий (`Открыть в сплитах`, `Проверить TCP`, `В группу`, `Удалить`, `Снять выбор`).
+
+---
+
 ## `v2.7.0` — Bundle Lazy-Splitting, Store & Gateway Reliability, UX/A11y Polish & E2E Suite
 
 ### Производительность, сборка и Backend (`@terminvox/desktop`, `@terminvox/gateway`, `@terminvox/core`)

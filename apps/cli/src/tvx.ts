@@ -7,13 +7,15 @@ import readline from "node:readline/promises";
 import { parseOpenSshConfig, parseQuickConnect, TERMINVOX_THEMES } from "@terminvox/core";
 import { WsBridgeTransport, normalizeGatewayUrl } from "@terminvox/transport";
 
-const CLI_VERSION = "2.7.0";
+const CLI_VERSION = "2.8.0";
 
 const rawArgs = process.argv.slice(2);
 const jsonMode = rawArgs.includes("--json");
 const args = rawArgs.filter((a) => a !== "--json");
 const cmd = args[0] || "--help";
-const gatewayUrl = normalizeGatewayUrl(process.env.TERMINVOX_GATEWAY_URL || "http://127.0.0.1:47821");
+function getGatewayUrl(): string {
+  return normalizeGatewayUrl(process.env.TERMINVOX_GATEWAY_URL || "http://127.0.0.1:47821");
+}
 const tokenDir = path.join(os.homedir(), ".terminvox");
 const tokenFile = path.join(tokenDir, "cli-token");
 
@@ -173,7 +175,8 @@ Usage:
   tvx whoami                                   Show current authenticated user & active devices
   tvx logout                                   Revoke saved CLI session token
   tvx logout-all                               Revoke all other active device sessions
-  tvx audit [--json]                           List recent connection & auth audit events
+  tvx revoke <sessionId>                       Revoke a specific device session ID
+  tvx audit [--limit N] [--action PREFIX]      List recent connection & auth audit events
   tvx tunnels [--json]                         List active SSH port-forwarding tunnels
   tvx tunnel stop <ruleId>                     Stop an active SSH tunnel by rule ID
   tvx themes [query] [--json]                  List built-in terminal color themes
@@ -187,9 +190,6 @@ Usage:
 }
 
 async function main() {
-  const token = await loadSavedToken();
-  const transport = new WsBridgeTransport(gatewayUrl, token);
-
   switch (cmd) {
     case "--help":
     case "-h":
@@ -202,6 +202,44 @@ async function main() {
     case "version":
       printOutput({ name: "tvx", version: CLI_VERSION }, `tvx v${CLI_VERSION}`);
       return;
+
+    case "themes": {
+      const q = args.slice(1).join(" ").trim().toLowerCase();
+      const matched = TERMINVOX_THEMES.filter(
+        (t) => !q || t.id.toLowerCase().includes(q) || t.name.toLowerCase().includes(q) || t.category.includes(q)
+      );
+      const lines = matched.map((t) => `${t.id.padEnd(24)} ${t.name.padEnd(26)} [${t.isDark ? "dark" : "light"} · ${t.category}]`);
+      printOutput(
+        matched.map((t) => ({ id: t.id, name: t.name, category: t.category, isDark: t.isDark })),
+        lines.join("\n")
+      );
+      return;
+    }
+
+    case "import-ssh-config": {
+      const cfgPath = path.join(os.homedir(), ".ssh", "config");
+      const raw = await fs.readFile(cfgPath, "utf8");
+      const drafts = parseOpenSshConfig(raw);
+      const lines = [
+        `Parsed ${drafts.length} hosts from ${cfgPath}:`,
+        ...drafts.map((d) => `  - ${d.label}: ${d.username || "root"}@${d.address}:${d.port}`),
+      ];
+      printOutput(drafts, lines.join("\n"));
+      return;
+    }
+
+    case "parse": {
+      const parsed = parseQuickConnect(args.slice(1).join(" "));
+      console.log(JSON.stringify(parsed, null, 2));
+      return;
+    }
+  }
+
+  const gatewayUrl = getGatewayUrl();
+  const token = await loadSavedToken();
+  const transport = new WsBridgeTransport(gatewayUrl, token);
+
+  switch (cmd) {
 
     case "health": {
       const h = await transport.health();
@@ -252,6 +290,14 @@ async function main() {
     case "logout-all": {
       const res = await transport.authLogoutAll();
       printOutput(res, `Revoked ${res.revoked} other active device session(s).`);
+      return;
+    }
+
+    case "revoke": {
+      const sessionId = args[1];
+      if (!sessionId) throw new Error("Usage: tvx revoke <sessionId>");
+      await transport.authRevokeSession(sessionId);
+      printOutput({ revoked: sessionId }, `Revoked session ${sessionId}.`);
       return;
     }
 
@@ -310,16 +356,33 @@ async function main() {
     }
 
     case "audit": {
+      let limit = 20;
+      let actionPrefix = "";
+      const auditArgs = args.slice(1);
+      for (let i = 0; i < auditArgs.length; i += 1) {
+        if (auditArgs[i] === "--limit" && auditArgs[i + 1]) {
+          const parsed = Number.parseInt(auditArgs[i + 1], 10);
+          if (Number.isFinite(parsed)) limit = Math.min(200, Math.max(1, parsed));
+          i += 1;
+        } else if (auditArgs[i] === "--action" && auditArgs[i + 1]) {
+          actionPrefix = auditArgs[i + 1].trim().toLowerCase();
+          i += 1;
+        }
+      }
       const { logs } = await transport.listAuditLogs();
-      if (logs.length === 0) {
+      const filtered = actionPrefix
+        ? logs.filter((l) => l.action.toLowerCase().startsWith(actionPrefix))
+        : logs;
+      const sliced = filtered.slice(0, limit);
+      if (sliced.length === 0) {
         printOutput([], "No audit events recorded.");
         return;
       }
-      const lines = logs.slice(0, 20).map((l) => {
+      const lines = sliced.map((l) => {
         const ts = formatSafeTimestamp(l.timestamp);
         return `${ts} [${stripAnsiControls(l.actorEmail)}] ${stripAnsiControls(l.action)} -> ${stripAnsiControls(l.target)}`;
       });
-      printOutput(logs, lines.join("\n"));
+      printOutput(sliced, lines.join("\n"));
       return;
     }
 
@@ -344,19 +407,6 @@ async function main() {
       }
       await transport.stopTunnel(ruleId);
       printOutput({ stopped: ruleId }, `Stopped tunnel ${ruleId}`);
-      return;
-    }
-
-    case "themes": {
-      const q = args.slice(1).join(" ").trim().toLowerCase();
-      const matched = TERMINVOX_THEMES.filter(
-        (t) => !q || t.id.toLowerCase().includes(q) || t.name.toLowerCase().includes(q) || t.category.includes(q)
-      );
-      const lines = matched.map((t) => `${t.id.padEnd(24)} ${t.name.padEnd(26)} [${t.isDark ? "dark" : "light"} · ${t.category}]`);
-      printOutput(
-        matched.map((t) => ({ id: t.id, name: t.name, category: t.category, isDark: t.isDark })),
-        lines.join("\n")
-      );
       return;
     }
 
@@ -412,24 +462,6 @@ async function main() {
       } else {
         console.log(`\nPrivate Key (save securely, pass --out <path> to write file):\n${kp.privateKeyPem}`);
       }
-      return;
-    }
-
-    case "import-ssh-config": {
-      const cfgPath = path.join(os.homedir(), ".ssh", "config");
-      const raw = await fs.readFile(cfgPath, "utf8");
-      const drafts = parseOpenSshConfig(raw);
-      const lines = [
-        `Parsed ${drafts.length} hosts from ${cfgPath}:`,
-        ...drafts.map((d) => `  - ${d.label}: ${d.username || "root"}@${d.address}:${d.port}`),
-      ];
-      printOutput(drafts, lines.join("\n"));
-      return;
-    }
-
-    case "parse": {
-      const parsed = parseQuickConnect(args.slice(1).join(" "));
-      console.log(JSON.stringify(parsed, null, 2));
       return;
     }
 

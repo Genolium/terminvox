@@ -79,6 +79,7 @@ const TerminalPane = memo(function TerminalPane({
   const splitPane = useTerminvoxStore((s) => s.splitPane);
   const closePane = useTerminvoxStore((s) => s.closePane);
   const reconnectSession = useTerminvoxStore((s) => s.reconnectSession);
+  const duplicateSession = useTerminvoxStore((s) => s.duplicateSession);
   const submitPendingCredentials = useTerminvoxStore((s) => s.submitPendingCredentials);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
   const openLocationInSftp = useTerminvoxStore((s) => s.openLocationInSftp);
@@ -728,6 +729,7 @@ const TerminalPane = memo(function TerminalPane({
   );
   const handleClosePane = useCallback(() => void closePane(paneId), [closePane, paneId]);
   const handleReconnectPane = useCallback(() => void reconnectSession(paneId), [reconnectSession, paneId]);
+  const handleDuplicatePane = useCallback(() => void duplicateSession(session.id), [duplicateSession, session.id]);
   const handleToggleZoomPane = useCallback(() => onToggleZoom(tabId, paneId), [onToggleZoom, tabId, paneId]);
 
   const activeKeys = useMemo(() => keys.filter((k) => !k.deleted), [keys]);
@@ -792,6 +794,7 @@ const TerminalPane = memo(function TerminalPane({
         onToggleBroadcast={toggleBroadcast}
         onToggleTouchBar={handleToggleTouchBar}
         onToggleZoom={handleToggleZoomPane}
+        onDuplicate={handleDuplicatePane}
         onReconnect={handleReconnectPane}
         onClosePane={handleClosePane}
       />
@@ -1039,8 +1042,10 @@ export function TerminalWorkspace() {
   const isMobile = useIsMobile();
   const tabs = useTerminvoxStore((s) => s.tabs);
   const activeTabId = useTerminvoxStore((s) => s.activeTabId);
+  const unreadTabIds = useTerminvoxStore((s) => s.unreadTabIds);
   const section = useTerminvoxStore((s) => s.section);
   const setActiveTab = useTerminvoxStore((s) => s.setActiveTab);
+  const renameTab = useTerminvoxStore((s) => s.renameTab);
   const closeTab = useTerminvoxStore((s) => s.closeTab);
   const openLocalShell = useTerminvoxStore((s) => s.openLocalShell);
   const setSection = useTerminvoxStore((s) => s.setSection);
@@ -1049,6 +1054,8 @@ export function TerminalWorkspace() {
 
   const [newShellChoice, setNewShellChoice] = useState<"auto" | "pwsh" | "cmd" | "wsl" | "bash" | "zsh">("auto");
   const [zoomedByTab, setZoomedByTab] = useState<Record<string, string | null>>({});
+  const [editingTabId, setEditingTabId] = useState<string | null>(null);
+  const [editingTabTitle, setEditingTabTitle] = useState("");
 
   const handleToggleZoom = useCallback((tId: string, pId: string) => {
     setZoomedByTab((prev) => ({
@@ -1150,6 +1157,8 @@ export function TerminalWorkspace() {
         >
           {tabs.map((tab, tabIdx) => {
             const isActive = tab.id === activeTab.id;
+            const hasUnread = !isActive && unreadTabIds.includes(tab.id);
+            const isRenaming = editingTabId === tab.id;
             return (
               <div
                 key={tab.id}
@@ -1165,34 +1174,92 @@ export function TerminalWorkspace() {
                   flexShrink: 0,
                 }}
               >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={isActive}
-                  tabIndex={isActive ? 0 : -1}
-                  onClick={() => setActiveTab(tab.id)}
-                  onKeyDown={(e) => {
-                    if (e.key === "ArrowRight") {
-                      e.preventDefault();
-                      const next = tabs[(tabIdx + 1) % tabs.length];
-                      if (next) setActiveTab(next.id);
-                    } else if (e.key === "ArrowLeft") {
-                      e.preventDefault();
-                      const prev = tabs[(tabIdx - 1 + tabs.length) % tabs.length];
-                      if (prev) setActiveTab(prev.id);
-                    }
-                  }}
-                  style={{
-                    border: "none",
-                    background: "transparent",
-                    color: isActive ? "var(--tvx-text)" : "var(--tvx-muted)",
-                    fontWeight: isActive ? 600 : 400,
-                    cursor: "pointer",
-                    whiteSpace: "nowrap",
-                  }}
-                >
-                  {tab.title}
-                </button>
+                {hasUnread && (
+                  <span
+                    aria-label="Есть новый вывод во вкладке"
+                    title="Новый вывод в фоне"
+                    style={{
+                      fontSize: 9.5,
+                      fontWeight: 700,
+                      letterSpacing: "0.04em",
+                      padding: "1px 4px",
+                      borderRadius: 4,
+                      background: "var(--tvx-accent)",
+                      color: "var(--tvx-bg)",
+                      lineHeight: 1.1,
+                      flexShrink: 0,
+                    }}
+                  >
+                    UPD
+                  </span>
+                )}
+                {isRenaming ? (
+                  <input
+                    autoFocus
+                    aria-label="Новое имя вкладки"
+                    value={editingTabTitle}
+                    onChange={(e) => setEditingTabTitle(e.target.value)}
+                    onBlur={() => {
+                      renameTab(tab.id, editingTabTitle);
+                      setEditingTabId(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        renameTab(tab.id, editingTabTitle);
+                        setEditingTabId(null);
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        setEditingTabId(null);
+                      }
+                    }}
+                    style={{
+                      width: Math.max(80, Math.min(200, editingTabTitle.length * 8 + 16)),
+                      fontSize: 12,
+                      fontWeight: 600,
+                      color: "var(--tvx-text)",
+                      background: "var(--tvx-surface)",
+                      border: "1px solid var(--tvx-accent-border)",
+                      borderRadius: 4,
+                      padding: "1px 5px",
+                      outlineColor: "var(--tvx-accent)",
+                    }}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    tabIndex={isActive ? 0 : -1}
+                    title="Двойной клик — переименовать вкладку"
+                    onClick={() => setActiveTab(tab.id)}
+                    onDoubleClick={() => {
+                      setEditingTabId(tab.id);
+                      setEditingTabTitle(tab.title);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "ArrowRight") {
+                        e.preventDefault();
+                        const next = tabs[(tabIdx + 1) % tabs.length];
+                        if (next) setActiveTab(next.id);
+                      } else if (e.key === "ArrowLeft") {
+                        e.preventDefault();
+                        const prev = tabs[(tabIdx - 1 + tabs.length) % tabs.length];
+                        if (prev) setActiveTab(prev.id);
+                      }
+                    }}
+                    style={{
+                      border: "none",
+                      background: "transparent",
+                      color: isActive ? "var(--tvx-text)" : "var(--tvx-muted)",
+                      fontWeight: isActive ? 600 : 400,
+                      cursor: "pointer",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {tab.title}
+                  </button>
+                )}
                 <button
                   type="button"
                   aria-label={`Закрыть вкладку ${tab.title}`}

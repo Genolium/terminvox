@@ -467,6 +467,33 @@ fn check_local_ssh_config_path() -> Option<String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_SSH_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn read_local_ssh_config_bounded(path: &Path) -> Result<String, String> {
+    let pre_meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !pre_meta.is_file() {
+        return Err("Указанный ~/.ssh/config не является обычным файлом".to_string());
+    }
+    if pre_meta.len() > MAX_SSH_CONFIG_BYTES {
+        return Err(format!(
+            "Файл ~/.ssh/config превышает допустимый лимит ({MAX_SSH_CONFIG_BYTES} байт)"
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut raw = Vec::with_capacity(pre_meta.len().min(MAX_SSH_CONFIG_BYTES) as usize);
+    file.take(MAX_SSH_CONFIG_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if raw.len() as u64 > MAX_SSH_CONFIG_BYTES {
+        return Err(format!(
+            "Файл ~/.ssh/config превысил допустимый лимит ({MAX_SSH_CONFIG_BYTES} байт)"
+        ));
+    }
+    String::from_utf8(raw).map_err(|e| format!("Некорректная кодировка UTF-8 в ~/.ssh/config: {e}"))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
 async fn read_local_ssh_config() -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(|| {
@@ -474,7 +501,7 @@ async fn read_local_ssh_config() -> Result<String, String> {
             .or_else(|| std::env::var_os("HOME"))
             .ok_or_else(|| "Home directory not found".to_string())?;
         let path = PathBuf::from(home).join(".ssh").join("config");
-        std::fs::read_to_string(path).map_err(|e| e.to_string())
+        read_local_ssh_config_bounded(&path)
     })
     .await
     .map_err(|e| format!("SSH config read failed: {e}"))?
@@ -980,6 +1007,28 @@ mod tests {
         let oversized_b64 = "A".repeat(super::MAX_LOCAL_BASE64_INPUT_BYTES + 4);
         let err = super::write_local_file_base64_sync(target.to_str().unwrap(), &oversized_b64).unwrap_err();
         assert!(err.contains("превышает"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_local_ssh_config_bounded_enforces_regular_file_and_size_cap() {
+        let dir = std::env::temp_dir().join(format!("tvx_sshcfg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(super::read_local_ssh_config_bounded(&dir).is_err());
+
+        let cfg = dir.join("config");
+        std::fs::write(&cfg, "Host prod\n  HostName 10.0.0.1\n").unwrap();
+        let text = super::read_local_ssh_config_bounded(&cfg).unwrap();
+        assert!(text.contains("Host prod"));
+
+        let big_cfg = dir.join("big_config");
+        let big_data = vec![b'#'; (super::MAX_SSH_CONFIG_BYTES as usize) + 32];
+        std::fs::write(&big_cfg, &big_data).unwrap();
+        let big_err = super::read_local_ssh_config_bounded(&big_cfg).unwrap_err();
+        assert!(big_err.contains("лимит"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Button, Input, Modal, SearchField, Select } from "glisse";
+import { Button, Checkbox, Dialog, Input, Modal, SearchField, Select } from "glisse";
 import { LayoutGrid, List, Star, Wifi } from "lucide-react";
 import { exportHostsToOpenSshConfig, resolveEffectiveHostConfig, TERMINVOX_THEMES, type EnvironmentKind, type HostGroup } from "@terminvox/core";
 import { useIsMobile } from "../hooks/useIsMobile";
@@ -18,6 +18,7 @@ export function HostsVaultView() {
   const hasTabs = useTerminvoxStore((s) => s.tabs.length > 0);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
   const upsertHost = useTerminvoxStore((s) => s.upsertHost);
+  const deleteHost = useTerminvoxStore((s) => s.deleteHost);
   const toggleHostPinned = useTerminvoxStore((s) => s.toggleHostPinned);
   const probeHosts = useTerminvoxStore((s) => s.probeHosts);
   const hostProbes = useTerminvoxStore((s) => s.hostProbes);
@@ -41,6 +42,9 @@ export function HostsVaultView() {
   const copyTimerRef = useRef<number | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
+  const [selectedHostIds, setSelectedHostIds] = useState<Set<string>>(() => new Set());
+  const [batchGroupId, setBatchGroupId] = useState("");
+  const [batchConfirmDelete, setBatchConfirmDelete] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -217,6 +221,41 @@ export function HostsVaultView() {
     } catch (err) {
       setVaultError(err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const activeHostsById = useMemo(() => new Map(activeHosts.map((h) => [h.id, h])), [activeHosts]);
+
+  const getJumpChainLabels = (host: typeof activeHosts[number]): string[] => {
+    const labels: string[] = [];
+    const visited = new Set<string>([host.id]);
+    let curJumpId =
+      effectiveByHostId.get(host.id)?.jumpHostId ??
+      resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, defaultThemeId).jumpHostId;
+    while (curJumpId && labels.length < 3 && !visited.has(curJumpId)) {
+      const jHost = activeHostsById.get(curJumpId);
+      if (!jHost || jHost.deleted) break;
+      visited.add(curJumpId);
+      labels.push(jHost.label);
+      const jEff =
+        effectiveByHostId.get(jHost.id) ??
+        resolveEffectiveHostConfig(jHost, groupsMap, idsMap, keysMap, defaultThemeId);
+      curJumpId = jEff.jumpHostId;
+    }
+    return labels.reverse();
+  };
+
+  const selectedHosts = useMemo(
+    () => activeHosts.filter((h) => selectedHostIds.has(h.id)),
+    [activeHosts, selectedHostIds]
+  );
+
+  const toggleHostSelected = (hostId: string) => {
+    setSelectedHostIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(hostId)) next.delete(hostId);
+      else next.add(hostId);
+      return next;
+    });
   };
 
   const showSidebar = activeGroups.length > 0 || activeWorkspaces.length > 0;
@@ -398,6 +437,76 @@ export function HostsVaultView() {
               </Button>
             );
           })}
+        </div>
+      )}
+
+      {/* Multi-Select Batch Action Bar */}
+      {selectedHosts.length > 0 && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            flexWrap: "wrap",
+            padding: "8px 12px",
+            borderRadius: 12,
+            border: "1px solid var(--tvx-accent-border)",
+            background: "var(--tvx-accent-soft)",
+            flexShrink: 0,
+          }}
+        >
+          <span style={{ fontSize: 12.5, fontWeight: 600 }}>Выбрано хостов: {selectedHosts.length}</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <Button
+              size="sm"
+              variant="filled"
+              onClick={async () => {
+                const targets = selectedHosts.filter((h) => h.protocol === "ssh").slice(0, 4);
+                if (targets.length === 0) return;
+                await openHostSession(targets[0]);
+                for (let i = 1; i < targets.length; i++) {
+                  await openHostSession(targets[i], { inSplit: "vertical" });
+                }
+              }}
+            >
+              Открыть в сплитах
+            </Button>
+            <Button size="sm" onClick={() => void probeHosts(selectedHosts.map((h) => h.id))}>
+              Проверить TCP
+            </Button>
+            {activeGroups.length > 0 && (
+              <>
+                <Select
+                  aria-label="Назначить группу выбранным хостам"
+                  size="sm"
+                  value={batchGroupId}
+                  onValueChange={setBatchGroupId}
+                  items={[
+                    { value: "", label: "Без группы" },
+                    ...activeGroups.map((g) => ({ value: g.id, label: g.name })),
+                  ]}
+                />
+                <Button
+                  size="sm"
+                  onClick={async () => {
+                    for (const h of selectedHosts) {
+                      await upsertHost({ ...h, groupId: batchGroupId || null });
+                    }
+                    setSelectedHostIds(new Set());
+                  }}
+                >
+                  В группу
+                </Button>
+              </>
+            )}
+            <Button size="sm" destructive onClick={() => setBatchConfirmDelete(true)}>
+              Удалить
+            </Button>
+            <Button size="sm" onClick={() => setSelectedHostIds(new Set())}>
+              Снять выбор
+            </Button>
+          </div>
         </div>
       )}
 
@@ -729,7 +838,9 @@ export function HostsVaultView() {
                 const eff =
                   effectiveByHostId.get(host.id) ??
                   resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, defaultThemeId);
+                const jumpChain = getJumpChainLabels(host);
                 const probe = hostProbes[host.id];
+                const isSelected = selectedHostIds.has(host.id);
                 return (
                   <div
                     key={host.id}
@@ -737,7 +848,7 @@ export function HostsVaultView() {
                     onDoubleClick={() => void openHostSession(host)}
                     style={{
                       borderRadius: 14,
-                      border: "1px solid var(--tvx-border)",
+                      border: isSelected ? "1px solid var(--tvx-accent-border)" : "1px solid var(--tvx-border)",
                       background: "var(--tvx-surface)",
                       padding: 14,
                       display: "flex",
@@ -747,6 +858,11 @@ export function HostsVaultView() {
                   >
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <Checkbox
+                          aria-label={`Выбрать ${host.label}`}
+                          checked={isSelected}
+                          onCheckedChange={() => toggleHostSelected(host.id)}
+                        />
                         <button
                           type="button"
                           aria-label={host.pinned ? `Открепить ${host.label}` : `Закрепить ${host.label}`}
@@ -768,6 +884,11 @@ export function HostsVaultView() {
                           <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "var(--tvx-muted)" }}>
                             {eff.username}@{host.address}:{host.port}
                           </div>
+                          {jumpChain.length > 0 && (
+                            <div style={{ fontSize: 11, color: "var(--tvx-accent)", marginTop: 2 }}>
+                              {jumpChain.join(" ⟶ ")} ⟶ {host.label}
+                            </div>
+                          )}
                         </div>
                       </div>
                       <span
@@ -824,6 +945,19 @@ export function HostsVaultView() {
             <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
               <thead>
                 <tr style={{ color: "var(--tvx-muted)", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
+                  <th style={{ padding: "12px 10px 12px 14px", width: 32 }}>
+                    <Checkbox
+                      aria-label="Выбрать все видимые хосты"
+                      checked={filteredHosts.length > 0 && filteredHosts.every((h) => selectedHostIds.has(h.id))}
+                      onCheckedChange={(checked) => {
+                        if (checked) {
+                          setSelectedHostIds(new Set(filteredHosts.map((h) => h.id)));
+                        } else {
+                          setSelectedHostIds(new Set());
+                        }
+                      }}
+                    />
+                  </th>
                   <th style={{ padding: "12px 16px", fontWeight: 500 }}>Хост</th>
                   <th style={{ padding: "12px 16px", fontWeight: 500 }}>Адрес и маршрут</th>
                   <th style={{ padding: "12px 16px", fontWeight: 500 }}>Контур / Статус</th>
@@ -835,11 +969,13 @@ export function HostsVaultView() {
                   const eff =
                 effectiveByHostId.get(host.id) ??
                 resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, defaultThemeId);
+                  const jumpChain = getJumpChainLabels(host);
                   const inheritedUser =
                     eff.inheritedFrom.username && eff.inheritedFrom.username !== "host"
                       ? eff.inheritedFrom.username
                       : undefined;
                   const probe = hostProbes[host.id];
+                  const isSelected = selectedHostIds.has(host.id);
 
                   return (
                     <tr
@@ -848,6 +984,13 @@ export function HostsVaultView() {
                       onDoubleClick={() => void openHostSession(host)}
                       style={{ borderBottom: "1px solid var(--tvx-border-soft)" }}
                     >
+                      <td style={{ padding: "12px 10px 12px 14px" }}>
+                        <Checkbox
+                          aria-label={`Выбрать ${host.label}`}
+                          checked={isSelected}
+                          onCheckedChange={() => toggleHostSelected(host.id)}
+                        />
+                      </td>
                       <td style={{ padding: "12px 16px" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                           <button
@@ -878,6 +1021,11 @@ export function HostsVaultView() {
                         <div>
                           {eff.username}@{host.address}:{host.port}
                         </div>
+                        {jumpChain.length > 0 && (
+                          <div style={{ fontFamily: "var(--tvx-sans)", fontSize: 11, color: "var(--tvx-accent)", marginTop: 2 }}>
+                            {jumpChain.join(" ⟶ ")} ⟶ {host.label}
+                          </div>
+                        )}
                         {inheritedUser && (
                           <div style={{ fontSize: 11, color: "var(--tvx-muted)" }}>наследует: {inheritedUser}</div>
                         )}
@@ -961,7 +1109,7 @@ export function HostsVaultView() {
                 })}
                 {filteredHosts.length === 0 && (
                   <tr>
-                    <td colSpan={4} style={{ padding: 28, textAlign: "center", color: "var(--tvx-muted)" }}>
+                    <td colSpan={5} style={{ padding: 28, textAlign: "center", color: "var(--tvx-muted)" }}>
                       По фильтру ничего не найдено.
                     </td>
                   </tr>
@@ -1085,6 +1233,31 @@ export function HostsVaultView() {
           )}
         </div>
       </Modal>
+
+      <Dialog
+        open={batchConfirmDelete}
+        onOpenChange={setBatchConfirmDelete}
+        title={`Удалить выбранные хосты (${selectedHosts.length})?`}
+        description="Выбранные серверы будут перемещены в корзину синхронизации."
+        actions={
+          <>
+            <Button onClick={() => setBatchConfirmDelete(false)}>Отмена</Button>
+            <Button
+              variant="filled"
+              destructive
+              onClick={async () => {
+                for (const h of selectedHosts) {
+                  await deleteHost(h.id);
+                }
+                setSelectedHostIds(new Set());
+                setBatchConfirmDelete(false);
+              }}
+            >
+              Удалить
+            </Button>
+          </>
+        }
+      />
     </div>
   );
 }

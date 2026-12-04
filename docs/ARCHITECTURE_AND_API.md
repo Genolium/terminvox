@@ -95,7 +95,9 @@ Booting ──(найден vault.enc.json)────────────�
 
 Серверные события: `data`, `exit`, `error`, `transfer`, `sync-update`, `multiplayer-meta`, `multiplayer-data`, `multiplayer-error`.
 
-Дополнительно в `v2.7.0`:
+Дополнительно в `v2.7.0`–`v2.8.0`:
 - `broadcastEvent()` маршрутизирует события за `O(1)` через индекс `clientsByScope`.
-- Отдача статических файлов объединена в один `stat` с асинхронным сжатием `gzip` и пропуском тела для `HEAD`.
-- Логи синхронизации в `syncStore.ts` хранятся в компактном JSON (`MAX_SYNC_LOGS_PER_VAULT = 20`).
+- Отдача статических файлов объединена в один `stat` с асинхронным сжатием `gzip`, сохранением заголовка `Vary: Origin, Accept-Encoding` и пропуском тела для `HEAD`.
+- Логи синхронизации в `syncStore.ts` хранятся в компактном JSON (`MAX_SYNC_LOGS_PER_VAULT = 20`); `DELETE /api/sessions/:id` сразу удаляет комнаты мультиплеера и уведомляет подписчиков.
+- Сервер ограничивает `POST /api/audit` (`60/min`) и фиксирует чувствительные операции (`sftp.delete`, `tunnel.start`, `key.copy_id`, `multiexec.run`).
+- `SshJumpHostConfig` поддерживает рекурсивные JumpHost-цепочки до 3 переходов с проверкой отпечатков `knownHosts` на каждом уровне.

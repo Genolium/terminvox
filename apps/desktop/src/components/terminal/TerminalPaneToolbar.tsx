@@ -3,6 +3,7 @@ import { Button, Menu, Select } from "glisse";
 import {
   Activity,
   CircleDot,
+  Copy,
   Download,
   Eraser,
   FolderOpen,
@@ -55,6 +56,7 @@ export const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   onToggleBroadcast,
   onToggleTouchBar,
   onToggleZoom,
+  onDuplicate,
   onReconnect,
   onClosePane,
 }: {
@@ -93,6 +95,7 @@ export const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   onToggleBroadcast: () => void;
   onToggleTouchBar: () => void;
   onToggleZoom: () => void;
+  onDuplicate?: () => void;
   onReconnect?: () => void;
   onClosePane: () => void;
 }) {
@@ -337,6 +340,15 @@ export const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
               icon: <Keyboard size={13} strokeWidth={1.7} />,
               onSelect: onToggleTouchBar,
             },
+            ...(onDuplicate
+              ? [
+                  {
+                    label: "Дублировать сессию",
+                    icon: <Copy size={13} strokeWidth={1.7} />,
+                    onSelect: onDuplicate,
+                  },
+                ]
+              : []),
             ...(onReconnect
               ? [
                   {

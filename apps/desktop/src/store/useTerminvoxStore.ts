@@ -39,6 +39,7 @@ import {
   type DeviceSessionInfo,
   type HostProbeResult,
   type SshConnectRequest,
+  type SshJumpHostConfig,
   type StoredVaultPayload,
   type TerminalServerEvent,
 } from "@terminvox/transport";
@@ -185,6 +186,63 @@ export function createEmptySnapshot(): VaultSnapshot {
 }
 
 export const backend = createTransportBackend();
+
+const MAX_JUMP_HOPS = 3;
+
+export function buildSshHostConnectPayload(
+  snapshot: VaultSnapshot,
+  host: HostConfig,
+  trustOnFirstUse: boolean,
+  overrides?: { password?: string; passphrase?: string }
+): SshConnectRequest["host"] {
+  const groupsMap = new Map(snapshot.groups.map((g) => [g.id, g]));
+  const idsMap = new Map(snapshot.identities.map((i) => [i.id, i]));
+  const keysMap = new Map(snapshot.keys.map((k) => [k.id, k]));
+  const hostsMap = new Map(snapshot.hosts.map((h) => [h.id, h]));
+  const eff = resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
+
+  const known = snapshot.knownHosts.find(
+    (k) => !k.deleted && k.host === host.address && k.port === host.port
+  );
+
+  const visited = new Set<string>([host.id]);
+  const buildJumpHop = (jumpId: string | undefined, depth: number): SshJumpHostConfig | undefined => {
+    if (!jumpId || depth >= MAX_JUMP_HOPS || visited.has(jumpId)) return undefined;
+    const jHost = hostsMap.get(jumpId);
+    if (!jHost || jHost.deleted) return undefined;
+    visited.add(jumpId);
+    const jEff = resolveEffectiveHostConfig(jHost, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
+    const jKnown = snapshot.knownHosts.find(
+      (k) => !k.deleted && k.host === jHost.address && k.port === jHost.port
+    );
+    return {
+      address: jHost.address,
+      port: jHost.port,
+      username: jEff.username,
+      password: jEff.password,
+      privateKeyPem: jEff.privateKeyPem,
+      passphrase: jEff.passphrase,
+      expectedFingerprintSha256: jKnown?.fingerprintSha256,
+      trustOnFirstUse: jKnown ? false : true,
+      jumpHost: buildJumpHop(jEff.jumpHostId, depth + 1),
+    };
+  };
+
+  return {
+    address: host.address,
+    port: host.port,
+    username: eff.username,
+    password: overrides?.password ?? eff.password,
+    privateKeyPem: eff.privateKeyPem,
+    passphrase: overrides?.passphrase ?? eff.passphrase,
+    legacyKex: host.legacyKex,
+    agentForwarding: host.agentForwarding,
+    keepAliveSec: host.keepAliveSec,
+    expectedFingerprintSha256: trustOnFirstUse ? undefined : known?.fingerprintSha256,
+    trustOnFirstUse,
+    jumpHost: buildJumpHop(eff.jumpHostId, 0),
+  };
+}
 
 const MAX_SESSION_BUFFER_CHARS = 256_000;
 const dataListeners = new Map<string, Set<(chunk: string) => void>>();
@@ -460,6 +518,7 @@ export interface TerminvoxState {
 
   tabs: WorkspaceTab[];
   activeTabId: string | null;
+  unreadTabIds: string[];
   sessions: Record<string, LiveSession>;
   broadcastEnabled: boolean;
   broadcastSessionIds: string[];
@@ -561,6 +620,8 @@ export interface TerminvoxState {
   launchWorkspacePreset: (preset: WorkspacePreset) => Promise<void>;
 
   setActiveTab: (tabId: string) => void;
+  renameTab: (tabId: string, title: string) => void;
+  duplicateSession: (sessionId: string) => Promise<void>;
   closeTab: (tabId: string) => Promise<void>;
   splitPane: (paneId: string, dir: "vertical" | "horizontal") => Promise<void>;
   closePane: (paneId: string) => Promise<void>;
@@ -630,18 +691,23 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           appendSessionBuffer(ev.sessionId, ev.data);
         }
         const nextCwd = extractCwdFromTerminalData(ev.data);
-        if (nextCwd) {
-          set((s) => {
-            const cur = s.sessions[ev.sessionId];
-            if (!cur || cur.cwd === nextCwd) return s;
-            return {
-              sessions: {
-                ...s.sessions,
-                [ev.sessionId]: { ...cur, cwd: nextCwd },
-              },
-            };
-          });
-        }
+        set((s) => {
+          const cur = s.sessions[ev.sessionId];
+          const ownerTab = s.tabs.find((t) => collectLeafPanes(t.root).some((p) => p.sessionId === ev.sessionId));
+          const shouldMarkUnread =
+            s.lifecycle === "ready" &&
+            ownerTab &&
+            (s.section !== "shell" || ownerTab.id !== s.activeTabId) &&
+            !s.unreadTabIds.includes(ownerTab.id);
+          const cwdChanged = Boolean(nextCwd && cur && cur.cwd !== nextCwd);
+          if (!cwdChanged && !shouldMarkUnread) return s;
+          return {
+            sessions: cwdChanged && cur
+              ? { ...s.sessions, [ev.sessionId]: { ...cur, cwd: nextCwd as string } }
+              : s.sessions,
+            unreadTabIds: shouldMarkUnread && ownerTab ? [...s.unreadTabIds, ownerTab.id] : s.unreadTabIds,
+          };
+        });
         const subs = dataListeners.get(ev.sessionId);
         if (subs) {
           for (const cb of subs) {
@@ -656,11 +722,18 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         set((s) => {
           const cur = s.sessions[ev.sessionId];
           if (!cur) return s;
+          const ownerTab = s.tabs.find((t) => collectLeafPanes(t.root).some((p) => p.sessionId === ev.sessionId));
+          const shouldMarkUnread =
+            s.lifecycle === "ready" &&
+            ownerTab &&
+            (s.section !== "shell" || ownerTab.id !== s.activeTabId) &&
+            !s.unreadTabIds.includes(ownerTab.id);
           return {
             sessions: {
               ...s.sessions,
               [ev.sessionId]: { ...cur, status: "closed" },
             },
+            unreadTabIds: shouldMarkUnread && ownerTab ? [...s.unreadTabIds, ownerTab.id] : s.unreadTabIds,
           };
         });
       } else if (ev.type === "error") {
@@ -689,6 +762,11 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           else next.unshift(item);
           return { transfers: next.slice(0, 6) };
         });
+      } else if (ev.type === "sync-update") {
+        const st = get();
+        if (st.lifecycle === "ready" && st.authUser && st.masterKey && ev.revision > st.syncRevision) {
+          scheduleAutoSync(250);
+        }
       } else if (ev.type === "ws-status" && ev.status === "connected") {
         set({ gatewayOnline: true, gatewayError: null });
         const st = get();
@@ -698,6 +776,15 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
             scheduleAutoSync(400);
           }
         }
+      } else if (ev.type === "ws-status" && ev.status === "disconnected") {
+        set({ gatewayOnline: false });
+      } else if (ev.type === "auth-error") {
+        backend.setAuthToken(null);
+        set({
+          authUser: null,
+          authDevices: [],
+          syncStatus: "Сессия отозвана или истекла — войдите снова в Настройках",
+        });
       }
     });
   };
@@ -706,48 +793,8 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     host: HostConfig,
     trustOnFirstUse: boolean,
     overrides?: { password?: string; passphrase?: string }
-  ): SshConnectRequest["host"] => {
-    const snap = get().snapshot;
-    const groupsMap = new Map(snap.groups.map((g) => [g.id, g]));
-    const idsMap = new Map(snap.identities.map((i) => [i.id, i]));
-    const keysMap = new Map(snap.keys.map((k) => [k.id, k]));
-    const eff = resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snap.defaultThemeId);
-
-    const known = snap.knownHosts.find(
-      (k) => !k.deleted && k.host === host.address && k.port === host.port
-    );
-
-    let jumpHostPayload: SshConnectRequest["host"]["jumpHost"] | undefined;
-    if (eff.jumpHostId) {
-      const jHost = snap.hosts.find((h) => h.id === eff.jumpHostId);
-      if (jHost) {
-        const jEff = resolveEffectiveHostConfig(jHost, groupsMap, idsMap, keysMap, snap.defaultThemeId);
-        jumpHostPayload = {
-          address: jHost.address,
-          port: jHost.port,
-          username: jEff.username,
-          password: jEff.password,
-          privateKeyPem: jEff.privateKeyPem,
-          passphrase: jEff.passphrase,
-        };
-      }
-    }
-
-    return {
-      address: host.address,
-      port: host.port,
-      username: eff.username,
-      password: overrides?.password ?? eff.password,
-      privateKeyPem: eff.privateKeyPem,
-      passphrase: overrides?.passphrase ?? eff.passphrase,
-      legacyKex: host.legacyKex,
-      agentForwarding: host.agentForwarding,
-      keepAliveSec: host.keepAliveSec,
-      expectedFingerprintSha256: trustOnFirstUse ? undefined : known?.fingerprintSha256,
-      trustOnFirstUse,
-      jumpHost: jumpHostPayload,
-    };
-  };
+  ): SshConnectRequest["host"] =>
+    buildSshHostConnectPayload(get().snapshot, host, trustOnFirstUse, overrides);
 
   const placeSessionInWorkspace = (
     session: LiveSession,
@@ -866,6 +913,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
 
     tabs: [],
     activeTabId: null,
+    unreadTabIds: [],
     sessions: {},
     broadcastEnabled: false,
     broadcastSessionIds: [],
@@ -1019,7 +1067,14 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       }
     },
 
-    setSection: (section) => set({ section }),
+    setSection: (section) =>
+      set((s) => ({
+        section,
+        unreadTabIds:
+          section === "shell" && s.activeTabId
+            ? s.unreadTabIds.filter((id) => id !== s.activeTabId)
+            : s.unreadTabIds,
+      })),
     setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
     setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
     openHostModal: (hostId = null, initialTab = "host") =>
@@ -1776,7 +1831,18 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const eff = resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snap.defaultThemeId);
 
       const sessionId = `sess_${randomUuid().slice(0, 8)}`;
-      const jumpLabel = eff.jumpHostId ? snap.hosts.find((h) => h.id === eff.jumpHostId)?.label : undefined;
+      const hostsById = new Map(snap.hosts.map((h) => [h.id, h]));
+      const jumpLabels: string[] = [];
+      const visitedRoute = new Set<string>([host.id]);
+      let curJumpId = eff.jumpHostId;
+      while (curJumpId && jumpLabels.length < MAX_JUMP_HOPS && !visitedRoute.has(curJumpId)) {
+        const jHost = hostsById.get(curJumpId);
+        if (!jHost || jHost.deleted) break;
+        visitedRoute.add(curJumpId);
+        jumpLabels.push(jHost.label);
+        const jEff = resolveEffectiveHostConfig(jHost, groupsMap, idsMap, keysMap, snap.defaultThemeId);
+        curJumpId = jEff.jumpHostId;
+      }
 
       const effectivePassword = opts?.oneTimePassword ?? eff.password;
       const effectivePassphrase = opts?.oneTimePassphrase ?? eff.passphrase;
@@ -1795,9 +1861,10 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         themeId: eff.themeId,
         status: hasAnyAuth ? "connecting" : "awaiting-credentials",
         cwd: "~",
-        routeLabel: jumpLabel
-          ? `Локальный ПК -> ${jumpLabel} -> ${host.address}:${host.port}`
-          : `${host.address}:${host.port}`,
+        routeLabel:
+          jumpLabels.length > 0
+            ? `Локальный ПК -> ${jumpLabels.reverse().join(" -> ")} -> ${host.address}:${host.port}`
+            : `${host.address}:${host.port}`,
         pendingAuthHost: hasAnyAuth ? undefined : sanitizedHostMeta,
       };
 
@@ -1939,7 +2006,14 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       if (!parsed) return;
       set({ paletteOpen: false });
       if (parsed.protocol === "local") {
-        await get().openLocalShell("auto");
+        const rawProfile = parsed.address.trim().toLowerCase();
+        const shellProfile: "auto" | "pwsh" | "cmd" | "wsl" | "bash" | "zsh" =
+          rawProfile === "powershell" || rawProfile === "pwsh"
+            ? "pwsh"
+            : rawProfile === "cmd" || rawProfile === "wsl" || rawProfile === "bash" || rawProfile === "zsh"
+              ? rawProfile
+              : "auto";
+        await get().openLocalShell(shellProfile);
         return;
       }
       const draft: HostConfig = {
@@ -2024,7 +2098,36 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       }
     },
 
-    setActiveTab: (activeTabId) => set({ activeTabId, section: "shell" }),
+    setActiveTab: (activeTabId) =>
+      set((s) => ({
+        activeTabId,
+        section: "shell",
+        unreadTabIds: s.unreadTabIds.filter((id) => id !== activeTabId),
+      })),
+
+    renameTab: (tabId, title) => {
+      const clean = title.trim().slice(0, 64);
+      if (!clean) return;
+      set((s) => ({
+        tabs: s.tabs.map((t) => (t.id === tabId ? { ...t, title: clean } : t)),
+      }));
+    },
+
+    duplicateSession: async (sessionId) => {
+      const { sessions, snapshot } = get();
+      const sess = sessions[sessionId];
+      if (!sess) return;
+      if (sess.kind === "local") {
+        await get().openLocalShell(sess.shellProfile ?? "auto");
+        return;
+      }
+      const liveHost =
+        (sess.hostId ? snapshot.hosts.find((h) => h.id === sess.hostId && !h.deleted) : undefined) ??
+        sess.hostConfig;
+      if (liveHost) {
+        await get().openHostSession(liveHost);
+      }
+    },
 
     closeTab: async (tabId) => {
       const tab = get().tabs.find((t) => t.id === tabId);
@@ -2047,6 +2150,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         return {
           tabs: nextTabs,
           activeTabId: nextActiveId,
+          unreadTabIds: s.unreadTabIds.filter((id) => id !== tabId),
           sessions: nextSessions,
           broadcastSessionIds: nextBroadcastIds,
           broadcastEnabled: nextBroadcastIds.length > 0 ? s.broadcastEnabled : false,
@@ -2090,6 +2194,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
             tabs: nextTabs,
             activeTabId:
               s.activeTabId === curTab.id ? (nextTabs[nextTabs.length - 1]?.id ?? null) : s.activeTabId,
+            unreadTabIds: s.unreadTabIds.filter((id) => id !== curTab.id),
             sessions: nextSessions,
             broadcastSessionIds: nextBroadcastIds,
             broadcastEnabled: nextBroadcastIds.length > 0 ? s.broadcastEnabled : false,

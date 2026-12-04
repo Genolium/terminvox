@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import type { SshConnectRequest } from "@terminvox/transport";
-import { randomUuid, resolveEffectiveHostConfig, tickHlc } from "@terminvox/core";
+import { randomUuid, tickHlc } from "@terminvox/core";
 
 async function computeOpenSshPubFingerprint(publicKey: string): Promise<string | null> {
   const parts = publicKey.trim().split(/\s+/);
@@ -22,7 +21,7 @@ async function computeOpenSshPubFingerprint(publicKey: string): Promise<string |
 }
 import { Button, Input, Modal, Select } from "glisse";
 import { useIsMobile } from "../hooks/useIsMobile";
-import { backend, formatLocalDateStamp, useTerminvoxStore } from "../store/useTerminvoxStore";
+import { backend, buildSshHostConnectPayload, formatLocalDateStamp, useTerminvoxStore } from "../store/useTerminvoxStore";
 
 function copyTextSafe(text: string): void {
   if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -176,45 +175,10 @@ export function KeychainSecurityView() {
     setFeedback(null);
     try {
       const snap = useTerminvoxStore.getState().snapshot;
-      const groupsMap = new Map(snap.groups.filter((g) => !g.deleted).map((g) => [g.id, g]));
-      const idsMap = new Map(activeIdentities.map((i) => [i.id, i]));
-      const keysMap = new Map(activeKeys.map((k) => [k.id, k]));
-      const eff = resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snap.defaultThemeId);
       const known = activeKnownHosts.find((k) => k.host === host.address && k.port === host.port);
-      let jumpHost: SshConnectRequest["host"]["jumpHost"] | undefined;
-      if (eff.jumpHostId) {
-        const jHost = activeHosts.find((h) => h.id === eff.jumpHostId);
-        if (jHost) {
-          const jEff = resolveEffectiveHostConfig(jHost, groupsMap, idsMap, keysMap, snap.defaultThemeId);
-          const jKnown = activeKnownHosts.find((k) => k.host === jHost.address && k.port === jHost.port);
-          jumpHost = {
-            address: jHost.address,
-            port: jHost.port,
-            username: jEff.username || "root",
-            password: jEff.password,
-            privateKeyPem: jEff.privateKeyPem,
-            passphrase: jEff.passphrase,
-            expectedFingerprintSha256: jKnown?.fingerprintSha256,
-            trustOnFirstUse: !jKnown,
-          };
-        }
-      }
-      await backend.exportPublicKeyToHost(
-        {
-          address: host.address,
-          port: host.port,
-          username: eff.username || "root",
-          password: eff.password,
-          privateKeyPem: eff.privateKeyPem,
-          passphrase: eff.passphrase,
-          expectedFingerprintSha256: known?.fingerprintSha256,
-          trustOnFirstUse: !known,
-          legacyKex: host.legacyKex,
-          agentForwarding: host.agentForwarding,
-          jumpHost,
-        },
-        publicKey
-      );
+      const payload = buildSshHostConnectPayload(snap, host, !known);
+      if (!payload.username) payload.username = "root";
+      await backend.exportPublicKeyToHost(payload, publicKey);
       setFeedback(`Публичный ключ установлен в ~/.ssh/authorized_keys на ${host.label}`);
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : String(err), true);

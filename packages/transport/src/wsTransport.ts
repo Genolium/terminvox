@@ -108,6 +108,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
   private activeControllers = new Set<AbortController>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
+  private authRevoked = false;
   private disposed = false;
 
   constructor(baseUrl = "http://127.0.0.1:47821", initialToken?: string | null) {
@@ -177,7 +178,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
   }
 
   private scheduleReconnect(): void {
-    if (this.disposed || this.listeners.size === 0 || this.reconnectTimer !== null) return;
+    if (this.disposed || this.authRevoked || this.listeners.size === 0 || this.reconnectTimer !== null) return;
     if (isMixedContentUrl(this.baseUrl)) return;
     const base = Math.min(WS_RECONNECT_MAX_MS, WS_RECONNECT_BASE_MS * Math.pow(2, this.reconnectAttempt));
     const jitter = Math.floor(base * Math.random() * 0.25);
@@ -223,6 +224,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
 
   setAuthToken(token: string | null): void {
     this.authToken = token;
+    this.authRevoked = false;
     if (typeof localStorage !== "undefined") {
       try {
         if (token) localStorage.setItem(AUTH_TOKEN_KEY, token);
@@ -311,7 +313,9 @@ export class WsBridgeTransport implements TerminvoxBackend {
         }
         if (parsed.type === "auth-error") {
           this.wsAuthenticated = false;
+          this.authRevoked = true;
           this.resolveAuthWaiters(false);
+          this.emitLocalEvent(parsed);
           return;
         }
         this.emitLocalEvent(parsed);
@@ -328,19 +332,22 @@ export class WsBridgeTransport implements TerminvoxBackend {
       if (sock.readyState === WebSocket.CLOSED) {
         this.ws = null;
         this.emitLocalEvent({ type: "ws-status", status: "disconnected" });
-        if (this.listeners.size > 0 && !this.disposed) {
+        if (this.listeners.size > 0 && !this.disposed && !this.authRevoked) {
           this.scheduleReconnect();
         }
       }
     });
 
-    sock.addEventListener("close", () => {
+    sock.addEventListener("close", (evt) => {
       if (this.ws !== sock) return;
       this.ws = null;
       this.wsAuthenticated = false;
+      if (evt.code === 4001 || evt.code === 4008) {
+        this.authRevoked = true;
+      }
       this.resolveAuthWaiters(false);
       this.emitLocalEvent({ type: "ws-status", status: "disconnected" });
-      if (this.listeners.size > 0 && !this.disposed) {
+      if (this.listeners.size > 0 && !this.disposed && !this.authRevoked) {
         this.scheduleReconnect();
       }
     });

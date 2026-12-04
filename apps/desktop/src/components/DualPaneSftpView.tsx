@@ -210,6 +210,8 @@ export function DualPaneSftpView() {
   // New folder, rename, delete confirmation & chmod modal states
   const [mkdirTarget, setMkdirTarget] = useState<{ side: "left" | "right"; source: string; dirPath: string } | null>(null);
   const [mkdirName, setMkdirName] = useState("");
+  const [newFileTarget, setNewFileTarget] = useState<{ side: "left" | "right"; source: string; dirPath: string } | null>(null);
+  const [newFileName, setNewFileName] = useState("");
   const [renameTarget, setRenameTarget] = useState<{ side: "left" | "right"; source: string; dirPath: string; entry: SftpEntry } | null>(null);
   const [renameName, setRenameName] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<{ side: "left" | "right"; source: string; entry: SftpEntry } | null>(null);
@@ -705,15 +707,26 @@ export function DualPaneSftpView() {
               </Button>
             )}
             {source && source !== "local" && (
-              <Button
-                size="sm"
-                onClick={() => {
-                  setMkdirName("");
-                  setMkdirTarget({ side, source, dirPath: pathVal });
-                }}
-              >
-                + Папка
-              </Button>
+              <>
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setMkdirName("");
+                    setMkdirTarget({ side, source, dirPath: pathVal });
+                  }}
+                >
+                  + Папка
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setNewFileName("");
+                    setNewFileTarget({ side, source, dirPath: pathVal });
+                  }}
+                >
+                  + Файл
+                </Button>
+              </>
             )}
           </div>
           {source && !(source === "local" && localFsCloudDisabled) && (
@@ -1345,6 +1358,66 @@ export function DualPaneSftpView() {
                 const { side, source, dirPath } = mkdirTarget;
                 setMkdirTarget(null);
                 void loadPane(side, source, dirPath);
+              } catch (err) {
+                reportStatus(err instanceof Error ? err.message : String(err), true);
+              }
+            }}
+          />
+        </div>
+      </Modal>
+
+      {/* Create Remote File Modal */}
+      <Modal
+        open={Boolean(newFileTarget)}
+        onOpenChange={(open) => {
+          if (!open) setNewFileTarget(null);
+        }}
+        title="Создать файл на сервере"
+        size="sm"
+        footer={
+          <div style={{ display: "flex", gap: 8 }}>
+            <Button onClick={() => setNewFileTarget(null)}>Отмена</Button>
+            <Button
+              variant="filled"
+              onClick={() => {
+                if (!newFileTarget) return;
+                try {
+                  const safeFile = sanitizeFileName(newFileName);
+                  const nextPath = newFileTarget.dirPath.endsWith("/")
+                    ? `${newFileTarget.dirPath}${safeFile}`
+                    : `${newFileTarget.dirPath}/${safeFile}`;
+                  const sessionId = newFileTarget.source;
+                  setNewFileTarget(null);
+                  setEditorTarget({ sessionId, path: nextPath, content: "" });
+                } catch (err) {
+                  reportStatus(err instanceof Error ? err.message : String(err), true);
+                }
+              }}
+            >
+              Открыть редактор
+            </Button>
+          </div>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <label htmlFor="sftp-newfile-name" style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>
+            Имя нового файла ({newFileTarget?.dirPath})
+          </label>
+          <Input
+            id="sftp-newfile-name"
+            value={newFileName}
+            onValueChange={setNewFileName}
+            placeholder="например, .env или docker-compose.yml"
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" || !newFileTarget) return;
+              try {
+                const safeFile = sanitizeFileName(newFileName);
+                const nextPath = newFileTarget.dirPath.endsWith("/")
+                  ? `${newFileTarget.dirPath}${safeFile}`
+                  : `${newFileTarget.dirPath}/${safeFile}`;
+                const sessionId = newFileTarget.source;
+                setNewFileTarget(null);
+                setEditorTarget({ sessionId, path: nextPath, content: "" });
               } catch (err) {
                 reportStatus(err instanceof Error ? err.message : String(err), true);
               }

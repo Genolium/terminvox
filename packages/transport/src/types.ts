@@ -7,6 +7,18 @@ import type {
   SyncEnvelope,
 } from "@terminvox/core";
 
+export interface SshJumpHostConfig {
+  address: string;
+  port: number;
+  username: string;
+  password?: string;
+  privateKeyPem?: string;
+  passphrase?: string;
+  expectedFingerprintSha256?: string;
+  trustOnFirstUse?: boolean;
+  jumpHost?: SshJumpHostConfig;
+}
+
 export interface SshConnectRequest {
   sessionId: string;
   host: {
@@ -24,16 +36,7 @@ export interface SshConnectRequest {
     trustOnFirstUse?: boolean;
     proxy?: ProxyConfig;
     envVars?: Record<string, string>;
-    jumpHost?: {
-      address: string;
-      port: number;
-      username: string;
-      password?: string;
-      privateKeyPem?: string;
-      passphrase?: string;
-      expectedFingerprintSha256?: string;
-      trustOnFirstUse?: boolean;
-    };
+    jumpHost?: SshJumpHostConfig;
   };
   cols?: number;
   rows?: number;

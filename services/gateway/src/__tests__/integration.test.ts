@@ -1202,4 +1202,93 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
       tr.dispose();
     }
   });
+
+  it("purges multiplayer rooms on DELETE /api/sessions/:id, logs sftp.delete audit, preserves Vary on gzip, and rate-limits /api/audit", async () => {
+    const isolatedDir = await fs.mkdtemp(path.join(os.tmpdir(), "tvx-gw-c13-"));
+    const staticDir = path.join(isolatedDir, "static");
+    await fs.mkdir(staticDir, { recursive: true });
+    await fs.writeFile(path.join(staticDir, "app.js"), "console.log('" + "x".repeat(2048) + "');", "utf8");
+
+    const prevStatic = process.env.TERMINVOX_STATIC_DIR;
+    process.env.TERMINVOX_STATIC_DIR = staticDir;
+    const gw2 = await createGatewayServer(isolatedDir);
+    await new Promise<void>((resolve) => gw2.server.listen(0, "127.0.0.1", resolve));
+    const port2 = (gw2.server.address() as net.AddressInfo).port;
+    const url2 = `http://127.0.0.1:${port2}`;
+    const tr2 = new WsBridgeTransport(url2);
+    const sid = `sess_purge_${Date.now()}`;
+
+    try {
+      // 1. Gzip static asset preserves both Origin & Accept-Encoding in Vary
+      const gzRes = await fetch(`${url2}/app.js`, {
+        headers: { Origin: url2, "Accept-Encoding": "gzip" },
+      });
+      expect(gzRes.status).toBe(200);
+      const vary = (gzRes.headers.get("vary") ?? "").toLowerCase();
+      expect(vary).toContain("origin");
+      expect(vary).toContain("accept-encoding");
+
+      // 2. Multiplayer room is purged immediately on DELETE /api/sessions/:id + sftp.delete recorded in audit
+      await tr2.openSsh({
+        sessionId: sid,
+        host: {
+          address: "127.0.0.1",
+          port: sshPort,
+          username: "tester",
+          privateKeyPem: clientKeys.privateKeyPem,
+          expectedFingerprintSha256: serverHostFp,
+        },
+      });
+      await tr2.sftpWriteFile(sid, "/audit-me.txt", "temp");
+      await tr2.sftpDelete(sid, "/audit-me.txt", false);
+
+      const roomRes = await fetch(`${url2}/api/multiplayer/rooms`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: sid, mode: "read-only" }),
+      });
+      const { roomId } = (await roomRes.json()) as { roomId: string };
+      await tr2.closeSession(sid);
+
+      const { WebSocket: WsClient } = await import("ws");
+      const errMsg = await new Promise<string>((resolve, reject) => {
+        const ws = new WsClient(`${url2.replace("http", "ws")}/ws`, { headers: { Origin: url2 } });
+        ws.on("open", () => ws.send(JSON.stringify({ type: "multiplayer-join", roomId })));
+        ws.on("message", (buf) => {
+          const parsed = JSON.parse(String(buf)) as { type: string; message?: string };
+          if (parsed.type === "multiplayer-error") {
+            ws.close();
+            resolve(parsed.message ?? "");
+          }
+        });
+        ws.on("error", reject);
+      });
+      expect(errMsg).toContain("не найдена");
+
+      const { logs } = await tr2.listAuditLogs();
+      expect(logs.some((l) => l.action === "sftp.delete" && l.target.includes("/audit-me.txt"))).toBe(true);
+
+      // 3. POST /api/audit rate limit (60/min -> 61st fails with 429)
+      let hit429 = false;
+      for (let i = 0; i < 65; i += 1) {
+        const aRes = await fetch(`${url2}/api/audit`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "test.rate", target: `n-${i}` }),
+        });
+        if (aRes.status === 429) {
+          hit429 = true;
+          break;
+        }
+      }
+      expect(hit429).toBe(true);
+    } finally {
+      tr2.dispose();
+      gw2.server.closeAllConnections?.();
+      await gw2.closeAll();
+      await fs.rm(isolatedDir, { recursive: true, force: true });
+      if (prevStatic === undefined) delete process.env.TERMINVOX_STATIC_DIR;
+      else process.env.TERMINVOX_STATIC_DIR = prevStatic;
+    }
+  });
 });
