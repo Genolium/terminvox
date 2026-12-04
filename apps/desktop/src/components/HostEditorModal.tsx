@@ -43,6 +43,7 @@ export function HostEditorModal() {
   const [agentForwarding, setAgentForwarding] = useState(false);
   const [importText, setImportText] = useState("");
   const [importResult, setImportResult] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -155,7 +156,7 @@ export function HostEditorModal() {
         setImportResult("Не найдено записей Host в формате OpenSSH config или PuTTY .reg");
         return;
       }
-      const { hosts, tunnels } = buildImportedEntities(drafts, snapshot.vaults[0].id, groupId || null);
+      const { hosts, tunnels } = buildImportedEntities(drafts, snapshot.vaults[0]?.id ?? "vault_personal", groupId || null);
       await persistSnapshot({
         ...snapshot,
         hosts: [...hosts, ...snapshot.hosts],
@@ -179,19 +180,30 @@ export function HostEditorModal() {
         tab === "host" ? (
           <div style={{ display: "flex", justifyContent: "space-between", width: "100%", gap: 8, flexWrap: "wrap" }}>
             {existing ? (
-              <Button
-                destructive
-                onClick={async () => {
-                  try {
-                    await deleteHost(existing.id);
-                    closeHostModal();
-                  } catch (err) {
-                    setSaveError(err instanceof Error ? err.message : String(err));
-                  }
-                }}
-              >
-                Удалить
-              </Button>
+              confirmDelete ? (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <Button
+                    destructive
+                    variant="filled"
+                    onClick={async () => {
+                      try {
+                        await deleteHost(existing.id);
+                        setConfirmDelete(false);
+                        closeHostModal();
+                      } catch (err) {
+                        setSaveError(err instanceof Error ? err.message : String(err));
+                      }
+                    }}
+                  >
+                    Подтвердить удаление
+                  </Button>
+                  <Button onClick={() => setConfirmDelete(false)}>Отмена</Button>
+                </div>
+              ) : (
+                <Button destructive onClick={() => setConfirmDelete(true)}>
+                  Удалить
+                </Button>
+              )
             ) : (
               <span />
             )}
@@ -390,7 +402,9 @@ export function HostEditorModal() {
             />
           </div>
           {saveError && (
-            <div style={{ gridColumn: "1 / -1", fontSize: 12.5, color: "var(--tvx-danger)" }}>{saveError}</div>
+            <div role="alert" style={{ gridColumn: "1 / -1", fontSize: 12.5, color: "var(--tvx-danger)" }}>
+              {saveError}
+            </div>
           )}
           <div style={{ gridColumn: "1 / -1", display: "flex", justifyContent: "space-between", paddingTop: 6 }}>
             <span style={{ fontSize: 12.5 }}>Legacy KEX (Cisco/MikroTik sha1/cbc)</span>

@@ -67,7 +67,7 @@ test("tvx health, doctor, probe, tunnel stop, ai, and audit strip ANSI/guard dat
   const server = http.createServer((req, res) => {
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/api/health") {
-      res.end(JSON.stringify({ ok: true, version: "2.6.0", platform: "linux", cwd: "/" }));
+      res.end(JSON.stringify({ ok: true, version: "2.7.0", platform: "linux", cwd: "/" }));
       return;
     }
     if (req.url === "/api/audit") {
@@ -94,11 +94,22 @@ test("tvx health, doctor, probe, tunnel stop, ai, and audit strip ANSI/guard dat
       return;
     }
     if (req.url === "/api/hosts/probe" && req.method === "POST") {
-      res.end(
-        JSON.stringify({
-          results: [{ id: "cli_0", reachable: true, rttMs: 12, banner: "SSH-2.0-OpenSSH_9.6\x1b[31m" }],
-        })
-      );
+      let body = "";
+      req.on("data", (d) => (body += d.toString("utf8")));
+      req.on("end", () => {
+        const parsed = JSON.parse(body || "{}");
+        res.end(
+          JSON.stringify({
+            targets: parsed.targets ?? [],
+            results: (parsed.targets ?? []).map((_t, idx) => ({
+              id: `cli_${idx}`,
+              reachable: true,
+              rttMs: 12,
+              banner: "SSH-2.0-OpenSSH_9.6\x1b[31m",
+            })),
+          })
+        );
+      });
       return;
     }
     if (req.url?.startsWith("/api/tunnels/") && req.method === "DELETE") {
@@ -158,8 +169,78 @@ test("tvx health, doctor, probe, tunnel stop, ai, and audit strip ANSI/guard dat
     assert.match(a.stdout, /ops@example\.com/);
     assert.match(a.stdout, /ssh\.open -> prod-1/);
     assert.match(a.stdout, /unknown-time .* audit\.bad_ts/);
+
+    const p6 = await runTvx(["probe", "[2001:db8::1]:2222", "2001:db8::1", "--json"], env);
+    assert.equal(p6.code, 0);
+    const p6Json = JSON.parse(p6.stdout);
+    assert.equal(p6Json.length, 2);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await fs.rm(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("tvx probe parser handles IPv6 bracketed and bare targets accurately and keygen validates --out", async () => {
+  const receivedBodies = [];
+  const server = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/api/hosts/probe" && req.method === "POST") {
+      let body = "";
+      req.on("data", (d) => (body += d.toString("utf8")));
+      req.on("end", () => {
+        const parsed = JSON.parse(body || "{}");
+        receivedBodies.push(parsed.targets);
+        res.end(
+          JSON.stringify({
+            results: (parsed.targets || []).map((t) => ({ id: t.id, reachable: true, rttMs: 4 })),
+          })
+        );
+      });
+      return;
+    }
+    if (req.url === "/api/keys/generate" && req.method === "POST") {
+      res.end(
+        JSON.stringify({
+          algorithm: "ed25519",
+          publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForCliTest ci",
+          privateKeyPem: "-----BEGIN OPENSSH PRIVATE KEY-----\nMOCK\n-----END OPENSSH PRIVATE KEY-----\n",
+          fingerprintSha256: "SHA256:mockfp",
+        })
+      );
+      return;
+    }
+    res.statusCode = 404;
+    res.end("{}");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "tvx-cli-ipv6-"));
+  const env = { HOME: tmpDir, USERPROFILE: tmpDir, TERMINVOX_GATEWAY_URL: `http://127.0.0.1:${port}` };
+
+  try {
+    const p = await runTvx(["probe", "[2001:db8::1]:2222", "2001:db8::1", "--json"], env);
+    assert.equal(p.code, 0);
+    assert.deepEqual(receivedBodies[0], [
+      { id: "cli_0", address: "2001:db8::1", port: 2222 },
+      { id: "cli_1", address: "2001:db8::1", port: 22 },
+    ]);
+
+    const keyOut = path.join(tmpDir, "id_test_ed25519");
+    const kg = await runTvx(["keygen", "ed25519", "--out", keyOut, "--json"], env);
+    assert.equal(kg.code, 0);
+    const kgJson = JSON.parse(kg.stdout);
+    assert.ok(kgJson.publicKey.startsWith("ssh-ed25519 "));
+    const written = await fs.readFile(keyOut, "utf8");
+    assert.match(written, /BEGIN OPENSSH PRIVATE KEY/);
+    if (process.platform !== "win32") {
+      const st = await fs.stat(keyOut);
+      assert.equal(st.mode & 0o777, 0o600);
+    }
+
+    const badKg = await runTvx(["keygen", "--out"], env);
+    assert.notEqual(badKg.code, 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

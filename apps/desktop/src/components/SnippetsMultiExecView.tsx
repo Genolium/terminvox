@@ -1,24 +1,42 @@
 import { useMemo, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { Button, Checkbox, Input, Modal, SearchField } from "glisse";
 import {
   extractSnippetParams,
   parseSafeJson,
+  randomUuid,
   renderSnippet,
   resolveEffectiveHostConfig,
+  tickHlc,
   type SnippetRecord,
 } from "@terminvox/core";
-import type { MultiExecItemResult } from "@terminvox/transport";
+import type { MultiExecItemResult, SshConnectRequest } from "@terminvox/transport";
 import { backend, formatLocalDateStamp, getActiveTabSessionId, useTerminvoxStore } from "../store/useTerminvoxStore";
 import { downloadTextFile } from "../utils/downloadBlob";
 
 export function SnippetsMultiExecView() {
-  const snapshot = useTerminvoxStore((s) => s.snapshot);
-  const addSnippet = useTerminvoxStore((s) => s.addSnippet);
+  const { snapHosts, snapSnippets, snapKnownHosts, defaultVaultId } = useTerminvoxStore(
+    useShallow((s) => ({
+      snapHosts: s.snapshot.hosts,
+      snapSnippets: s.snapshot.snippets,
+      snapKnownHosts: s.snapshot.knownHosts,
+      defaultVaultId: s.snapshot.vaults[0]?.id ?? "vault_personal",
+    }))
+  );
   const upsertSnippet = useTerminvoxStore((s) => s.upsertSnippet);
   const deleteSnippet = useTerminvoxStore((s) => s.deleteSnippet);
-  const tabs = useTerminvoxStore((s) => s.tabs);
-  const activeTabId = useTerminvoxStore((s) => s.activeTabId);
-  const sessions = useTerminvoxStore((s) => s.sessions);
+  const persistSnapshot = useTerminvoxStore((s) => s.persistSnapshot);
+  const { activeSessionId, activeSessionTitle, activeSessionHostConfig } = useTerminvoxStore(
+    useShallow((s) => {
+      const sid = getActiveTabSessionId(s.tabs, s.activeTabId);
+      const sess = sid ? s.sessions[sid] : undefined;
+      return {
+        activeSessionId: sid,
+        activeSessionTitle: sess?.title,
+        activeSessionHostConfig: sess?.hostConfig,
+      };
+    })
+  );
   const sendTerminalInput = useTerminvoxStore((s) => s.sendTerminalInput);
   const setSection = useTerminvoxStore((s) => s.setSection);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
@@ -26,10 +44,10 @@ export function SnippetsMultiExecView() {
   const recordCommand = useTerminvoxStore((s) => s.recordCommand);
 
   const hosts = useMemo(
-    () => snapshot.hosts.filter((h) => !h.deleted && h.protocol === "ssh"),
-    [snapshot.hosts]
+    () => snapHosts.filter((h) => !h.deleted && h.protocol === "ssh"),
+    [snapHosts]
   );
-  const snippets = useMemo(() => snapshot.snippets.filter((s) => !s.deleted), [snapshot.snippets]);
+  const snippets = useMemo(() => snapSnippets.filter((s) => !s.deleted), [snapSnippets]);
 
   const [selectedHostIds, setSelectedHostIds] = useState<string[]>(hosts.slice(0, 2).map((h) => h.id));
   const [multiCmd, setMultiCmd] = useState("");
@@ -44,22 +62,38 @@ export function SnippetsMultiExecView() {
   const [newTags, setNewTags] = useState("");
   const [snippetQuery, setSnippetQuery] = useState("");
   const [folderFilter, setFolderFilter] = useState("all");
+  const [confirmDeleteSnippetId, setConfirmDeleteSnippetId] = useState<string | null>(null);
   const [paramSnippet, setParamSnippet] = useState<SnippetRecord | null>(null);
   const [paramValues, setParamValues] = useState<Record<string, string>>({});
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
-  const activeSessionId = getActiveTabSessionId(tabs, activeTabId);
-  const activeSession = activeSessionId ? sessions[activeSessionId] : undefined;
-
-  const hostTemplateContext = useMemo((): Record<string, string> => {
-    if (!activeSession) return {};
+  const { hostTemplateContext, resolvedHostForTemplate } = useMemo(() => {
+    if (!activeSessionId) {
+      return { hostTemplateContext: {} as Record<string, string>, resolvedHostForTemplate: undefined };
+    }
+    const baseHost = activeSessionHostConfig;
+    let resolvedUser = baseHost?.username ?? "";
+    if (baseHost) {
+      const snap = useTerminvoxStore.getState().snapshot;
+      const gMap = new Map(snap.groups.map((g) => [g.id, g]));
+      const iMap = new Map(snap.identities.map((i) => [i.id, i]));
+      const kMap = new Map(snap.keys.map((k) => [k.id, k]));
+      resolvedUser = resolveEffectiveHostConfig(baseHost, gMap, iMap, kMap, snap.defaultThemeId).username || resolvedUser;
+    }
+    const label = baseHost?.label ?? activeSessionTitle ?? "";
+    const address = baseHost?.address ?? "";
+    const port = baseHost?.port ?? 22;
     return {
-      "host.label": activeSession.hostConfig?.label ?? activeSession.title ?? "",
-      "host.address": activeSession.hostConfig?.address ?? "",
-      "host.port": String(activeSession.hostConfig?.port ?? 22),
-      "host.username": activeSession.hostConfig?.username ?? "",
+      hostTemplateContext: {
+        "host.label": label,
+        "host.address": address,
+        "host.ip": address,
+        "host.port": String(port),
+        "host.user": resolvedUser,
+      },
+      resolvedHostForTemplate: baseHost ? { ...baseHost, username: resolvedUser } : undefined,
     };
-  }, [activeSession]);
+  }, [activeSessionId, activeSessionTitle, activeSessionHostConfig]);
 
   const folders = useMemo(() => {
     const set = new Set<string>();
@@ -87,8 +121,8 @@ export function SnippetsMultiExecView() {
     [selectedHostIds, hosts]
   );
   const knownByEndpoint = useMemo(
-    () => new Map(snapshot.knownHosts.filter((k) => !k.deleted).map((k) => [`${k.host}:${k.port}`, k])),
-    [snapshot.knownHosts]
+    () => new Map(snapKnownHosts.filter((k) => !k.deleted).map((k) => [`${k.host}:${k.port}`, k])),
+    [snapKnownHosts]
   );
 
   const handleRunMultiExec = async () => {
@@ -97,15 +131,36 @@ export function SnippetsMultiExecView() {
     setMultiError(null);
     setRunning(true);
     try {
-      const groupsMap = new Map(snapshot.groups.map((g) => [g.id, g]));
-      const idsMap = new Map(snapshot.identities.map((i) => [i.id, i]));
-      const keysMap = new Map(snapshot.keys.map((k) => [k.id, k]));
+      const snap = useTerminvoxStore.getState().snapshot;
+      const groupsMap = new Map(snap.groups.map((g) => [g.id, g]));
+      const idsMap = new Map(snap.identities.map((i) => [i.id, i]));
+      const keysMap = new Map(snap.keys.map((k) => [k.id, k]));
+
+      const hostsById = new Map(snap.hosts.map((x) => [x.id, x]));
 
       const targets = hosts
         .filter((h) => activeSelectedIds.includes(h.id))
         .map((h) => {
-          const eff = resolveEffectiveHostConfig(h, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
+          const eff = resolveEffectiveHostConfig(h, groupsMap, idsMap, keysMap, snap.defaultThemeId);
           const known = knownByEndpoint.get(`${h.address}:${h.port}`);
+          let jumpHost: SshConnectRequest["host"]["jumpHost"] | undefined;
+          if (eff.jumpHostId) {
+            const jHost = hostsById.get(eff.jumpHostId);
+            if (jHost) {
+              const jEff = resolveEffectiveHostConfig(jHost, groupsMap, idsMap, keysMap, snap.defaultThemeId);
+              const jKnown = knownByEndpoint.get(`${jHost.address}:${jHost.port}`);
+              jumpHost = {
+                address: jHost.address,
+                port: jHost.port,
+                username: jEff.username,
+                password: jEff.password,
+                privateKeyPem: jEff.privateKeyPem,
+                passphrase: jEff.passphrase,
+                expectedFingerprintSha256: jKnown?.fingerprintSha256,
+                trustOnFirstUse: !jKnown,
+              };
+            }
+          }
           return {
             hostId: h.id,
             label: h.label,
@@ -119,6 +174,9 @@ export function SnippetsMultiExecView() {
               expectedFingerprintSha256: known?.fingerprintSha256,
               trustOnFirstUse: !known,
               legacyKex: h.legacyKex,
+              agentForwarding: h.agentForwarding,
+              keepAliveSec: h.keepAliveSec,
+              jumpHost,
             },
           };
         });
@@ -143,7 +201,7 @@ export function SnippetsMultiExecView() {
       setParamSnippet(snip);
       return;
     }
-    const cmd = renderSnippet(snip.script, hostTemplateContext);
+    const cmd = renderSnippet(snip.script, hostTemplateContext, resolvedHostForTemplate);
     if (activeSessionId) {
       sendTerminalInput(activeSessionId, cmd + "\r");
       setSection("shell");
@@ -198,25 +256,36 @@ export function SnippetsMultiExecView() {
               className="tvx-sr-only"
               onChange={async (e) => {
                 const file = e.target.files?.[0];
-                const vaultId = snapshot.vaults[0]?.id;
+                const vaultId = defaultVaultId;
                 if (!file || !vaultId) return;
                 setMultiError(null);
                 try {
                   const parsed = parseSafeJson<unknown>(await file.text());
                   if (!Array.isArray(parsed)) throw new Error("Ожидается JSON-массив сниппетов");
+                  const now = Date.now();
+                  const batch: SnippetRecord[] = [];
                   for (const item of parsed.slice(0, 100)) {
                     if (!item || typeof item !== "object") continue;
                     const obj = item as Record<string, unknown>;
                     const name = typeof obj.name === "string" ? obj.name.trim() : "";
                     const script = typeof obj.script === "string" ? obj.script.trim() : "";
                     if (!name || !script) continue;
-                    await addSnippet({
+                    batch.push({
+                      id: `snip_${randomUuid().slice(0, 8)}`,
                       vaultId,
                       packageName: typeof obj.packageName === "string" && obj.packageName.trim() ? obj.packageName.trim() : "Imported",
                       name: name.slice(0, 100),
                       script: script.slice(0, 4000),
                       tags: Array.isArray(obj.tags) ? obj.tags.filter((t): t is string => typeof t === "string").slice(0, 10) : [],
+                      updatedAt: now,
+                      hlc: tickHlc(`${now}:0:desktop`, now, "desktop"),
                     });
+                  }
+                  if (batch.length > 0) {
+                    const snap = useTerminvoxStore.getState().snapshot;
+                    await persistSnapshot({ ...snap, snippets: [...batch, ...snap.snippets] });
+                  } else {
+                    setMultiError("В файле не найдено валидных сниппетов (нужны name и script).");
                   }
                 } catch (err) {
                   setMultiError(err instanceof Error ? err.message : String(err));
@@ -272,8 +341,12 @@ export function SnippetsMultiExecView() {
             size="sm"
             variant="filled"
             onClick={async () => {
-              const vaultId = snapshot.vaults[0]?.id;
-              if (!newName.trim() || !newScript.trim() || !vaultId) return;
+              const vaultId = defaultVaultId;
+              if (!newName.trim() || !newScript.trim()) {
+                setMultiError("Укажите название и команду сниппета.");
+                return;
+              }
+              if (!vaultId) return;
               setMultiError(null);
               try {
                 const tags = newTags
@@ -409,27 +482,44 @@ export function SnippetsMultiExecView() {
                   >
                     Изм.
                   </Button>
-                  <Button size="sm" onClick={() => setMultiCmd(renderSnippet(snip.script, hostTemplateContext))}>
+                  <Button size="sm" onClick={() => setMultiCmd(renderSnippet(snip.script, hostTemplateContext, resolvedHostForTemplate))}>
                     В MultiExec
                   </Button>
                   <Button size="sm" variant="filled" onClick={() => launchSnippet(snip)}>
                     Запустить
                   </Button>
-                  <Button
-                    size="sm"
-                    destructive
-                    aria-label={`Удалить сниппет ${snip.name}`}
-                    onClick={async () => {
-                      setMultiError(null);
-                      try {
-                        await deleteSnippet(snip.id);
-                      } catch (err) {
-                        setMultiError(err instanceof Error ? err.message : String(err));
-                      }
-                    }}
-                  >
-                    ×
-                  </Button>
+                  {confirmDeleteSnippetId === snip.id ? (
+                    <>
+                      <Button
+                        size="sm"
+                        destructive
+                        variant="filled"
+                        onClick={async () => {
+                          setMultiError(null);
+                          try {
+                            await deleteSnippet(snip.id);
+                            setConfirmDeleteSnippetId(null);
+                          } catch (err) {
+                            setMultiError(err instanceof Error ? err.message : String(err));
+                          }
+                        }}
+                      >
+                        Удалить
+                      </Button>
+                      <Button size="sm" onClick={() => setConfirmDeleteSnippetId(null)}>
+                        Отмена
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      size="sm"
+                      destructive
+                      aria-label={`Удалить сниппет ${snip.name}`}
+                      onClick={() => setConfirmDeleteSnippetId(snip.id)}
+                    >
+                      ×
+                    </Button>
+                  )}
                 </div>
               </div>
             ))
@@ -459,18 +549,38 @@ export function SnippetsMultiExecView() {
             </Button>
           </div>
         ) : (
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
-            {hosts.map((h) => (
-              <label key={h.id} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, cursor: "pointer" }}>
-                <Checkbox
-                  checked={selectedHostIds.includes(h.id)}
-                  onCheckedChange={(chk) =>
-                    setSelectedHostIds((prev) => (chk ? [...prev, h.id] : prev.filter((id) => id !== h.id)))
-                  }
-                />
-                <span>{h.label}</span>
-              </label>
-            ))}
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <Button size="sm" onClick={() => setSelectedHostIds(hosts.map((h) => h.id))}>
+                Выбрать все
+              </Button>
+              <Button size="sm" onClick={() => setSelectedHostIds([])}>
+                Снять все
+              </Button>
+              {hosts.some((h) => h.environment === "prod") && (
+                <Button size="sm" onClick={() => setSelectedHostIds(hosts.filter((h) => h.environment === "prod").map((h) => h.id))}>
+                  PROD
+                </Button>
+              )}
+              {hosts.some((h) => h.environment === "dev") && (
+                <Button size="sm" onClick={() => setSelectedHostIds(hosts.filter((h) => h.environment === "dev").map((h) => h.id))}>
+                  DEV
+                </Button>
+              )}
+            </div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
+              {hosts.map((h) => (
+                <label key={h.id} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, cursor: "pointer" }}>
+                  <Checkbox
+                    checked={selectedHostIds.includes(h.id)}
+                    onCheckedChange={(chk) =>
+                      setSelectedHostIds((prev) => (chk ? [...prev, h.id] : prev.filter((id) => id !== h.id)))
+                    }
+                  />
+                  <span>{h.label}</span>
+                </label>
+              ))}
+            </div>
           </div>
         )}
 
@@ -619,7 +729,11 @@ export function SnippetsMultiExecView() {
               variant="filled"
               onClick={() => {
                 if (!paramSnippet) return;
-                const rendered = renderSnippet(paramSnippet.script, { ...hostTemplateContext, ...paramValues });
+                const rendered = renderSnippet(
+                  paramSnippet.script,
+                  { ...hostTemplateContext, ...paramValues },
+                  resolvedHostForTemplate
+                );
                 setParamSnippet(null);
                 if (activeSessionId) {
                   sendTerminalInput(activeSessionId, rendered + "\r");

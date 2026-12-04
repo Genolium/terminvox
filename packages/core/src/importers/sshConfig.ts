@@ -372,6 +372,23 @@ export function parseQuickConnect(rawInput: string): QuickConnectTarget | null {
     };
   }
 
+  // Handle standard ssh://user@host:port or ssh://[2001:db8::1]:2222 URIs cleanly
+  if (/^ssh:\/\//i.test(input)) {
+    const rest = input.slice(6).replace(/[/?#].*$/, "");
+    if (!rest) return null;
+    const atPos = rest.lastIndexOf("@");
+    const uriUser = atPos !== -1 ? safeDecodeUriComponent(rest.slice(0, atPos)).trim() || undefined : undefined;
+    const authority = atPos !== -1 ? rest.slice(atPos + 1) : rest;
+    const parsedUriHost = splitHostAndPort(authority);
+    if (!parsedUriHost.host || /\s/.test(parsedUriHost.host)) return null;
+    return {
+      protocol: "ssh",
+      username: uriUser,
+      address: parsedUriHost.host,
+      port: parsedUriHost.port ?? 22,
+    };
+  }
+
   const tokens = splitShellTokens(input);
   if (tokens.length === 0) return null;
   let i = 0;

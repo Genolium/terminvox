@@ -37,11 +37,11 @@ function enqueueFileOp(filePath: string, task: () => Promise<void>): Promise<voi
  * Serializes and atomically writes JSON to disk via temp-file + rename with restrictive 0o600 permissions.
  * Cleans up temp files on error and prevents partial-file corruption under concurrent writes.
  */
-export async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
+export async function writeJsonAtomic(filePath: string, data: unknown, compact = false): Promise<void> {
   await enqueueFileOp(filePath, async () => {
     await fs.mkdir(path.dirname(filePath), { recursive: true });
     const tmp = `${filePath}.${crypto.randomBytes(6).toString("hex")}.tmp`;
-    const body = JSON.stringify(data, null, 2);
+    const body = compact ? JSON.stringify(data) : JSON.stringify(data, null, 2);
     try {
       await fs.writeFile(tmp, body, { encoding: "utf8", mode: 0o600 });
       await renameWithWindowsRetry(tmp, filePath);

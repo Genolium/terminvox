@@ -90,3 +90,9 @@ server {
 node scripts/generate-icons.mjs
 npm run tauri --prefix apps/desktop -- icon src-tauri/icons/icon-manifest.json
 ```
+
+Сквозная E2E-проверка собранного Web PWA и Gateway локально:
+```bash
+npm run build
+npm run test:e2e
+```

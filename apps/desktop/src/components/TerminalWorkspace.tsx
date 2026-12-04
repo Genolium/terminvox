@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import "@xterm/xterm/css/xterm.css";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
@@ -57,7 +58,7 @@ const TerminalPane = memo(function TerminalPane({
   session: LiveSession;
   isVisible: boolean;
   isZoomed: boolean;
-  onToggleZoom: () => void;
+  onToggleZoom: (tabId: string, paneId: string) => void;
 }) {
   const paneRef = useRef<HTMLElement | null>(null);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
@@ -68,6 +69,10 @@ const TerminalPane = memo(function TerminalPane({
   const highlighterRef = useRef<TerminalSyntaxHighlighter | null>(null);
   const appliedSyntaxRef = useRef<boolean | null>(null);
   const suggestionCtrlRef = useRef<SuggestionController | null>(null);
+  const lastSentSizeRef = useRef<{ cols: number; rows: number } | null>(null);
+  const optionsMountedRef = useRef(false);
+  const isVisibleRef = useRef(isVisible);
+  isVisibleRef.current = isVisible;
 
   const setActivePane = useTerminvoxStore((s) => s.setActivePane);
   const sendTerminalInput = useTerminvoxStore((s) => s.sendTerminalInput);
@@ -78,7 +83,8 @@ const TerminalPane = memo(function TerminalPane({
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
   const openLocationInSftp = useTerminvoxStore((s) => s.openLocationInSftp);
   const toggleBroadcast = useTerminvoxStore((s) => s.toggleBroadcast);
-  const broadcastEnabled = useTerminvoxStore((s) => s.broadcastEnabled);
+  const isInBroadcast = useTerminvoxStore((s) => s.broadcastEnabled && s.broadcastSessionIds.includes(session.id));
+  const broadcastCount = useTerminvoxStore((s) => (s.broadcastEnabled ? s.broadcastSessionIds.length : 0));
   const setSessionTheme = useTerminvoxStore((s) => s.setSessionTheme);
   const customThemes = useTerminvoxStore((s) => s.snapshot.customThemes);
   const keys = useTerminvoxStore((s) => s.snapshot.keys);
@@ -125,8 +131,10 @@ const TerminalPane = memo(function TerminalPane({
   const [recording, setRecording] = useState(false);
   const castStartRef = useRef<number>(0);
   const castEventsRef = useRef<Array<[number, "o", string]>>([]);
+  const castBytesRef = useRef(0);
   const recordingRef = useRef(false);
   recordingRef.current = recording;
+  const toggleRecordingRef = useRef<() => void>(() => {});
 
   const isMobileViewport = useIsMobile(860);
   const theme = useMemo(() => getThemeById(session.themeId, customThemes), [session.themeId, customThemes]);
@@ -264,13 +272,21 @@ const TerminalPane = memo(function TerminalPane({
 
       if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey) {
         const lower = ev.key.toLowerCase();
-        if (lower === "f" || lower === "i") {
+        if (lower === "f" || lower === "i" || ev.key === "=" || ev.key === "+" || ev.key === "-" || ev.key === "0") {
           return false;
         }
       }
 
       return suggestionCtrlRef.current?.handleCustomKey(ev) ?? true;
     });
+
+    const syncPtySize = (cols: number, rows: number) => {
+      if (!isVisibleRef.current) return;
+      const prev = lastSentSizeRef.current;
+      if (prev && prev.cols === cols && prev.rows === rows) return;
+      lastSentSizeRef.current = { cols, rows };
+      backend.resizeTerminal(session.id, cols, rows);
+    };
 
     const dataSub = term.onData((rawData) => {
       const data = applyTouchModifiers(session.id, rawData);
@@ -286,24 +302,51 @@ const TerminalPane = memo(function TerminalPane({
       suggestionCtrlRef.current?.scheduleAnchor();
     });
 
-    const unsubStream = subscribeSessionData(session.id, (chunk) => {
-      term.write(highlighter.processChunk(chunk, term.buffer.active.type === "alternate"));
+    let pendingRaw = "";
+    let writeRaf: number | null = null;
+    const flushPending = () => {
+      writeRaf = null;
+      if (!pendingRaw) return;
+      const batch = pendingRaw;
+      pendingRaw = "";
+      const isAlt = term.buffer.active.type === "alternate";
+      const output = batch.length > 32_768 ? batch : highlighter.processChunk(batch, isAlt);
+      term.write(output);
       if (recordingRef.current) {
         const dt = (performance.now() - castStartRef.current) / 1000;
-        castEventsRef.current.push([Number(dt.toFixed(4)), "o", chunk]);
+        castEventsRef.current.push([Number(dt.toFixed(4)), "o", batch]);
+        castBytesRef.current += batch.length;
+        if (castEventsRef.current.length >= 100_000 || castBytesRef.current >= 25 * 1024 * 1024) {
+          toggleRecordingRef.current();
+        }
+      }
+    };
+
+    const unsubStream = subscribeSessionData(session.id, (chunk) => {
+      pendingRaw += chunk;
+      if (pendingRaw.length >= 65_536) {
+        if (writeRaf !== null) {
+          cancelAnimationFrame(writeRaf);
+          writeRaf = null;
+        }
+        flushPending();
+        return;
+      }
+      if (writeRaf === null) {
+        writeRaf = requestAnimationFrame(flushPending);
       }
     });
 
     let resizeRaf: number | null = null;
     const resizeObs = new ResizeObserver(() => {
-      if (el.clientWidth === 0 || el.clientHeight === 0) return;
+      if (!isVisibleRef.current || el.clientWidth === 0 || el.clientHeight === 0) return;
       if (resizeRaf !== null) return;
       resizeRaf = requestAnimationFrame(() => {
         resizeRaf = null;
-        if (el.clientWidth === 0 || el.clientHeight === 0) return;
+        if (!isVisibleRef.current || el.clientWidth === 0 || el.clientHeight === 0) return;
         try {
           fit.fit();
-          backend.resizeTerminal(session.id, term.cols, term.rows);
+          syncPtySize(term.cols, term.rows);
           suggestionCtrlRef.current?.scheduleAnchor();
         } catch {
           // Ignore transient layout ticks
@@ -314,6 +357,7 @@ const TerminalPane = memo(function TerminalPane({
 
     return () => {
       if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
+      if (writeRaf !== null) cancelAnimationFrame(writeRaf);
       el.removeEventListener("paste", onDomPaste, true);
       el.removeEventListener("contextmenu", onContextMenu);
       resizeObs.disconnect();
@@ -326,6 +370,8 @@ const TerminalPane = memo(function TerminalPane({
       highlighter.reset();
       highlighterRef.current = null;
       appliedSyntaxRef.current = null;
+      lastSentSizeRef.current = null;
+      optionsMountedRef.current = false;
       termRef.current = null;
       fitRef.current = null;
       searchRef.current = null;
@@ -386,8 +432,13 @@ const TerminalPane = memo(function TerminalPane({
       if (!el || el.clientWidth === 0 || el.clientHeight === 0) return;
       try {
         fitRef.current?.fit();
-        if (termRef.current) {
-          backend.resizeTerminal(session.id, termRef.current.cols, termRef.current.rows);
+        const t = termRef.current;
+        if (t) {
+          const prev = lastSentSizeRef.current;
+          if (!prev || prev.cols !== t.cols || prev.rows !== t.rows) {
+            lastSentSizeRef.current = { cols: t.cols, rows: t.rows };
+            backend.resizeTerminal(session.id, t.cols, t.rows);
+          }
         }
       } catch {
         // Ignore transient layout tick
@@ -400,12 +451,21 @@ const TerminalPane = memo(function TerminalPane({
   useEffect(() => {
     const term = termRef.current;
     if (!term) return;
+    if (!optionsMountedRef.current) {
+      optionsMountedRef.current = true;
+      return;
+    }
     term.options.fontSize = terminalFontSize;
     term.options.cursorBlink = cursorBlink;
     term.options.theme = mapThemeToXterm(theme);
+    if (!isVisibleRef.current) return;
     try {
       fitRef.current?.fit();
-      backend.resizeTerminal(session.id, term.cols, term.rows);
+      const prev = lastSentSizeRef.current;
+      if (!prev || prev.cols !== term.cols || prev.rows !== term.rows) {
+        lastSentSizeRef.current = { cols: term.cols, rows: term.rows };
+        backend.resizeTerminal(session.id, term.cols, term.rows);
+      }
     } catch {
       // Ignore unmounted/zero-size container
     }
@@ -450,7 +510,7 @@ const TerminalPane = memo(function TerminalPane({
       if (e.shiftKey) {
         if (e.key === "Enter") {
           e.preventDefault();
-          onToggleZoom();
+          onToggleZoom(tabId, paneId);
         } else if (lower === "d") {
           e.preventDefault();
           void splitPane(paneId, "vertical");
@@ -502,6 +562,7 @@ const TerminalPane = memo(function TerminalPane({
     reconnectSession,
     setTerminalFontSize,
     splitPane,
+    tabId,
   ]);
 
   useEffect(() => {
@@ -526,20 +587,43 @@ const TerminalPane = memo(function TerminalPane({
     }
   }, [session.id, session.kind]);
 
-  // Fetch immediately and auto-refresh every 5s while VoxPulse is open (avoids side effects inside setState updaters)
+  // Fetch immediately and poll sequentially every 5s while VoxPulse is open (prevents overlap & stale unmount sets)
   useEffect(() => {
     if (!pulseOpen || !isVisible) return;
-    void loadPulse();
-    const timer = window.setInterval(() => {
-      void loadPulse();
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [pulseOpen, isVisible, loadPulse]);
+    let cancelled = false;
+    let timer: number | undefined;
+
+    const pollLoop = async () => {
+      if (cancelled) return;
+      if (session.kind !== "ssh") {
+        setPulseError("VoxPulse доступен для активных SSH-сессий");
+        return;
+      }
+      setPulseError(null);
+      try {
+        const m = await backend.fetchVoxPulse(session.id);
+        if (!cancelled) setPulseData(m);
+      } catch (err) {
+        if (!cancelled) setPulseError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (!cancelled) {
+          timer = window.setTimeout(() => void pollLoop(), 5000);
+        }
+      }
+    };
+
+    void pollLoop();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [pulseOpen, isVisible, session.id, session.kind]);
 
   const toggleRecording = useCallback(() => {
     if (!recording) {
       castStartRef.current = performance.now();
       castEventsRef.current = [];
+      castBytesRef.current = 0;
       setRecording(true);
     } else {
       setRecording(false);
@@ -553,9 +637,12 @@ const TerminalPane = memo(function TerminalPane({
         title: session.title,
       });
       const lines = [header, ...castEventsRef.current.map((ev) => JSON.stringify(ev))].join("\n");
+      castEventsRef.current = [];
+      castBytesRef.current = 0;
       downloadTextFile(`${session.title.replace(/[^a-zA-Z0-9_-]/g, "_")}.cast`, lines, "application/x-asciicast");
     }
   }, [recording, session.title]);
+  toggleRecordingRef.current = toggleRecording;
 
   const runAiRequest = async (promptText: string) => {
     if (!promptText.trim()) return;
@@ -640,6 +727,8 @@ const TerminalPane = memo(function TerminalPane({
     [setTouchBarForced, touchBarForced]
   );
   const handleClosePane = useCallback(() => void closePane(paneId), [closePane, paneId]);
+  const handleReconnectPane = useCallback(() => void reconnectSession(paneId), [reconnectSession, paneId]);
+  const handleToggleZoomPane = useCallback(() => onToggleZoom(tabId, paneId), [onToggleZoom, tabId, paneId]);
 
   const activeKeys = useMemo(() => keys.filter((k) => !k.deleted), [keys]);
 
@@ -657,12 +746,12 @@ const TerminalPane = memo(function TerminalPane({
         flexDirection: "column",
         background: theme.background,
         borderTop:
-          broadcastEnabled
+          isInBroadcast
             ? "2px solid var(--tvx-warning)"
             : session.environment === "prod"
               ? "2px solid var(--tvx-danger)"
               : "2px solid transparent",
-        boxShadow: broadcastEnabled ? "inset 0 0 0 1px var(--tvx-warning)" : undefined,
+        boxShadow: isInBroadcast ? "inset 0 0 0 1px var(--tvx-warning)" : undefined,
         minWidth: 0,
         minHeight: 0,
       }}
@@ -682,7 +771,8 @@ const TerminalPane = memo(function TerminalPane({
         historyOpen={historyOpen}
         searchOpen={searchOpen}
         recording={recording}
-        broadcastEnabled={broadcastEnabled}
+        broadcastEnabled={isInBroadcast}
+        broadcastCount={broadcastCount}
         isZoomed={isZoomed}
         onOpenSftp={handleOpenSftp}
         onChangeTheme={handleChangeTheme}
@@ -701,7 +791,8 @@ const TerminalPane = memo(function TerminalPane({
         onSplitHorizontal={handleSplitHorizontal}
         onToggleBroadcast={toggleBroadcast}
         onToggleTouchBar={handleToggleTouchBar}
-        onToggleZoom={onToggleZoom}
+        onToggleZoom={handleToggleZoomPane}
+        onReconnect={handleReconnectPane}
         onClosePane={handleClosePane}
       />
 
@@ -840,7 +931,9 @@ const TerminalPane = memo(function TerminalPane({
         onCloseHistory={handleCloseHistory}
       />
 
-      {(isMobileViewport || touchBarForced) && isFocused && <TouchTerminalBar sessionId={session.id} />}
+      {(isMobileViewport || touchBarForced) && isFocused && (
+        <TouchTerminalBar sessionId={session.id} onPasteText={runPasteWithSafety} />
+      )}
 
       {aiOpen && (
         <VoxAiDrawer
@@ -910,7 +1003,7 @@ const TerminalPane = memo(function TerminalPane({
   );
 });
 
-function SplitLeafPane({
+const SplitLeafPane = memo(function SplitLeafPane({
   tabId,
   paneId,
   activePaneId,
@@ -925,7 +1018,7 @@ function SplitLeafPane({
   sessionId: string;
   isVisible: boolean;
   isZoomed: boolean;
-  onToggleZoom: () => void;
+  onToggleZoom: (tabId: string, paneId: string) => void;
 }) {
   const session = useTerminvoxStore((s) => s.sessions[sessionId]);
   if (!session) return null;
@@ -940,7 +1033,7 @@ function SplitLeafPane({
       onToggleZoom={onToggleZoom}
     />
   );
-}
+});
 
 export function TerminalWorkspace() {
   const isMobile = useIsMobile();
@@ -956,6 +1049,13 @@ export function TerminalWorkspace() {
 
   const [newShellChoice, setNewShellChoice] = useState<"auto" | "pwsh" | "cmd" | "wsl" | "bash" | "zsh">("auto");
   const [zoomedByTab, setZoomedByTab] = useState<Record<string, string | null>>({});
+
+  const handleToggleZoom = useCallback((tId: string, pId: string) => {
+    setZoomedByTab((prev) => ({
+      ...prev,
+      [tId]: prev[tId] === pId ? null : pId,
+    }));
+  }, []);
 
   // Ctrl+Tab / Ctrl+Shift+Tab switches workspace tabs when shell view is active
   useEffect(() => {
@@ -1042,8 +1142,13 @@ export function TerminalWorkspace() {
           gap: 8,
         }}
       >
-        <div className="tvx-no-scrollbar" style={{ display: "flex", alignItems: "center", gap: 6, overflowX: "auto", minWidth: 0 }}>
-          {tabs.map((tab) => {
+        <div
+          role="tablist"
+          aria-label="Вкладки терминала"
+          className="tvx-no-scrollbar"
+          style={{ display: "flex", alignItems: "center", gap: 6, overflowX: "auto", minWidth: 0 }}
+        >
+          {tabs.map((tab, tabIdx) => {
             const isActive = tab.id === activeTab.id;
             return (
               <div
@@ -1062,7 +1167,21 @@ export function TerminalWorkspace() {
               >
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  tabIndex={isActive ? 0 : -1}
                   onClick={() => setActiveTab(tab.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowRight") {
+                      e.preventDefault();
+                      const next = tabs[(tabIdx + 1) % tabs.length];
+                      if (next) setActiveTab(next.id);
+                    } else if (e.key === "ArrowLeft") {
+                      e.preventDefault();
+                      const prev = tabs[(tabIdx - 1 + tabs.length) % tabs.length];
+                      if (prev) setActiveTab(prev.id);
+                    }
+                  }}
                   style={{
                     border: "none",
                     background: "transparent",
@@ -1143,12 +1262,7 @@ export function TerminalWorkspace() {
                     sessionId={sessionId}
                     isVisible={vis}
                     isZoomed={isZoomed}
-                    onToggleZoom={() =>
-                      setZoomedByTab((prev) => ({
-                        ...prev,
-                        [tId]: prev[tId] === pId ? null : pId,
-                      }))
-                    }
+                    onToggleZoom={handleToggleZoom}
                   />
                 )}
               />

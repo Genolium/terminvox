@@ -4,6 +4,7 @@ import {
   decryptPayload,
   deriveMasterKeyAsync,
   encryptPayload,
+  extractSnippetParams,
   fromBase64,
   generateSalt,
   mergeVaultSnapshots,
@@ -11,6 +12,7 @@ import {
   parseSafeJson,
   pruneTombstones,
   randomUuid,
+  renderSnippet,
   resolveEffectiveHostConfig,
   tickHlc,
   toBase64,
@@ -98,7 +100,7 @@ export interface VoxAiConfig {
 
 const ONBOARDING_DONE_KEY = "terminvox_onboarding_done";
 const ACCOUNT_MODE_KEY = "terminvox_account_mode";
-const PLAIN_VAULT_KEY = "terminvox_plain_local_vault";
+export const PLAIN_VAULT_KEY = "terminvox_plain_local_vault";
 const FONT_SIZE_KEY = "terminvox_font_size";
 const CURSOR_BLINK_KEY = "terminvox_cursor_blink";
 const SYNTAX_HIGHLIGHT_KEY = "terminvox_syntax_highlight";
@@ -186,14 +188,15 @@ export const backend = createTransportBackend();
 
 const MAX_SESSION_BUFFER_CHARS = 256_000;
 const dataListeners = new Map<string, Set<(chunk: string) => void>>();
-const sessionBuffers = new Map<string, { chunks: string[]; totalLen: number }>();
+const sessionBuffers = new Map<string, { chunks: string[]; headIdx: number; totalLen: number }>();
 
 export function getSessionBuffer(sessionId: string): string {
   const entry = sessionBuffers.get(sessionId);
-  if (!entry || entry.chunks.length === 0) return "";
-  if (entry.chunks.length === 1) return entry.chunks[0];
-  const joined = entry.chunks.join("");
+  if (!entry || entry.headIdx >= entry.chunks.length) return "";
+  if (entry.headIdx === 0 && entry.chunks.length === 1) return entry.chunks[0];
+  const joined = entry.headIdx === 0 ? entry.chunks.join("") : entry.chunks.slice(entry.headIdx).join("");
   entry.chunks = [joined];
+  entry.headIdx = 0;
   entry.totalLen = joined.length;
   return joined;
 }
@@ -208,23 +211,28 @@ function appendSessionBuffer(sessionId: string, chunk: string): void {
     chunk.length > MAX_SESSION_BUFFER_CHARS ? chunk.slice(chunk.length - MAX_SESSION_BUFFER_CHARS) : chunk;
   let entry = sessionBuffers.get(sessionId);
   if (!entry) {
-    entry = { chunks: [normalizedChunk], totalLen: normalizedChunk.length };
+    entry = { chunks: [normalizedChunk], headIdx: 0, totalLen: normalizedChunk.length };
     sessionBuffers.set(sessionId, entry);
     return;
   }
   entry.chunks.push(normalizedChunk);
   entry.totalLen += normalizedChunk.length;
-  while (entry.totalLen > MAX_SESSION_BUFFER_CHARS && entry.chunks.length > 1) {
-    const head = entry.chunks[0];
+  while (entry.totalLen > MAX_SESSION_BUFFER_CHARS && entry.chunks.length - entry.headIdx > 1) {
+    const head = entry.chunks[entry.headIdx];
     if (entry.totalLen - head.length >= MAX_SESSION_BUFFER_CHARS) {
-      entry.chunks.shift();
+      entry.chunks[entry.headIdx] = "";
+      entry.headIdx += 1;
       entry.totalLen -= head.length;
     } else {
       const trim = entry.totalLen - MAX_SESSION_BUFFER_CHARS;
-      entry.chunks[0] = head.slice(trim);
+      entry.chunks[entry.headIdx] = head.slice(trim);
       entry.totalLen = MAX_SESSION_BUFFER_CHARS;
       break;
     }
+  }
+  if (entry.headIdx >= 64) {
+    entry.chunks = entry.chunks.slice(entry.headIdx);
+    entry.headIdx = 0;
   }
 }
 
@@ -521,7 +529,7 @@ export interface TerminvoxState {
   addSnippet: (snip: Omit<SnippetRecord, "id" | "updatedAt" | "hlc">) => Promise<void>;
   upsertSnippet: (snip: Partial<SnippetRecord> & { name: string; script: string }) => Promise<void>;
   deleteSnippet: (snippetId: string) => Promise<void>;
-  saveWorkspacePreset: (name: string) => Promise<void>;
+  saveWorkspacePreset: (name: string) => Promise<boolean>;
   deleteWorkspacePreset: (presetId: string) => Promise<void>;
   addCustomTheme: (theme: TerminalTheme) => Promise<void>;
   setDefaultTheme: (themeId: string) => Promise<void>;
@@ -682,9 +690,13 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           return { transfers: next.slice(0, 6) };
         });
       } else if (ev.type === "ws-status" && ev.status === "connected") {
+        set({ gatewayOnline: true, gatewayError: null });
         const st = get();
-        if (st.lifecycle === "ready" && st.authUser && st.masterKey) {
-          scheduleAutoSync(400);
+        if (st.lifecycle === "ready") {
+          void st.refreshTunnels();
+          if (st.authUser && st.masterKey) {
+            scheduleAutoSync(400);
+          }
         }
       }
     });
@@ -746,6 +758,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     const switchToShell = opts?.switchToShell !== false;
 
     let resultingTabId = "";
+    let replacedSessionId: string | undefined;
     set((s) => {
       const activeTab = s.tabs.find((t) => t.id === s.activeTabId) ?? s.tabs[0];
 
@@ -753,13 +766,24 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       if (opts?.targetPaneId) {
         const targetTab = s.tabs.find((t) => collectLeafPanes(t.root).some((p) => p.paneId === opts.targetPaneId));
         if (targetTab) {
+          const prevLeaf = collectLeafPanes(targetTab.root).find((p) => p.paneId === opts.targetPaneId);
+          replacedSessionId = prevLeaf?.sessionId;
           const updatedRoot = replaceLeafSession(targetTab.root, opts.targetPaneId, session.id);
           resultingTabId = targetTab.id;
+          const nextSessions = { ...s.sessions, [session.id]: session };
+          if (replacedSessionId && replacedSessionId !== session.id) {
+            delete nextSessions[replacedSessionId];
+          }
+          const nextBroadcastIds =
+            replacedSessionId && replacedSessionId !== session.id
+              ? s.broadcastSessionIds.map((id) => (id === replacedSessionId ? session.id : id))
+              : s.broadcastSessionIds;
           return {
             section: switchToShell ? "shell" : s.section,
             paletteOpen: false,
             tabs: s.tabs.map((t) => (t.id === targetTab.id ? { ...t, root: updatedRoot, activePaneId: paneId } : t)),
-            sessions: { ...s.sessions, [session.id]: session },
+            sessions: nextSessions,
+            broadcastSessionIds: nextBroadcastIds,
           };
         }
       }
@@ -772,6 +796,11 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           sessionId: session.id,
         });
         resultingTabId = activeTab.id;
+        const tabSessionIds = new Set(collectLeafPanes(activeTab.root).map((p) => p.sessionId));
+        const shouldBroadcast =
+          s.broadcastEnabled &&
+          s.broadcastSessionIds.some((id) => tabSessionIds.has(id)) &&
+          !s.broadcastSessionIds.includes(session.id);
         return {
           section: switchToShell ? "shell" : s.section,
           paletteOpen: false,
@@ -779,6 +808,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
             t.id === activeTab.id ? { ...t, title: `${t.title} + ${tabTitle}`, root: nextRoot, activePaneId: paneId } : t
           ),
           sessions: { ...s.sessions, [session.id]: session },
+          broadcastSessionIds: shouldBroadcast ? [...s.broadcastSessionIds, session.id] : s.broadcastSessionIds,
         };
       }
 
@@ -800,6 +830,9 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         sessions: { ...s.sessions, [session.id]: session },
       };
     });
+    if (replacedSessionId && replacedSessionId !== session.id) {
+      clearSessionBuffer(replacedSessionId);
+    }
 
     return { tabId: resultingTabId, paneId };
   };
@@ -1372,7 +1405,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const existing = partial.id ? snap.hosts.find((h) => h.id === partial.id) : undefined;
       const host: HostConfig = {
         id: existing?.id ?? `host_${randomUuid().slice(0, 8)}`,
-        vaultId: partial.vaultId ?? existing?.vaultId ?? snap.vaults[0].id,
+        vaultId: partial.vaultId ?? existing?.vaultId ?? snap.vaults[0]?.id ?? "vault_personal",
         groupId: partial.groupId !== undefined ? partial.groupId : existing?.groupId ?? null,
         label: partial.label,
         address: partial.address,
@@ -1455,7 +1488,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const existing = partial.id ? snap.groups.find((g) => g.id === partial.id) : undefined;
       const grp: HostGroup = {
         id: existing?.id ?? `grp_${randomUuid().slice(0, 8)}`,
-        vaultId: partial.vaultId ?? snap.vaults[0].id,
+        vaultId: partial.vaultId ?? snap.vaults[0]?.id ?? "vault_personal",
         parentId: partial.parentId !== undefined ? partial.parentId : existing?.parentId ?? null,
         name: partial.name,
         username: partial.username ?? existing?.username,
@@ -1581,23 +1614,31 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     saveWorkspacePreset: async (name) => {
       const { tabs, activeTabId, sessions, snapshot } = get();
       const tab = tabs.find((t) => t.id === activeTabId);
-      if (!tab) return;
+      if (!tab) return false;
       const leaves = collectLeafPanes(tab.root);
       const hostIds = leaves
         .map((l) => sessions[l.sessionId]?.hostId)
         .filter((id): id is string => Boolean(id));
-      if (hostIds.length === 0) return;
+      if (hostIds.length === 0) return false;
+
+      const layout: WorkspacePreset["layout"] =
+        leaves.length <= 1
+          ? "single"
+          : tab.root.kind === "split" && tab.root.direction === "horizontal"
+            ? "split-h"
+            : "split-v";
 
       const now = Date.now();
       const preset: WorkspacePreset = {
         id: `ws_${randomUuid().slice(0, 8)}`,
         name: name.trim() || tab.title,
         hostIds,
-        layout: leaves.length > 1 ? "split-v" : "single",
+        layout,
         updatedAt: now,
         hlc: `${now}:0:desktop`,
       };
       await get().persistSnapshot({ ...snapshot, workspaces: [preset, ...snapshot.workspaces] });
+      return true;
     },
 
     deleteWorkspacePreset: async (presetId) => {
@@ -1685,31 +1726,44 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
 
       try {
         const info = await backend.openLocalShell({ sessionId, shell });
+        if (!get().sessions[sessionId]) {
+          void backend.closeSession(sessionId).catch(() => {});
+          clearSessionBuffer(sessionId);
+          return sessionId;
+        }
         if ((sessionBuffers.get(sessionId)?.totalLen ?? 0) === 0 && info.initialBuffer) {
           emitBufferedChunkToListeners(sessionId, info.initialBuffer);
         }
-        set((s) => ({
-          sessions: {
-            ...s.sessions,
-            [sessionId]: {
-              ...s.sessions[sessionId],
-              status: "connected",
-              cwd: info.cwd || s.sessions[sessionId]?.cwd,
-              osHint: info.osHint,
+        set((s) => {
+          const cur = s.sessions[sessionId];
+          if (!cur) return s;
+          return {
+            sessions: {
+              ...s.sessions,
+              [sessionId]: {
+                ...cur,
+                status: "connected",
+                cwd: info.cwd || cur.cwd,
+                osHint: info.osHint,
+              },
             },
-          },
-        }));
+          };
+        });
       } catch (err) {
-        set((s) => ({
-          sessions: {
-            ...s.sessions,
-            [sessionId]: {
-              ...s.sessions[sessionId],
-              status: "error",
-              errorMessage: err instanceof Error ? err.message : String(err),
+        set((s) => {
+          const cur = s.sessions[sessionId];
+          if (!cur) return s;
+          return {
+            sessions: {
+              ...s.sessions,
+              [sessionId]: {
+                ...cur,
+                status: "error",
+                errorMessage: err instanceof Error ? err.message : String(err),
+              },
             },
-          },
-        }));
+          };
+        });
       }
       return sessionId;
     },
@@ -1765,6 +1819,11 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           passphrase: effectivePassphrase,
         });
         const info = await backend.openSsh({ sessionId, host: sshHost, cols: 120, rows: 34 });
+        if (!get().sessions[sessionId]) {
+          void backend.closeSession(sessionId).catch(() => {});
+          clearSessionBuffer(sessionId);
+          return sessionId;
+        }
         if (getSessionBuffer(sessionId).length === 0 && info.initialBuffer) {
           emitBufferedChunkToListeners(sessionId, info.initialBuffer);
         }
@@ -1807,40 +1866,70 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
 
         void backend.appendAuditLog("ssh.connect", `${eff.username}@${host.address}:${host.port}`).catch(() => {});
 
-        set((s) => ({
-          sessions: {
-            ...s.sessions,
-            [sessionId]: {
-              ...s.sessions[sessionId],
-              status: "connected",
-              rttMs: info.rttMs,
-              cwd: info.cwd ?? s.sessions[sessionId]?.cwd,
-              osHint: info.osHint,
-              fingerprintSha256: info.fingerprintSha256,
+        set((s) => {
+          const cur = s.sessions[sessionId];
+          if (!cur) return s;
+          return {
+            sessions: {
+              ...s.sessions,
+              [sessionId]: {
+                ...cur,
+                status: "connected",
+                rttMs: info.rttMs,
+                cwd: info.cwd ?? cur.cwd,
+                osHint: info.osHint,
+                fingerprintSha256: info.fingerprintSha256,
+              },
             },
-          },
-        }));
+          };
+        });
+
+        // Auto-execute startup snippet once connected when all params have defaults or none
+        if (eff.startupSnippetId) {
+          const startupSnip = get().snapshot.snippets.find(
+            (sn) => !sn.deleted && sn.id === eff.startupSnippetId
+          );
+          if (startupSnip) {
+            const reqParams = extractSnippetParams(startupSnip.script);
+            const allResolved = reqParams.every((p) => Boolean(p.defaultValue));
+            if (allResolved) {
+              const rendered = renderSnippet(startupSnip.script, {}, { ...host, username: eff.username }).trimEnd();
+              if (rendered) {
+                setTimeout(() => {
+                  const cur = get().sessions[sessionId];
+                  if (cur && cur.status === "connected") {
+                    backend.writeTerminal(sessionId, `${rendered}\r`);
+                  }
+                }, 120);
+              }
+            }
+          }
+        }
       } catch (err) {
         const e = err as Error & { code?: string; fingerprintSha256?: string };
         const isMitm = e.code === "HOST_KEY_MISMATCH" || e.code === "HOST_KEY_UNKNOWN";
-        set((s) => ({
-          sessions: {
-            ...s.sessions,
-            [sessionId]: {
-              ...s.sessions[sessionId],
-              status: "error",
-              errorMessage: e.message,
-              pendingMitmCheck:
-                isMitm && e.fingerprintSha256
-                  ? {
-                      host,
-                      fingerprintSha256: e.fingerprintSha256,
-                      isMismatch: e.code === "HOST_KEY_MISMATCH",
-                    }
-                  : undefined,
+        set((s) => {
+          const cur = s.sessions[sessionId];
+          if (!cur) return s;
+          return {
+            sessions: {
+              ...s.sessions,
+              [sessionId]: {
+                ...cur,
+                status: "error",
+                errorMessage: e.message,
+                pendingMitmCheck:
+                  isMitm && e.fingerprintSha256
+                    ? {
+                        host,
+                        fingerprintSha256: e.fingerprintSha256,
+                        isMismatch: e.code === "HOST_KEY_MISMATCH",
+                      }
+                    : undefined,
+              },
             },
-          },
-        }));
+          };
+        });
       }
       return sessionId;
     },
@@ -1855,7 +1944,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       }
       const draft: HostConfig = {
         id: `quick_${Date.now()}`,
-        vaultId: get().snapshot.vaults[0].id,
+        vaultId: get().snapshot.vaults[0]?.id ?? "vault_personal",
         groupId: null,
         label: parsed.address,
         address: parsed.address,
@@ -2028,11 +2117,16 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     setActivePane: (paneId) =>
-      set((s) => ({
-        tabs: s.tabs.map((t) =>
-          collectLeafPanes(t.root).some((p) => p.paneId === paneId) ? { ...t, activePaneId: paneId } : t
-        ),
-      })),
+      set((s) => {
+        let changed = false;
+        const nextTabs = s.tabs.map((t) => {
+          if (t.activePaneId === paneId) return t;
+          if (!collectLeafPanes(t.root).some((p) => p.paneId === paneId)) return t;
+          changed = true;
+          return { ...t, activePaneId: paneId };
+        });
+        return changed ? { tabs: nextTabs } : s;
+      }),
 
     updateSplitRatio: (tabId, splitId, ratio) =>
       set((s) => ({
@@ -2245,7 +2339,20 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           if (get().lifecycle !== "ready" || get().masterKey !== currentKey) return;
           lastSyncedChangeSeq = Math.max(lastSyncedChangeSeq, startChangeSeq);
           if (pulledAny) {
-            await get().persistSnapshot(merged, { skipAutoSync: true });
+            const latestSnap = get().snapshot;
+            const crdtCombined = mergeVaultSnapshots(latestSnap, merged);
+            const finalMerged: VaultSnapshot = {
+              ...crdtCombined,
+              hosts: pruneTombstones(crdtCombined.hosts),
+              groups: pruneTombstones(crdtCombined.groups),
+              keys: pruneTombstones(crdtCombined.keys),
+              identities: pruneTombstones(crdtCombined.identities),
+              knownHosts: pruneTombstones(crdtCombined.knownHosts),
+              tunnels: pruneTombstones(crdtCombined.tunnels),
+              snippets: pruneTombstones(crdtCombined.snippets),
+              workspaces: pruneTombstones(crdtCombined.workspaces),
+            };
+            await get().persistSnapshot(finalMerged, { skipAutoSync: true });
             if (get().lifecycle !== "ready" || get().masterKey !== currentKey) return;
           }
 
@@ -2338,7 +2445,14 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const url = new URL(window.location.href);
       url.searchParams.delete("room");
       window.history.replaceState({}, "", url.toString());
-      set({ activeMultiplayerRoomId: null });
+      const st = get();
+      if (st.hasEncryptedVaultOnDisk && !st.masterKey) {
+        set({ activeMultiplayerRoomId: null, lifecycle: "locked" });
+      } else if (safeStorageGet(ONBOARDING_DONE_KEY) !== "1") {
+        set({ activeMultiplayerRoomId: null, lifecycle: "onboarding" });
+      } else {
+        set({ activeMultiplayerRoomId: null });
+      }
     },
   };
 });

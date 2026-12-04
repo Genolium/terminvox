@@ -336,6 +336,7 @@ export class SshManager {
   private sessions = new Map<string, ManagedSshSession>();
   private generationSeq = 0;
   private latestGeneration = new Map<string, number>();
+  private inFlightConnects = new Map<string, number>();
   private emit: (ev: TerminalServerEvent) => void;
 
   constructor(emit: (ev: TerminalServerEvent) => void) {
@@ -352,88 +353,108 @@ export class SshManager {
     }
     const gen = ++this.generationSeq;
     this.latestGeneration.set(req.sessionId, gen);
+    this.inFlightConnects.set(req.sessionId, (this.inFlightConnects.get(req.sessionId) ?? 0) + 1);
     if (this.sessions.has(req.sessionId)) {
       this.close(req.sessionId);
     }
 
-    const start = Date.now();
-    const { client, jumpClients, fingerprintSha256, keyType } = await connectSshClient(req.host);
-
-    // If a newer openSession or close() superseded us while connecting, abort cleanly
-    if (this.latestGeneration.get(req.sessionId) !== gen) {
-      client.end();
-      closeClientList(jumpClients);
-      throw new Error("SSH session was closed or superseded during connect");
-    }
-    const rttMs = Date.now() - start;
-
+    let managed: ManagedSshSession;
+    let rttMs: number;
+    let fingerprintSha256: string;
+    let keyType: string;
     let cwd = "~";
     let osHint: string | undefined;
     try {
-      const probe = await execSshCommand(
-        client,
-        "printf '__TVX_CWD__=%s\\n__TVX_OS__=%s\\n' \"$(pwd 2>/dev/null || echo ~)\" \"$(uname -sr 2>/dev/null || true)\"",
-        2500
-      );
-      if (probe.exitCode === 0 && probe.stdout.includes("__TVX_CWD__=")) {
-        const cwdMatch = probe.stdout.match(/^__TVX_CWD__=(.+)$/m);
-        if (cwdMatch?.[1]?.trim()) cwd = cwdMatch[1].trim();
-        const osMatch = probe.stdout.match(/^__TVX_OS__=(.+)$/m);
-        if (osMatch?.[1]?.trim()) osHint = osMatch[1].trim();
+      const start = Date.now();
+      const conn = await connectSshClient(req.host);
+      const { client, jumpClients } = conn;
+      fingerprintSha256 = conn.fingerprintSha256;
+      keyType = conn.keyType;
+
+      // If a newer openSession or close() superseded us while connecting, abort cleanly
+      if (this.latestGeneration.get(req.sessionId) !== gen) {
+        client.end();
+        closeClientList(jumpClients);
+        throw new Error("SSH session was closed or superseded during connect");
       }
-    } catch {
-      // Fallback safely when remote exec channel is restricted
-    }
+      rttMs = Date.now() - start;
 
-    if (this.latestGeneration.get(req.sessionId) !== gen) {
-      client.end();
-      closeClientList(jumpClients);
-      throw new Error("SSH session was closed or superseded during probe");
-    }
-
-    let stream: ClientChannel;
-    try {
-      stream = await new Promise<ClientChannel>((resolve, reject) => {
-        client.shell(
-          {
-            term: "xterm-256color",
-            cols: req.cols ?? 120,
-            rows: req.rows ?? 34,
-          },
-          (err, channel) => {
-            if (err) reject(err);
-            else resolve(channel);
-          }
-        );
-      });
-    } catch (err) {
-      client.end();
-      closeClientList(jumpClients);
-      throw err;
-    }
-
-    if (this.latestGeneration.get(req.sessionId) !== gen) {
       try {
-        stream.end();
+        const probe = await execSshCommand(
+          client,
+          "printf '__TVX_CWD__=%s\\n__TVX_OS__=%s\\n' \"$(pwd 2>/dev/null || echo ~)\" \"$(uname -sr 2>/dev/null || true)\"",
+          2500
+        );
+        if (probe.exitCode === 0 && probe.stdout.includes("__TVX_CWD__=")) {
+          const cwdMatch = probe.stdout.match(/^__TVX_CWD__=(.+)$/m);
+          if (cwdMatch?.[1]?.trim()) cwd = cwdMatch[1].trim();
+          const osMatch = probe.stdout.match(/^__TVX_OS__=(.+)$/m);
+          if (osMatch?.[1]?.trim()) osHint = osMatch[1].trim();
+        }
       } catch {
-        // Ignore
+        // Fallback safely when remote exec channel is restricted
       }
-      client.end();
-      closeClientList(jumpClients);
-      throw new Error("SSH session was closed or superseded");
+
+      if (this.latestGeneration.get(req.sessionId) !== gen) {
+        client.end();
+        closeClientList(jumpClients);
+        throw new Error("SSH session was closed or superseded during probe");
+      }
+
+      let stream: ClientChannel;
+      try {
+        stream = await new Promise<ClientChannel>((resolve, reject) => {
+          client.shell(
+            {
+              term: "xterm-256color",
+              cols: req.cols ?? 120,
+              rows: req.rows ?? 34,
+            },
+            (err, channel) => {
+              if (err) reject(err);
+              else resolve(channel);
+            }
+          );
+        });
+      } catch (err) {
+        client.end();
+        closeClientList(jumpClients);
+        throw err;
+      }
+
+      if (this.latestGeneration.get(req.sessionId) !== gen) {
+        try {
+          stream.end();
+        } catch {
+          // Ignore
+        }
+        client.end();
+        closeClientList(jumpClients);
+        throw new Error("SSH session was closed or superseded");
+      }
+
+      managed = {
+        id: req.sessionId,
+        generation: gen,
+        client,
+        jumpClients,
+        stream,
+        fingerprintSha256,
+        keyType,
+        osHint,
+      };
+      this.sessions.set(req.sessionId, managed);
+    } finally {
+      const remaining = (this.inFlightConnects.get(req.sessionId) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.inFlightConnects.delete(req.sessionId);
+        this.latestGeneration.delete(req.sessionId);
+      } else {
+        this.inFlightConnects.set(req.sessionId, remaining);
+      }
     }
 
-    const managed: ManagedSshSession = {
-      id: req.sessionId,
-      generation: gen,
-      client,
-      jumpClients,
-      stream,
-      fingerprintSha256,
-      keyType,
-      osHint,
-    };
-    this.sessions.set(req.sessionId, managed);
+    const { client, jumpClients, stream } = managed;
 
     // Stateful StringDecoders prevent multi-byte UTF-8 glyphs from corrupting at TCP chunk boundaries
     const outDecoder = new StringDecoder("utf8");
@@ -546,7 +567,9 @@ export class SshManager {
   }
 
   close(sessionId: string): boolean {
-    this.latestGeneration.set(sessionId, ++this.generationSeq);
+    if (this.inFlightConnects.has(sessionId)) {
+      this.latestGeneration.set(sessionId, ++this.generationSeq);
+    }
     const s = this.sessions.get(sessionId);
     if (!s) return false;
     this.sessions.delete(sessionId);

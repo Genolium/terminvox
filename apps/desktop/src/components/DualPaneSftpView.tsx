@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { Button, Checkbox, Dialog, Input, Modal, Progress, SegmentedControl, Select, Switch } from "glisse";
 import { fromBase64, getThemeById, toBase64 } from "@terminvox/core";
 import { isTauriEnvironment, type SftpEntry } from "@terminvox/transport";
@@ -15,6 +16,31 @@ const MAX_IMAGE_PREVIEW_BYTES = 5 * 1024 * 1024;
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg)$/i;
 const OCTAL_MODE_RE = /^[0-7]{3,4}$/;
 const SFTP_DRAG_MIME = "application/x-terminvox-sftp";
+const sftpNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+function sortAndFilterSftpEntries(
+  entries: SftpEntry[],
+  showHidden: boolean,
+  filterTermRaw: string,
+  sortBy: "name" | "size" | "mode",
+  sortDir: "asc" | "desc"
+): SftpEntry[] {
+  const filterTerm = filterTermRaw.trim().toLowerCase();
+  return entries
+    .filter((e) => {
+      if (!showHidden && e.name.startsWith(".")) return false;
+      if (filterTerm && !e.name.toLowerCase().includes(filterTerm)) return false;
+      return true;
+    })
+    .sort((a, b) => {
+      if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+      let cmp = 0;
+      if (sortBy === "size") cmp = a.size - b.size;
+      else if (sortBy === "mode") cmp = a.modeOctal.localeCompare(b.modeOctal);
+      else cmp = sftpNameCollator.compare(a.name, b.name);
+      return sortDir === "asc" ? cmp : -cmp;
+    });
+}
 
 function sanitizeFileName(raw: string): string {
   const leaf = raw.replace(/^.*[/\\]/, "").replace(/[\x00-\x1f\x7f]/g, "").trim();
@@ -106,25 +132,34 @@ function getParentDirPath(pathVal: string): string {
 
 export function DualPaneSftpView() {
   const isMobile = useIsMobile();
-  const snapshot = useTerminvoxStore((s) => s.snapshot);
-  const sessions = useTerminvoxStore((s) => s.sessions);
+  const { snapHosts, defaultThemeId, customThemes } = useTerminvoxStore(
+    useShallow((s) => ({
+      snapHosts: s.snapshot.hosts,
+      defaultThemeId: s.snapshot.defaultThemeId,
+      customThemes: s.snapshot.customThemes,
+    }))
+  );
+  const section = useTerminvoxStore((s) => s.section);
+  const sshSessions = useTerminvoxStore(
+    useShallow((s) =>
+      Object.values(s.sessions)
+        .filter((sess) => sess.kind === "ssh" && sess.status === "connected")
+        .map((sess) => ({ id: sess.id, title: sess.title, hostId: sess.hostId }))
+    )
+  );
   const transfers = useTerminvoxStore((s) => s.transfers);
   const openHostSession = useTerminvoxStore((s) => s.openHostSession);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
   const sftpInitialHostId = useTerminvoxStore((s) => s.sftpInitialHostId);
   const clearSftpInitialHostId = useTerminvoxStore((s) => s.clearSftpInitialHostId);
   const sftpTarget = useTerminvoxStore((s) => s.sftpTarget);
-  const appTheme = getThemeById(snapshot.defaultThemeId, snapshot.customThemes);
+  const appTheme = getThemeById(defaultThemeId, customThemes);
   const skipAutoLoadRef = useRef<{ left?: boolean; right?: boolean }>({});
   const loadSeqRef = useRef<{ left: number; right: number }>({ left: 0, right: 0 });
 
-  const sshSessions = useMemo(
-    () => Object.values(sessions).filter((s) => s.kind === "ssh" && s.status === "connected"),
-    [sessions]
-  );
   const savedHosts = useMemo(
-    () => snapshot.hosts.filter((h) => !h.deleted && h.protocol === "ssh"),
-    [snapshot.hosts]
+    () => snapHosts.filter((h) => !h.deleted && h.protocol === "ssh"),
+    [snapHosts]
   );
 
   const [leftSource, setLeftSource] = useState<string>("local");
@@ -158,9 +193,12 @@ export function DualPaneSftpView() {
 
   // Image / File Details preview modal
   const [previewTarget, setPreviewTarget] = useState<{
+    side: "left" | "right";
+    source: string;
     entry: SftpEntry;
     imageDataUrl?: string;
   } | null>(null);
+  const [dismissedTransferIds, setDismissedTransferIds] = useState<Set<string>>(() => new Set());
 
   // Batch delete confirmation state
   const [batchDeleteTarget, setBatchDeleteTarget] = useState<{
@@ -242,7 +280,7 @@ export function DualPaneSftpView() {
     if (!rightSource && sshSessions[0]) {
       applyPaneSource("right", sshSessions[0].id);
     }
-  }, [sftpInitialHostId, clearSftpInitialHostId]);
+  }, [sftpInitialHostId, clearSftpInitialHostId, sshSessions, rightSource]);
 
   const loadPane = async (side: "left" | "right", source: string, pathVal: string) => {
     if (!source || source.startsWith("host:")) return;
@@ -317,10 +355,10 @@ export function DualPaneSftpView() {
     if (rightSource) void loadPane("right", rightSource, rightPath);
   }, [rightSource]);
 
-  const openRemoteEditor = async (sessionId: string, entry: SftpEntry) => {
+  const openRemoteEditor = async (side: "left" | "right", sessionId: string, entry: SftpEntry) => {
     if (entry.isDirectory) return;
     if (IMAGE_EXT_RE.test(entry.name)) {
-      await openPreview(sessionId, entry);
+      await openPreview(side, sessionId, entry);
       return;
     }
     try {
@@ -331,20 +369,20 @@ export function DualPaneSftpView() {
     }
   };
 
-  const openPreview = async (source: string, entry: SftpEntry) => {
+  const openPreview = async (side: "left" | "right", source: string, entry: SftpEntry) => {
     if (!entry.isDirectory && source !== "local" && IMAGE_EXT_RE.test(entry.name) && entry.size <= MAX_IMAGE_PREVIEW_BYTES) {
       try {
         const res = await backend.sftpReadFile(source, entry.path, "base64");
         const ext = entry.name.split(".").pop()?.toLowerCase() ?? "png";
         const mime = ext === "svg" ? "image/svg+xml" : ext === "jpg" ? "image/jpeg" : `image/${ext}`;
         const b64 = res.encoding === "base64" ? res.content : toBase64(new TextEncoder().encode(res.content));
-        setPreviewTarget({ entry, imageDataUrl: `data:${mime};base64,${b64}` });
+        setPreviewTarget({ side, source, entry, imageDataUrl: `data:${mime};base64,${b64}` });
         return;
       } catch {
         // Fallback to metadata-only view
       }
     }
-    setPreviewTarget({ entry });
+    setPreviewTarget({ side, source, entry });
   };
 
   const handleDropFiles = async (side: "left" | "right", source: string, dirPath: string, files: FileList) => {
@@ -444,7 +482,6 @@ export function DualPaneSftpView() {
     [sshSessions, savedHosts]
   );
 
-  const section = useTerminvoxStore((s) => s.section);
   const triggerSftpBatchTransfer = async (
     fromSide: "left" | "right",
     entriesList: SftpEntry[],
@@ -454,6 +491,38 @@ export function DualPaneSftpView() {
     for (const item of chosen) {
       await handleTransfer(fromSide, item);
     }
+  };
+
+  const visibleLeftEntries = useMemo(
+    () => sortAndFilterSftpEntries(leftEntries, showHidden, leftFilter, sortBy, sortDir),
+    [leftEntries, showHidden, leftFilter, sortBy, sortDir]
+  );
+  const visibleRightEntries = useMemo(
+    () => sortAndFilterSftpEntries(rightEntries, showHidden, rightFilter, sortBy, sortDir),
+    [rightEntries, showHidden, rightFilter, sortBy, sortDir]
+  );
+
+  const kbdStateRef = useRef({
+    activeSide,
+    leftSource,
+    rightSource,
+    leftPath,
+    rightPath,
+    leftEntries,
+    rightEntries,
+    selectedLeft,
+    selectedRight,
+  });
+  kbdStateRef.current = {
+    activeSide,
+    leftSource,
+    rightSource,
+    leftPath,
+    rightPath,
+    leftEntries,
+    rightEntries,
+    selectedLeft,
+    selectedRight,
   };
 
   useEffect(() => {
@@ -468,11 +537,12 @@ export function DualPaneSftpView() {
       ) {
         return;
       }
-      const side = activeSide;
-      const source = side === "left" ? leftSource : rightSource;
-      const dirPath = side === "left" ? leftPath : rightPath;
-      const entriesList = side === "left" ? leftEntries : rightEntries;
-      const selected = side === "left" ? selectedLeft : selectedRight;
+      const st = kbdStateRef.current;
+      const side = st.activeSide;
+      const source = side === "left" ? st.leftSource : st.rightSource;
+      const dirPath = side === "left" ? st.leftPath : st.rightPath;
+      const entriesList = side === "left" ? st.leftEntries : st.rightEntries;
+      const selected = side === "left" ? st.selectedLeft : st.selectedRight;
       if (!source) return;
 
       if (e.key === "Backspace") {
@@ -503,54 +573,29 @@ export function DualPaneSftpView() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [
-    activeSide,
-    batchDeleteTarget,
-    deleteTarget,
-    editorTarget,
-    leftEntries,
-    leftPath,
-    leftSource,
-    mkdirTarget,
-    previewTarget,
-    renameTarget,
-    rightEntries,
-    rightPath,
-    rightSource,
-    section,
-    selectedLeft,
-    selectedRight,
-  ]);
+  }, [section, editorTarget, mkdirTarget, renameTarget, deleteTarget, batchDeleteTarget, previewTarget]);
 
   const renderPane = (
     side: "left" | "right",
     source: string,
     pathVal: string,
     setPathVal: (v: string) => void,
-    entries: SftpEntry[]
+    entries: SftpEntry[],
+    visible: SftpEntry[]
   ) => {
     const rawFilter = side === "left" ? leftFilter : rightFilter;
-    const filterTerm = rawFilter.trim().toLowerCase();
     const setFilterTerm = side === "left" ? setLeftFilter : setRightFilter;
     const selectedSet = side === "left" ? selectedLeft : selectedRight;
     const setSelectedSet = side === "left" ? setSelectedLeft : setSelectedRight;
     const uploadRef = side === "left" ? leftUploadInputRef : rightUploadInputRef;
     const oppositeSource = side === "left" ? rightSource : leftSource;
-    const visible = entries
-      .filter((e) => {
-        if (!showHidden && e.name.startsWith(".")) return false;
-        if (filterTerm && !e.name.toLowerCase().includes(filterTerm)) return false;
-        return true;
-      })
-      .sort((a, b) => {
-        if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
-        let cmp = 0;
-        if (sortBy === "size") cmp = a.size - b.size;
-        else if (sortBy === "mode") cmp = a.modeOctal.localeCompare(b.modeOctal);
-        else cmp = a.name.localeCompare(b.name);
-        return sortDir === "asc" ? cmp : -cmp;
-      });
     const isDropZone = source && source !== "local";
+    const sessionDisconnected = Boolean(
+      source &&
+        source !== "local" &&
+        !source.startsWith("host:") &&
+        !sshSessions.some((s) => s.id === source)
+    );
     const breadcrumbs = source ? parseBreadcrumbSegments(pathVal) : [];
     const selectedEntries = entries.filter((e) => selectedSet.has(e.path));
     const allVisibleSelected = visible.length > 0 && visible.every((e) => selectedSet.has(e.path));
@@ -741,6 +786,27 @@ export function DualPaneSftpView() {
               </div>
             </div>
           )}
+          {sessionDisconnected && (
+            <div
+              role="alert"
+              style={{
+                padding: "6px 10px",
+                borderRadius: 8,
+                background: "var(--tvx-danger-soft)",
+                color: "var(--tvx-danger)",
+                fontSize: 12,
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 8,
+              }}
+            >
+              <span>SSH-сессия для этой панели отключена.</span>
+              <Button size="sm" onClick={() => applyPaneSource(side, sshSessions[0]?.id ?? "")}>
+                Сбросить
+              </Button>
+            </div>
+          )}
         </div>
 
         <div style={{ flex: 1, overflowY: "auto", padding: "4px 8px" }}>
@@ -887,9 +953,9 @@ export function DualPaneSftpView() {
                           if (entry.isDirectory) {
                             void loadPane(side, source, entry.path);
                           } else if (source !== "local") {
-                            void openRemoteEditor(source, entry);
+                            void openRemoteEditor(side, source, entry);
                           } else {
-                            void openPreview(source, entry);
+                            void openPreview(side, source, entry);
                           }
                         }}
                         style={{
@@ -903,6 +969,14 @@ export function DualPaneSftpView() {
                         }}
                       >
                         {entry.isDirectory ? `${entry.name}/` : entry.name}
+                        {entry.isSymlink && (
+                          <span
+                            title="Символическая ссылка"
+                            style={{ marginLeft: 5, fontSize: 11, color: "var(--tvx-warning)", fontFamily: "var(--tvx-mono)" }}
+                          >
+                            →
+                          </span>
+                        )}
                       </button>
                     </td>
                     <td style={{ padding: "7px 6px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)", whiteSpace: "nowrap" }}>
@@ -937,7 +1011,7 @@ export function DualPaneSftpView() {
                         <Button
                           size="sm"
                           title="Свойства и предпросмотр"
-                          onClick={() => void openPreview(source, entry)}
+                          onClick={() => void openPreview(side, source, entry)}
                         >
                           Инфо
                         </Button>
@@ -1042,11 +1116,13 @@ export function DualPaneSftpView() {
       )}
 
       <div style={{ flex: 1, display: "flex", gap: 12, minHeight: 0 }}>
-        {(!isMobile || mobilePane === "left") && renderPane("left", leftSource, leftPath, setLeftPath, leftEntries)}
-        {(!isMobile || mobilePane === "right") && renderPane("right", rightSource, rightPath, setRightPath, rightEntries)}
+        {(!isMobile || mobilePane === "left") &&
+          renderPane("left", leftSource, leftPath, setLeftPath, leftEntries, visibleLeftEntries)}
+        {(!isMobile || mobilePane === "right") &&
+          renderPane("right", rightSource, rightPath, setRightPath, rightEntries, visibleRightEntries)}
       </div>
 
-      {transfers.length > 0 && (
+      {transfers.filter((t) => !dismissedTransferIds.has(t.transferId)).length > 0 && (
         <div
           style={{
             padding: "10px 14px",
@@ -1058,15 +1134,40 @@ export function DualPaneSftpView() {
             gap: 6,
           }}
         >
-          {transfers.slice(0, 2).map((tx) => {
+          {transfers
+            .filter((t) => !dismissedTransferIds.has(t.transferId))
+            .slice(0, 2)
+            .map((tx) => {
             const pct = tx.totalBytes > 0 ? Math.min(100, Math.round((tx.bytesSent / tx.totalBytes) * 100)) : 100;
             return (
               <div key={tx.transferId} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, gap: 8 }}>
                   <span>{tx.fileName}</span>
-                  <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-emerald)" }}>
-                    {formatFileSize(tx.bytesSent)} / {formatFileSize(tx.totalBytes)} ({pct}% · {tx.status})
-                  </span>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <span
+                      style={{
+                        fontFamily: "var(--tvx-mono)",
+                        color: tx.status === "error" ? "var(--tvx-danger)" : "var(--tvx-emerald)",
+                      }}
+                    >
+                      {formatFileSize(tx.bytesSent)} / {formatFileSize(tx.totalBytes)} ({pct}% · {tx.status})
+                    </span>
+                    {tx.status !== "running" && (
+                      <Button
+                        size="sm"
+                        aria-label={`Скрыть передачу ${tx.fileName}`}
+                        onClick={() =>
+                          setDismissedTransferIds((prev) => {
+                            const next = new Set(prev);
+                            next.add(tx.transferId);
+                            return next;
+                          })
+                        }
+                      >
+                        ×
+                      </Button>
+                    )}
+                  </div>
                 </div>
                 <Progress aria-label={`Прогресс ${tx.fileName}`} value={tx.bytesSent} max={Math.max(tx.totalBytes, 1)} />
               </div>
@@ -1083,7 +1184,23 @@ export function DualPaneSftpView() {
           }}
           title={previewTarget.entry.name}
           size="md"
-          footer={<Button onClick={() => setPreviewTarget(null)}>Закрыть</Button>}
+          footer={
+            <div style={{ display: "flex", gap: 8 }}>
+              {previewTarget.source !== "local" && (
+                <Button
+                  onClick={() => {
+                    const pt = previewTarget;
+                    setPreviewTarget(null);
+                    setOctalMode(pt.entry.modeOctal);
+                    setChmodTarget({ side: pt.side, sessionId: pt.source, entry: pt.entry });
+                  }}
+                >
+                  Права (chmod)
+                </Button>
+              )}
+              <Button onClick={() => setPreviewTarget(null)}>Закрыть</Button>
+            </div>
+          }
         >
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             {previewTarget.imageDataUrl && (

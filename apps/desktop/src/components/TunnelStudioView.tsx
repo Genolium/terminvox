@@ -14,7 +14,9 @@ function formatTrafficBytes(bytes: number): string {
 
 export function TunnelStudioView() {
   const isMobile = useIsMobile();
-  const snapshot = useTerminvoxStore((s) => s.snapshot);
+  const snapHosts = useTerminvoxStore((s) => s.snapshot.hosts);
+  const snapTunnels = useTerminvoxStore((s) => s.snapshot.tunnels);
+  const defaultVaultId = useTerminvoxStore((s) => s.snapshot.vaults[0]?.id ?? "vault_personal");
   const section = useTerminvoxStore((s) => s.section);
   const activeTunnels = useTerminvoxStore((s) => s.activeTunnels);
   const refreshTunnels = useTerminvoxStore((s) => s.refreshTunnels);
@@ -32,10 +34,10 @@ export function TunnelStudioView() {
   }, [section, activeTunnels.length, refreshTunnels]);
 
   const hosts = useMemo(
-    () => snapshot.hosts.filter((h) => !h.deleted && h.protocol === "ssh"),
-    [snapshot.hosts]
+    () => snapHosts.filter((h) => !h.deleted && h.protocol === "ssh"),
+    [snapHosts]
   );
-  const rules = useMemo(() => snapshot.tunnels.filter((t) => !t.deleted), [snapshot.tunnels]);
+  const rules = useMemo(() => snapTunnels.filter((t) => !t.deleted), [snapTunnels]);
   const hostsById = useMemo(() => new Map(hosts.map((h) => [h.id, h])), [hosts]);
   const activeByRuleId = useMemo(() => new Map(activeTunnels.map((a) => [a.ruleId, a])), [activeTunnels]);
 
@@ -56,10 +58,11 @@ export function TunnelStudioView() {
   const [targetHost, setTargetHost] = useState("127.0.0.1");
   const [targetPort, setTargetPort] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const handleCreate = async () => {
     const resolvedHostId = hostId || hosts[0]?.id || "";
-    const vaultId = snapshot.vaults[0]?.id;
+    const vaultId = defaultVaultId;
     const parsedLocal = Number.parseInt(localPort, 10);
     const parsedTarget = direction === "dynamic" ? 0 : Number.parseInt(targetPort, 10);
     if (!vaultId || !label.trim() || !resolvedHostId) {
@@ -95,10 +98,21 @@ export function TunnelStudioView() {
     }
   };
 
+  const handleRestartTunnel = async (rule: (typeof rules)[number]) => {
+    setErrorMsg(null);
+    try {
+      await toggleTunnel(rule);
+      await toggleTunnel(rule);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleDeleteRule = async (ruleId: string) => {
     setErrorMsg(null);
     try {
       await deleteTunnelRule(ruleId);
+      setConfirmDeleteId(null);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
@@ -244,14 +258,31 @@ export function TunnelStudioView() {
                   {rule.bindAddress}:{rule.localPort} ──▶ {hostLabel}
                   {rule.direction !== "dynamic" ? ` ──▶ ${rule.targetHost}:${rule.targetPort}` : " (SOCKS5)"}
                 </div>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                  <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-muted)" }}>
-                    {live ? `${live.activeConnections} conn · ${formatTrafficBytes(live.bytesRx + live.bytesTx)}` : "Остановлен"}
-                  </span>
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                    <span
+                      style={{
+                        fontFamily: "var(--tvx-mono)",
+                        fontSize: 11.5,
+                        color: live?.status === "error" ? "var(--tvx-danger)" : "var(--tvx-muted)",
+                      }}
+                    >
+                      {live?.status === "error"
+                        ? `Сбой: ${live.error || "обрыв SSH-канала"}`
+                        : live
+                          ? `${live.activeConnections} conn · ${formatTrafficBytes(live.bytesRx + live.bytesTx)}`
+                          : "Остановлен"}
+                    </span>
+                  </div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    {live?.status === "error" && (
+                      <Button size="sm" onClick={() => void handleRestartTunnel(rule)}>
+                        Перезапустить
+                      </Button>
+                    )}
                     <Switch
                       aria-label={`Переключить ${rule.label}`}
-                      checked={Boolean(live)}
+                      checked={live?.status === "active"}
                       onCheckedChange={async () => {
                         setErrorMsg(null);
                         try {
@@ -261,14 +292,25 @@ export function TunnelStudioView() {
                         }
                       }}
                     />
-                    <Button
-                      size="sm"
-                      destructive
-                      aria-label={`Удалить туннель ${rule.label}`}
-                      onClick={() => void handleDeleteRule(rule.id)}
-                    >
-                      ×
-                    </Button>
+                    {confirmDeleteId === rule.id ? (
+                      <>
+                        <Button size="sm" destructive variant="filled" onClick={() => void handleDeleteRule(rule.id)}>
+                          Удалить
+                        </Button>
+                        <Button size="sm" onClick={() => setConfirmDeleteId(null)}>
+                          Отмена
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        size="sm"
+                        destructive
+                        aria-label={`Удалить туннель ${rule.label}`}
+                        onClick={() => setConfirmDeleteId(rule.id)}
+                      >
+                        ×
+                      </Button>
+                    )}
                   </div>
                 </div>
               </div>
@@ -308,14 +350,30 @@ export function TunnelStudioView() {
                       {rule.bindAddress}:{rule.localPort} ──▶ {hostLabel}
                       {rule.direction !== "dynamic" ? ` ──▶ ${rule.targetHost}:${rule.targetPort}` : " (SOCKS5)"}
                     </td>
-                    <td style={{ padding: "12px 16px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)" }}>
-                      {live ? `${live.activeConnections} conn · ${formatTrafficBytes(live.bytesRx + live.bytesTx)}` : "Остановлен"}
+                    <td
+                      style={{
+                        padding: "12px 16px",
+                        textAlign: "right",
+                        fontFamily: "var(--tvx-mono)",
+                        color: live?.status === "error" ? "var(--tvx-danger)" : "var(--tvx-muted)",
+                      }}
+                    >
+                      {live?.status === "error"
+                        ? `Сбой: ${live.error || "обрыв SSH"}`
+                        : live
+                          ? `${live.activeConnections} conn · ${formatTrafficBytes(live.bytesRx + live.bytesTx)}`
+                          : "Остановлен"}
                     </td>
                     <td style={{ padding: "12px 16px", textAlign: "right" }}>
-                      <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        {live?.status === "error" && (
+                          <Button size="sm" onClick={() => void handleRestartTunnel(rule)}>
+                            Перезапустить
+                          </Button>
+                        )}
                         <Switch
                           aria-label={`Переключить ${rule.label}`}
-                          checked={Boolean(live)}
+                          checked={live?.status === "active"}
                           onCheckedChange={async () => {
                             setErrorMsg(null);
                             try {
@@ -325,14 +383,25 @@ export function TunnelStudioView() {
                             }
                           }}
                         />
-                        <Button
-                          size="sm"
-                          destructive
-                          aria-label={`Удалить туннель ${rule.label}`}
-                          onClick={() => void handleDeleteRule(rule.id)}
-                        >
-                          ×
-                        </Button>
+                        {confirmDeleteId === rule.id ? (
+                          <>
+                            <Button size="sm" destructive variant="filled" onClick={() => void handleDeleteRule(rule.id)}>
+                              Удалить
+                            </Button>
+                            <Button size="sm" onClick={() => setConfirmDeleteId(null)}>
+                              Отмена
+                            </Button>
+                          </>
+                        ) : (
+                          <Button
+                            size="sm"
+                            destructive
+                            aria-label={`Удалить туннель ${rule.label}`}
+                            onClick={() => setConfirmDeleteId(rule.id)}
+                          >
+                            ×
+                          </Button>
+                        )}
                       </div>
                     </td>
                   </tr>

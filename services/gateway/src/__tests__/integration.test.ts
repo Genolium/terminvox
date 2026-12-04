@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -26,6 +27,8 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
   const virtualFiles = new Map<string, { content: Buffer; mode: number }>([
     ["/hello.txt", { content: Buffer.from("terminvox-initial-file"), mode: 0o100644 }],
   ]);
+  const virtualSymlinks = new Map<string, { targetMode: number }>();
+  const sftpDeleteOps: Array<{ op: "REMOVE" | "RMDIR"; path: string }> = [];
 
   beforeAll(async () => {
     tmpDataDir = await fs.mkdtemp(path.join(os.tmpdir(), "terminvox-gw-test-"));
@@ -92,6 +95,17 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
             });
 
             sftp.on("STAT", (reqid, reqPath) => {
+              const link = virtualSymlinks.get(reqPath);
+              if (link) {
+                return sftp.attrs(reqid, {
+                  mode: link.targetMode,
+                  uid: 0,
+                  gid: 0,
+                  size: 0,
+                  atime: Math.floor(Date.now() / 1000),
+                  mtime: Math.floor(Date.now() / 1000),
+                });
+              }
               const file = virtualFiles.get(reqPath);
               if (!file) return sftp.status(reqid, 2);
               sftp.attrs(reqid, {
@@ -105,6 +119,16 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
             });
 
             sftp.on("LSTAT", (reqid, reqPath) => {
+              if (virtualSymlinks.has(reqPath)) {
+                return sftp.attrs(reqid, {
+                  mode: 0o120777,
+                  uid: 0,
+                  gid: 0,
+                  size: 0,
+                  atime: Math.floor(Date.now() / 1000),
+                  mtime: Math.floor(Date.now() / 1000),
+                });
+              }
               const file = virtualFiles.get(reqPath);
               if (!file) return sftp.status(reqid, 2);
               sftp.attrs(reqid, {
@@ -131,18 +155,32 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
                 return sftp.status(reqid, 1);
               }
               dirSent = true;
-              const items = Array.from(virtualFiles.entries()).map(([p, f]) => ({
-                filename: p.replace(/^\//, ""),
-                longname: p.replace(/^\//, ""),
-                attrs: {
-                  mode: f.mode,
-                  uid: 0,
-                  gid: 0,
-                  size: f.content.length,
-                  atime: 1700000000,
-                  mtime: 1700000000,
-                },
-              }));
+              const items = [
+                ...Array.from(virtualFiles.entries()).map(([p, f]) => ({
+                  filename: p.replace(/^\//, ""),
+                  longname: p.replace(/^\//, ""),
+                  attrs: {
+                    mode: f.mode,
+                    uid: 0,
+                    gid: 0,
+                    size: f.content.length,
+                    atime: 1700000000,
+                    mtime: 1700000000,
+                  },
+                })),
+                ...Array.from(virtualSymlinks.keys()).map((p) => ({
+                  filename: p.replace(/^\//, ""),
+                  longname: p.replace(/^\//, ""),
+                  attrs: {
+                    mode: 0o120777,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    atime: 1700000000,
+                    mtime: 1700000000,
+                  },
+                })),
+              ];
               sftp.name(reqid, items);
             });
 
@@ -188,7 +226,16 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
             });
 
             sftp.on("REMOVE", (reqid, reqPath) => {
+              sftpDeleteOps.push({ op: "REMOVE", path: reqPath });
               virtualFiles.delete(reqPath);
+              virtualSymlinks.delete(reqPath);
+              sftp.status(reqid, 0);
+            });
+
+            sftp.on("RMDIR", (reqid, reqPath) => {
+              sftpDeleteOps.push({ op: "RMDIR", path: reqPath });
+              virtualFiles.delete(reqPath);
+              virtualSymlinks.delete(reqPath);
               sftp.status(reqid, 0);
             });
 
@@ -902,7 +949,8 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
           targets: [
             { id: "meta", address: "169.254.169.254", port: 80 },
             { id: "loop", address: "127.0.0.1", port: sshPort },
-            { id: "ok-ssh", address: "127.0.0.2", port: sshPort },
+            { id: "loop-alt", address: "127.0.0.2", port: sshPort },
+            { id: "loop-v6", address: "::ffff:127.0.0.1", port: sshPort },
           ],
           timeoutMs: 1200,
         }),
@@ -913,6 +961,8 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
       };
       expect(probeJson.results.find((r) => r.id === "meta")?.reachable).toBe(false);
       expect(probeJson.results.find((r) => r.id === "loop")?.reachable).toBe(false);
+      expect(probeJson.results.find((r) => r.id === "loop-alt")?.reachable).toBe(false);
+      expect(probeJson.results.find((r) => r.id === "loop-v6")?.reachable).toBe(false);
 
       // Trusted rightmost XFF IP: spoofing different leftmost IPs still hits rate limit on rightmost 198.51.100.1
       for (let i = 0; i < 10; i += 1) {
@@ -1002,5 +1052,154 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
     const syncFiles = await fs.readdir(path.join(tmpDataDir, "sync"));
     expect(syncFiles.some((f) => f.endsWith(".json"))).toBe(true);
     tr.dispose();
+  });
+
+  it("normalizes VoxAI endpoint suffixes, forwards terminalTail context, and propagates upstream errors", async () => {
+    const receivedPaths: string[] = [];
+    let receivedPrompt = "";
+    let forceStatus = 200;
+
+    const mockAiServer = http.createServer((req, res) => {
+      receivedPaths.push(req.url ?? "");
+      let raw = "";
+      req.on("data", (d) => (raw += d.toString("utf8")));
+      req.on("end", () => {
+        if (forceStatus !== 200) {
+          res.statusCode = forceStatus;
+          res.end("upstream failure");
+          return;
+        }
+        try {
+          const parsed = JSON.parse(raw) as { prompt?: string };
+          receivedPrompt = parsed.prompt ?? "";
+        } catch {
+          receivedPrompt = "";
+        }
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            response: JSON.stringify({
+              command: "journalctl -u nginx -n 50",
+              explanation: "Inspect nginx errors from tail",
+              risk: "safe",
+            }),
+          })
+        );
+      });
+    });
+
+    await new Promise<void>((resolve) => mockAiServer.listen(0, "127.0.0.1", resolve));
+    const aiPort = (mockAiServer.address() as net.AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${gatewayPort}`;
+
+    try {
+      const okRes = await fetch(`${baseUrl}/api/ai/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "ollama",
+          endpoint: `http://127.0.0.1:${aiPort}/api/generate/`,
+          model: "qwen2.5-coder:7b",
+          prompt: "show nginx errors",
+          terminalTail: "nginx: [emerg] bind() to 0.0.0.0:80 failed",
+        }),
+      });
+      expect(okRes.status).toBe(200);
+      const okJson = (await okRes.json()) as { command: string; risk: string };
+      expect(okJson.command).toBe("journalctl -u nginx -n 50");
+      expect(receivedPaths[0]).toBe("/api/generate");
+      expect(receivedPrompt).toContain("bind() to 0.0.0.0:80 failed");
+
+      forceStatus = 500;
+      const errRes = await fetch(`${baseUrl}/api/ai/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "ollama",
+          endpoint: `http://127.0.0.1:${aiPort}`,
+          prompt: "uptime",
+        }),
+      });
+      expect(errRes.status).toBe(502);
+    } finally {
+      await new Promise<void>((resolve) => mockAiServer.close(() => resolve()));
+    }
+  });
+
+  it("handles multiplayer share/error frames, SFTP symlinked dir listing/unlink safety, and 404 on unknown sessions", async () => {
+    const baseUrl = `http://127.0.0.1:${gatewayPort}`;
+    const missingList = await fetch(`${baseUrl}/api/sftp/list`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: "nonexistent-session", path: "/" }),
+    });
+    expect(missingList.status).toBe(404);
+
+    // Connect an SSH session and add a symlinked directory inside virtualSymlinks
+    virtualSymlinks.set("/linkdir", { targetMode: 0o040755 });
+    sftpDeleteOps.length = 0;
+
+    const tr = new WsBridgeTransport(baseUrl);
+    const sid = `sess_sym_${Date.now()}`;
+    try {
+      await tr.openSsh({
+        sessionId: sid,
+        host: {
+          address: "127.0.0.1",
+          port: sshPort,
+          username: "tester",
+          privateKeyPem: clientKeys.privateKeyPem,
+          expectedFingerprintSha256: serverHostFp,
+        },
+      });
+
+      const listRes = await tr.sftpList(sid, "/");
+      const linkEntry = listRes.entries.find((e) => e.name === "linkdir");
+      expect(linkEntry?.isSymlink).toBe(true);
+      expect(linkEntry?.isDirectory).toBe(true);
+
+      // Deleting a symlinked directory must use REMOVE (unlink semantics), never RMDIR
+      await tr.sftpDelete(sid, "/linkdir", true);
+      expect(sftpDeleteOps.some((d) => d.path === "/linkdir" && d.op === "REMOVE")).toBe(true);
+      expect(sftpDeleteOps.some((d) => d.path === "/linkdir" && d.op === "RMDIR")).toBe(false);
+
+      // Create multiplayer room and test valid join + missing room multiplayer-error over WS
+      const roomRes = await fetch(`${baseUrl}/api/multiplayer/rooms`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: sid, mode: "read-only" }),
+      });
+      expect(roomRes.status).toBe(200);
+      const { roomId } = (await roomRes.json()) as { roomId: string };
+      expect(roomId).toBeTruthy();
+
+      const { WebSocket: WsClient } = await import("ws");
+      const frames = await new Promise<Array<{ type: string; mode?: string; message?: string }>>((resolve, reject) => {
+        const ws = new WsClient(`${baseUrl.replace("http", "ws")}/ws`, { headers: { Origin: baseUrl } });
+        const collected: Array<{ type: string; mode?: string; message?: string }> = [];
+        ws.on("open", () => {
+          ws.send(JSON.stringify({ type: "multiplayer-join", roomId }));
+          ws.send(JSON.stringify({ type: "multiplayer-join", roomId: "rm_does_not_exist" }));
+        });
+        ws.on("message", (buf) => {
+          const parsed = JSON.parse(String(buf)) as { type: string; mode?: string; message?: string };
+          if (parsed.type === "multiplayer-meta" || parsed.type === "multiplayer-error") {
+            collected.push(parsed);
+            if (collected.some((f) => f.type === "multiplayer-meta") && collected.some((f) => f.type === "multiplayer-error")) {
+              ws.close();
+              resolve(collected);
+            }
+          }
+        });
+        ws.on("error", reject);
+      });
+
+      expect(frames.find((f) => f.type === "multiplayer-meta")?.mode).toBe("read-only");
+      expect(frames.find((f) => f.type === "multiplayer-error")?.message).toContain("не найдена");
+    } finally {
+      virtualSymlinks.clear();
+      await tr.closeSession(sid).catch(() => {});
+      tr.dispose();
+    }
   });
 });

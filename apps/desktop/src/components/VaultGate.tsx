@@ -23,8 +23,14 @@ export function VaultGate() {
     try {
       await unlockVault(password);
       setPassword("");
-    } catch {
-      setError("Неверный мастер-пароль. Расшифровка XChaCha20-Poly1305 отклонена.");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isNetworkErr = /fetch|network|502|503|504|500|HTTP 5\d\d|ECONN|Failed to fetch/i.test(msg);
+      setError(
+        isNetworkErr
+          ? `Ошибка подключения к шлюзу: ${msg}`
+          : "Неверный мастер-пароль. Расшифровка XChaCha20-Poly1305 отклонена."
+      );
     } finally {
       setBusy(false);
     }
@@ -80,12 +86,17 @@ export function VaultGate() {
             <Input
               id="vault-master-pw"
               type="password"
+              autoFocus
               style={{ width: "100%" }}
               value={password}
               onValueChange={setPassword}
               placeholder="Введите мастер-пароль..."
             />
-            {error && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{error}</div>}
+            {error && (
+              <div role="alert" style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>
+                {error}
+              </div>
+            )}
             <div style={{ display: "flex", gap: 8, justifyContent: "space-between", marginTop: 4, flexWrap: "wrap" }}>
               <Button type="button" destructive onClick={() => setConfirmResetOpen(true)}>
                 Сбросить / Выйти

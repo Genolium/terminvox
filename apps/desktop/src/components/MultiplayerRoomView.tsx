@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import "@xterm/xterm/css/xterm.css";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { Button, Glass } from "glisse";
@@ -16,8 +17,10 @@ export function MultiplayerRoomView({ roomId }: { roomId: string }) {
   const terminalFontSize = useTerminvoxStore((s) => s.terminalFontSize);
   const terminalSyntaxHighlight = useTerminvoxStore((s) => s.terminalSyntaxHighlight);
   const [mode, setMode] = useState<"read-only" | "read-write">("read-only");
+  const [roomError, setRoomError] = useState<string | null>(null);
 
   useEffect(() => {
+    setRoomError(null);
     const el = hostRef.current;
     if (!el) return;
     const theme = getThemeById(defaultThemeId, customThemes);
@@ -44,8 +47,11 @@ export function MultiplayerRoomView({ roomId }: { roomId: string }) {
       if (ev.type === "multiplayer-meta" && ev.roomId === roomId) {
         currentMode = ev.mode;
         setMode(ev.mode);
+        setRoomError(null);
       } else if (ev.type === "multiplayer-data" && ev.roomId === roomId) {
         term.write(highlighter.processChunk(ev.data, term.buffer.active.type === "alternate"));
+      } else if (ev.type === "multiplayer-error" && ev.roomId === roomId) {
+        setRoomError(ev.message);
       }
     });
 
@@ -114,6 +120,29 @@ export function MultiplayerRoomView({ roomId }: { roomId: string }) {
           Выйти из комнаты
         </Button>
       </div>
+      {roomError && (
+        <div
+          role="alert"
+          style={{
+            margin: "14px 18px 0",
+            padding: "12px 16px",
+            borderRadius: 12,
+            background: "var(--tvx-danger-soft)",
+            border: "1px solid var(--tvx-danger)",
+            color: "var(--tvx-danger)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <span style={{ fontSize: 13 }}>{roomError}</span>
+          <Button size="sm" onClick={leaveMultiplayerRoom}>
+            Вернуться к хостам
+          </Button>
+        </div>
+      )}
       <div ref={hostRef} className="tvx-xterm-host" style={{ flex: 1, minHeight: 0 }} />
     </div>
   );

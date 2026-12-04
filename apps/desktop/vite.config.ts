@@ -14,12 +14,20 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           const normalized = id.replace(/\\/g, "/");
+          if (normalized.endsWith(".css")) return undefined;
+          if (
+            normalized.includes("/node_modules/react/") ||
+            normalized.includes("/node_modules/react-dom/") ||
+            normalized.includes("/node_modules/scheduler/")
+          ) {
+            return "react_vendor";
+          }
           if (normalized.includes("@xterm")) return "xterm";
           if (normalized.includes("@lezer/")) return "lezer";
           if (normalized.includes("@codemirror/") || normalized.includes("/codemirror/")) return "codemirror";
           if (normalized.includes("/node_modules/glisse/")) return "glisse";
           if (
-            normalized.includes("/packages/core/") ||
+            (normalized.includes("/packages/core/") && !normalized.includes("syntaxHighlighter")) ||
             normalized.includes("@noble/") ||
             normalized.includes("/node_modules/zod/")
           ) {

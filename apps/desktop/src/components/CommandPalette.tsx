@@ -68,21 +68,6 @@ function HighlightedText({ text, indices }: { text: string; indices?: number[] }
 
 export function CommandPalette() {
   const paletteOpen = useTerminvoxStore((s) => s.paletteOpen);
-  const setPaletteOpen = useTerminvoxStore((s) => s.setPaletteOpen);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setPaletteOpen(!useTerminvoxStore.getState().paletteOpen);
-      } else if (e.key === "Escape" && useTerminvoxStore.getState().paletteOpen) {
-        setPaletteOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [setPaletteOpen]);
-
   if (!paletteOpen) return null;
   return <CommandPaletteDialog />;
 }
@@ -117,6 +102,7 @@ function CommandPaletteDialog() {
   const [importMessage, setImportMessage] = useState<string | null>(null);
   const [paletteError, setPaletteError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const prevFocus = document.activeElement as HTMLElement | null;
@@ -126,6 +112,8 @@ function CommandPaletteDialog() {
       prevFocus?.focus?.();
     };
   }, []);
+
+  const sessions = useTerminvoxStore((s) => s.sessions);
 
   const groupsMap = useMemo(() => new Map(snapshot.groups.map((g) => [g.id, g])), [snapshot.groups]);
   const idsMap = useMemo(() => new Map(snapshot.identities.map((i) => [i.id, i])), [snapshot.identities]);
@@ -259,6 +247,13 @@ function CommandPaletteDialog() {
   }, [openSettings, probeHosts, query, setPaletteOpen, setSection, setShortcutsOpen, toggleBroadcast]);
 
   const activeLeafSessionId = getActiveTabSessionId(tabs, activeTabId);
+  const activeSession = activeLeafSessionId ? sessions[activeLeafSessionId] : undefined;
+  const activeResolvedHost = useMemo(() => {
+    const base = activeSession?.hostConfig;
+    if (!base) return undefined;
+    const eff = resolveEffectiveHostConfig(base, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
+    return { ...base, username: eff.username || base.username };
+  }, [activeSession, groupsMap, idsMap, keysMap, snapshot.defaultThemeId]);
 
   const runActionSafe = async (fn: () => Promise<unknown> | unknown) => {
     setPaletteError(null);
@@ -269,14 +264,15 @@ function CommandPaletteDialog() {
     }
   };
 
-  type ActionEntry = { id: string; run: () => Promise<unknown> | unknown };
+  type ActionEntry = { id: string; domId: string; run: () => Promise<unknown> | unknown };
   const selectableActions: ActionEntry[] = [];
   if (quickParsed) {
-    selectableActions.push({ id: "quick", run: () => openQuickConnect(query) });
+    selectableActions.push({ id: "quick", domId: "tvx-pal-quick", run: () => openQuickConnect(query) });
   }
   for (const tab of filteredTabs) {
     selectableActions.push({
       id: `tab:${tab.id}`,
+      domId: `tvx-pal-tab:${tab.id}`,
       run: () => {
         setActiveTab(tab.id);
         setSection("shell");
@@ -287,16 +283,21 @@ function CommandPaletteDialog() {
   for (const { host } of filteredHosts) {
     selectableActions.push({
       id: `host:${host.id}`,
+      domId: `tvx-pal-host:${host.id}`,
       run: () => openHostSession(host),
     });
   }
   for (const { snip } of filteredSnippets) {
     selectableActions.push({
       id: `snip:${snip.id}`,
+      domId: `tvx-pal-snip:${snip.id}`,
       run: () => {
         const params = extractSnippetParams(snip.script);
         if (params.length === 0 && activeLeafSessionId) {
-          sendTerminalInput(activeLeafSessionId, renderSnippet(snip.script, {}) + "\r");
+          sendTerminalInput(
+            activeLeafSessionId,
+            renderSnippet(snip.script, {}, activeResolvedHost) + "\r"
+          );
           setPaletteOpen(false);
         } else {
           setPaletteOpen(false);
@@ -305,9 +306,11 @@ function CommandPaletteDialog() {
       },
     });
   }
-  for (const cmd of filteredHistory) {
+  for (let histIdx = 0; histIdx < filteredHistory.length; histIdx += 1) {
+    const cmd = filteredHistory[histIdx];
     selectableActions.push({
-      id: `hist:${cmd}`,
+      id: `hist:${histIdx}`,
+      domId: `tvx-pal-hist-${histIdx}`,
       run: () => {
         if (activeLeafSessionId) {
           sendTerminalInput(activeLeafSessionId, "\x15" + cmd);
@@ -320,6 +323,7 @@ function CommandPaletteDialog() {
   for (const th of filteredThemes) {
     selectableActions.push({
       id: `theme:${th.id}`,
+      domId: `tvx-pal-theme:${th.id}`,
       run: async () => {
         await setDefaultTheme(th.id);
         setPaletteOpen(false);
@@ -327,11 +331,12 @@ function CommandPaletteDialog() {
     });
   }
   for (const act of globalActions) {
-    selectableActions.push({ id: act.id, run: act.run });
+    selectableActions.push({ id: act.id, domId: `tvx-pal-${act.id}`, run: act.run });
   }
 
   const clampedIdx = selectableActions.length > 0 ? Math.min(selectedIdx, selectableActions.length - 1) : 0;
   const activeActionId = selectableActions[clampedIdx]?.id;
+  const activeDomId = selectableActions[clampedIdx]?.domId;
 
   const handleImportLocalConfig = async () => {
     setPaletteError(null);
@@ -342,7 +347,7 @@ function CommandPaletteDialog() {
         return;
       }
       const drafts = parseOpenSshConfig(res.raw);
-      const { hosts, tunnels } = buildImportedEntities(drafts, snapshot.vaults[0].id);
+      const { hosts, tunnels } = buildImportedEntities(drafts, snapshot.vaults[0]?.id ?? "vault_personal");
       await persistSnapshot({
         ...snapshot,
         hosts: [...hosts, ...snapshot.hosts],
@@ -373,8 +378,28 @@ function CommandPaletteDialog() {
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setPaletteOpen(false);
       }}
+      onKeyDown={(e) => {
+        if (e.key === "Tab" && dialogRef.current) {
+          const focusable = Array.from(
+            dialogRef.current.querySelectorAll<HTMLElement>(
+              'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+            )
+          );
+          if (focusable.length > 0) {
+            const first = focusable[0];
+            const last = focusable[focusable.length - 1];
+            if (e.shiftKey && document.activeElement === first) {
+              e.preventDefault();
+              last.focus();
+            } else if (!e.shiftKey && document.activeElement === last) {
+              e.preventDefault();
+              first.focus();
+            }
+          }
+        }
+      }}
     >
-      <div style={{ width: 690, maxWidth: "calc(100vw - 24px)" }}>
+      <div ref={dialogRef} style={{ width: 690, maxWidth: "calc(100vw - 24px)" }}>
         <Glass
           variant="regular"
           style={{
@@ -391,9 +416,12 @@ function CommandPaletteDialog() {
             <div style={{ flex: "1 1 200px", minWidth: 0 }}>
               <SearchField
                 ref={inputRef}
+                role="combobox"
+                aria-expanded="true"
+                aria-haspopup="listbox"
                 aria-label="Поиск хостов, вкладок, сниппетов или быстрый вход ssh"
                 aria-controls="tvx-palette-listbox"
-                aria-activedescendant={activeActionId ? `tvx-pal-${activeActionId}` : undefined}
+                aria-activedescendant={activeDomId}
                 value={query}
                 onValueChange={(v) => {
                   setQuery(v);
@@ -435,43 +463,45 @@ function CommandPaletteDialog() {
             </div>
           )}
 
-          {quickParsed && (
-            <button
-              id="tvx-pal-quick"
-              type="button"
-              onClick={() => void runActionSafe(() => openQuickConnect(query))}
-              style={{
-                textAlign: "left",
-                width: "100%",
-                padding: "10px 12px",
-                borderRadius: 12,
-                border: activeActionId === "quick" ? "1.5px solid var(--tvx-accent)" : "1px solid var(--tvx-accent-border)",
-                background: "var(--tvx-accent-soft)",
-                color: "var(--tvx-text)",
-                cursor: "pointer",
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-              }}
-            >
-              <div>
-                <div style={{ fontSize: 13.5, fontWeight: 600 }}>
-                  {quickParsed.protocol === "local"
-                    ? `Открыть локальный шелл (${quickParsed.address})`
-                    : `Быстрое SSH-подключение: ${quickParsed.username || "root"}@${quickParsed.address}:${quickParsed.port}`}
-                </div>
-                <div style={{ fontSize: 11.5, color: "var(--tvx-text-secondary)" }}>Нажмите Enter для запуска сессии</div>
-              </div>
-              <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 12 }}>Enter</span>
-            </button>
-          )}
-
           <div
             id="tvx-palette-listbox"
             role="listbox"
             aria-label="Результаты командной палитры"
             style={{ display: "flex", flexDirection: "column", gap: 3 }}
           >
+            {quickParsed && (
+              <button
+                id="tvx-pal-quick"
+                role="option"
+                aria-selected={activeActionId === "quick"}
+                type="button"
+                onClick={() => void runActionSafe(() => openQuickConnect(query))}
+                style={{
+                  textAlign: "left",
+                  width: "100%",
+                  padding: "10px 12px",
+                  borderRadius: 12,
+                  border: activeActionId === "quick" ? "1.5px solid var(--tvx-accent)" : "1px solid var(--tvx-accent-border)",
+                  background: "var(--tvx-accent-soft)",
+                  color: "var(--tvx-text)",
+                  cursor: "pointer",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  marginBottom: 4,
+                }}
+              >
+                <div>
+                  <div style={{ fontSize: 13.5, fontWeight: 600 }}>
+                    {quickParsed.protocol === "local"
+                      ? `Открыть локальный шелл (${quickParsed.address})`
+                      : `Быстрое SSH-подключение: ${quickParsed.username || "root"}@${quickParsed.address}:${quickParsed.port}`}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--tvx-text-secondary)" }}>Нажмите Enter для запуска сессии</div>
+                </div>
+                <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 12 }}>Enter</span>
+              </button>
+            )}
             {filteredTabs.map((tab) => {
               const id = `tab:${tab.id}`;
               const isSelected = activeActionId === id;
@@ -519,9 +549,7 @@ function CommandPaletteDialog() {
               return (
                 <div
                   key={id}
-                  id={`tvx-pal-${id}`}
-                  role="option"
-                  aria-selected={isSelected}
+                  role="presentation"
                   style={{
                     display: "flex",
                     alignItems: "center",
@@ -533,6 +561,9 @@ function CommandPaletteDialog() {
                   }}
                 >
                   <button
+                    id={`tvx-pal-${id}`}
+                    role="option"
+                    aria-selected={isSelected}
                     type="button"
                     onClick={() => void runActionSafe(() => openHostSession(host))}
                     style={{
@@ -594,7 +625,10 @@ function CommandPaletteDialog() {
                   onClick={() => {
                     const params = extractSnippetParams(snip.script);
                     if (params.length === 0 && activeLeafSessionId) {
-                      sendTerminalInput(activeLeafSessionId, renderSnippet(snip.script, {}) + "\r");
+                      sendTerminalInput(
+                        activeLeafSessionId,
+                        renderSnippet(snip.script, {}, activeResolvedHost) + "\r"
+                      );
                       setPaletteOpen(false);
                     } else {
                       setPaletteOpen(false);
@@ -633,13 +667,13 @@ function CommandPaletteDialog() {
               );
             })}
 
-            {filteredHistory.map((cmd) => {
-              const id = `hist:${cmd}`;
+            {filteredHistory.map((cmd, histIdx) => {
+              const id = `hist:${histIdx}`;
               const isSelected = activeActionId === id;
               return (
                 <button
                   key={id}
-                  id={`tvx-pal-${id}`}
+                  id={`tvx-pal-hist-${histIdx}`}
                   role="option"
                   aria-selected={isSelected}
                   type="button"

@@ -2,7 +2,6 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { randomUuid } from "@terminvox/core";
 import "glisse/styles.css";
-import "@xterm/xterm/css/xterm.css";
 import "./styles/app.css";
 import { App } from "./App";
 

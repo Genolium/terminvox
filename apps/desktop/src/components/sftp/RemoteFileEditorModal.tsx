@@ -2,11 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Compartment, EditorState } from "@codemirror/state";
 import { EditorView, basicSetup } from "codemirror";
 import { keymap } from "@codemirror/view";
-import { javascript } from "@codemirror/lang-javascript";
-import { json } from "@codemirror/lang-json";
-import { yaml } from "@codemirror/lang-yaml";
 import { oneDark } from "@codemirror/theme-one-dark";
-import { Button, Modal, Switch } from "glisse";
+import { Button, Dialog, Modal, Switch } from "glisse";
 import { backend } from "../../store/useTerminvoxStore";
 
 function buildDiffSummary(original: string, updated: string): string {
@@ -40,11 +37,13 @@ export function RemoteFileEditorModal({
   const [showDiffPreview, setShowDiffPreview] = useState(false);
   const [diffText, setDiffText] = useState("");
   const [dirty, setDirty] = useState(false);
+  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editorHostNode, setEditorHostNode] = useState<HTMLDivElement | null>(null);
 
   const editorViewRef = useRef<EditorView | null>(null);
   const themeCompartmentRef = useRef<Compartment>(new Compartment());
+  const langCompartmentRef = useRef<Compartment>(new Compartment());
   const isDarkRef = useRef(isDark);
   isDarkRef.current = isDark;
 
@@ -66,17 +65,11 @@ export function RemoteFileEditorModal({
   const handleSaveRef = useRef(handleSave);
   handleSaveRef.current = handleSave;
 
-  // Initialize EditorView once per open file (theme changes use Compartment without destroying unsaved edits)
+  // Initialize EditorView once per open file (theme & lazy language use Compartments)
   useEffect(() => {
     if (!target || !editorHostNode) return;
+    let cancelled = false;
     const lowerPath = target.path.toLowerCase();
-    const ext = lowerPath.endsWith(".json")
-      ? [json()]
-      : lowerPath.endsWith(".yml") || lowerPath.endsWith(".yaml")
-        ? [yaml()]
-        : /\.(?:[cm]?[jt]sx?)$/.test(lowerPath)
-          ? [javascript({ typescript: /\.tsx?$/.test(lowerPath), jsx: /\.[jt]sx$/.test(lowerPath) })]
-          : [];
 
     const saveKeymap = keymap.of([
       {
@@ -96,6 +89,7 @@ export function RemoteFileEditorModal({
     });
 
     const themeComp = themeCompartmentRef.current;
+    const langComp = langCompartmentRef.current;
     const state = EditorState.create({
       doc: target.content,
       extensions: [
@@ -103,15 +97,41 @@ export function RemoteFileEditorModal({
         saveKeymap,
         updateListener,
         themeComp.of(isDarkRef.current ? oneDark : []),
-        ...ext,
+        langComp.of([]),
       ],
     });
     const view = new EditorView({ state, parent: editorHostNode });
     editorViewRef.current = view;
     setDirty(false);
+    setUseSudoSave(false);
+    setConfirmDiscardOpen(false);
     setShowDiffPreview(false);
 
+    void (async () => {
+      try {
+        let ext: unknown = null;
+        if (lowerPath.endsWith(".json")) {
+          const mod = await import("@codemirror/lang-json");
+          ext = mod.json();
+        } else if (lowerPath.endsWith(".yml") || lowerPath.endsWith(".yaml")) {
+          const mod = await import("@codemirror/lang-yaml");
+          ext = mod.yaml();
+        } else if (/\.(?:[cm]?[jt]sx?)$/.test(lowerPath)) {
+          const mod = await import("@codemirror/lang-javascript");
+          ext = mod.javascript({ typescript: /\.tsx?$/.test(lowerPath), jsx: /\.[jt]sx$/.test(lowerPath) });
+        }
+        if (!cancelled && ext && editorViewRef.current === view) {
+          view.dispatch({
+            effects: langComp.reconfigure(ext as never),
+          });
+        }
+      } catch {
+        // Fallback cleanly to plain-text mode if lazy language chunk fails to load
+      }
+    })();
+
     return () => {
+      cancelled = true;
       view.destroy();
       editorViewRef.current = null;
     };
@@ -139,11 +159,20 @@ export function RemoteFileEditorModal({
     return () => window.removeEventListener("keydown", onKey);
   }, [target]);
 
+  const attemptClose = useCallback(() => {
+    if (dirty) {
+      setConfirmDiscardOpen(true);
+      return;
+    }
+    onClose();
+  }, [dirty, onClose]);
+
   return (
+    <>
     <Modal
       open={Boolean(target)}
       onOpenChange={(open) => {
-        if (!open) onClose();
+        if (!open) attemptClose();
       }}
       title={
         target ? (
@@ -179,7 +208,7 @@ export function RemoteFileEditorModal({
             </Button>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <Button onClick={onClose}>Отмена</Button>
+            <Button onClick={attemptClose}>Отмена</Button>
             <Button variant="filled" loading={saving} onClick={() => void handleSave()}>
               Сохранить на сервер (Ctrl+S)
             </Button>
@@ -216,5 +245,28 @@ export function RemoteFileEditorModal({
         </pre>
       )}
     </Modal>
+    <Dialog
+      open={confirmDiscardOpen}
+      onOpenChange={setConfirmDiscardOpen}
+      title="Закрыть без сохранения?"
+      description="В файле есть несохранённые изменения. Закрыть редактор и отменить правки?"
+      actions={
+        <>
+          <Button onClick={() => setConfirmDiscardOpen(false)}>Вернуться</Button>
+          <Button
+            variant="filled"
+            destructive
+            onClick={() => {
+              setConfirmDiscardOpen(false);
+              setDirty(false);
+              onClose();
+            }}
+          >
+            Закрыть без сохранения
+          </Button>
+        </>
+      }
+    />
+    </>
   );
 }

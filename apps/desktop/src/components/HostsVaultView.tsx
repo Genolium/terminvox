@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Input, Modal, SearchField, Select } from "glisse";
 import { LayoutGrid, List, Star, Wifi } from "lucide-react";
 import { exportHostsToOpenSshConfig, resolveEffectiveHostConfig, TERMINVOX_THEMES, type EnvironmentKind, type HostGroup } from "@terminvox/core";
@@ -8,8 +8,14 @@ import { downloadTextFile } from "../utils/downloadBlob";
 
 export function HostsVaultView() {
   const isMobile = useIsMobile();
-  const snapshot = useTerminvoxStore((s) => s.snapshot);
-  const tabs = useTerminvoxStore((s) => s.tabs);
+  const snapHosts = useTerminvoxStore((s) => s.snapshot.hosts);
+  const snapGroups = useTerminvoxStore((s) => s.snapshot.groups);
+  const snapIdentities = useTerminvoxStore((s) => s.snapshot.identities);
+  const snapKeys = useTerminvoxStore((s) => s.snapshot.keys);
+  const snapWorkspaces = useTerminvoxStore((s) => s.snapshot.workspaces);
+  const customThemes = useTerminvoxStore((s) => s.snapshot.customThemes);
+  const defaultThemeId = useTerminvoxStore((s) => s.snapshot.defaultThemeId);
+  const hasTabs = useTerminvoxStore((s) => s.tabs.length > 0);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
   const upsertHost = useTerminvoxStore((s) => s.upsertHost);
   const toggleHostPinned = useTerminvoxStore((s) => s.toggleHostPinned);
@@ -29,9 +35,18 @@ export function HostsVaultView() {
   const [tagFilter, setTagFilter] = useState<string>("all");
   const [selectedGroupId, setSelectedGroupId] = useState<string>("all");
   const [pinnedOnly, setPinnedOnly] = useState(false);
+  const [sortBy, setSortBy] = useState<"default" | "name" | "recent" | "rtt" | "env">("default");
   const [viewMode, setViewMode] = useState<"list" | "grid">("list");
   const [copiedHostId, setCopiedHostId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
+  const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const handleExportSshConfig = () => {
     const configText = exportHostsToOpenSshConfig(activeHosts, groupsMap, idsMap);
@@ -57,6 +72,8 @@ export function HostsVaultView() {
         keyId: host.keyId,
         jumpHostId: host.jumpHostId,
         themeId: host.themeId,
+        startupSnippetId: host.startupSnippetId,
+        osHint: host.osHint,
         legacyKex: host.legacyKex,
         agentForwarding: host.agentForwarding,
         keepAliveSec: host.keepAliveSec,
@@ -72,7 +89,11 @@ export function HostsVaultView() {
     try {
       await navigator.clipboard?.writeText(cmd);
       setCopiedHostId(host.id);
-      setTimeout(() => setCopiedHostId((cur) => (cur === host.id ? null : cur)), 1600);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedHostId((cur) => (cur === host.id ? null : cur));
+      }, 1600);
     } catch {
       // Clipboard unavailable in restricted context
     }
@@ -87,20 +108,20 @@ export function HostsVaultView() {
   const [grpJumpId, setGrpJumpId] = useState("");
   const [grpThemeId, setGrpThemeId] = useState("");
 
-  const activeGroups = useMemo(() => snapshot.groups.filter((g) => !g.deleted), [snapshot.groups]);
-  const activeHosts = useMemo(() => snapshot.hosts.filter((h) => !h.deleted), [snapshot.hosts]);
-  const activeWorkspaces = useMemo(() => snapshot.workspaces.filter((w) => !w.deleted), [snapshot.workspaces]);
+  const activeGroups = useMemo(() => snapGroups.filter((g) => !g.deleted), [snapGroups]);
+  const activeHosts = useMemo(() => snapHosts.filter((h) => !h.deleted), [snapHosts]);
+  const activeWorkspaces = useMemo(() => snapWorkspaces.filter((w) => !w.deleted), [snapWorkspaces]);
 
   const groupsMap = useMemo(() => new Map(activeGroups.map((g) => [g.id, g])), [activeGroups]);
-  const idsMap = useMemo(() => new Map(snapshot.identities.filter((i) => !i.deleted).map((i) => [i.id, i])), [snapshot.identities]);
-  const keysMap = useMemo(() => new Map(snapshot.keys.filter((k) => !k.deleted).map((k) => [k.id, k])), [snapshot.keys]);
+  const idsMap = useMemo(() => new Map(snapIdentities.filter((i) => !i.deleted).map((i) => [i.id, i])), [snapIdentities]);
+  const keysMap = useMemo(() => new Map(snapKeys.filter((k) => !k.deleted).map((k) => [k.id, k])), [snapKeys]);
 
   const effectiveByHostId = useMemo(
     () =>
       new Map(
-        activeHosts.map((h) => [h.id, resolveEffectiveHostConfig(h, groupsMap, idsMap, keysMap, snapshot.defaultThemeId)])
+        activeHosts.map((h) => [h.id, resolveEffectiveHostConfig(h, groupsMap, idsMap, keysMap, defaultThemeId)])
       ),
-    [activeHosts, groupsMap, idsMap, keysMap, snapshot.defaultThemeId]
+    [activeHosts, groupsMap, idsMap, keysMap, defaultThemeId]
   );
 
   const allTags = useMemo(() => {
@@ -130,12 +151,29 @@ export function HostsVaultView() {
           (h.osHint && h.osHint.toLowerCase().includes(q))
         );
       })
-      .sort(
-        (a, b) =>
-          Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
-          (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0)
-      );
-  }, [activeHosts, pinnedOnly, envFilter, tagFilter, selectedGroupId, query]);
+      .sort((a, b) => {
+        if (sortBy === "name") return a.label.localeCompare(b.label);
+        if (sortBy === "recent") return (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0);
+        if (sortBy === "rtt") {
+          const ar = hostProbes[a.id]?.reachable ? (hostProbes[a.id].rttMs ?? Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
+          const br = hostProbes[b.id]?.reachable ? (hostProbes[b.id].rttMs ?? Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
+          return ar - br || a.label.localeCompare(b.label);
+        }
+        if (sortBy === "env") {
+          const rank: Record<EnvironmentKind, number> = { prod: 0, staging: 1, dev: 2, local: 3 };
+          return (rank[a.environment] ?? 4) - (rank[b.environment] ?? 4) || a.label.localeCompare(b.label);
+        }
+        return Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0);
+      });
+  }, [activeHosts, pinnedOnly, envFilter, tagFilter, selectedGroupId, query, sortBy, hostProbes]);
+
+  const groupHostCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const h of activeHosts) {
+      if (h.groupId) map.set(h.groupId, (map.get(h.groupId) ?? 0) + 1);
+    }
+    return map;
+  }, [activeHosts]);
 
   const recentHosts = useMemo(
     () =>
@@ -150,6 +188,8 @@ export function HostsVaultView() {
 
   const openGroupEditor = (grp: HostGroup | null) => {
     setEditingGroup(grp);
+    setConfirmDeleteGroup(false);
+    setVaultError(null);
     setGrpName(grp?.name ?? "");
     setGrpUser(grp?.username ?? "");
     setGrpKeyId(grp?.keyId ?? "");
@@ -159,7 +199,10 @@ export function HostsVaultView() {
   };
 
   const handleSaveGroup = async () => {
-    if (!grpName.trim()) return;
+    if (!grpName.trim()) {
+      setVaultError("Укажите название группы хостов.");
+      return;
+    }
     setVaultError(null);
     try {
       await upsertGroup({
@@ -287,24 +330,39 @@ export function HostsVaultView() {
               </div>
             )}
           </div>
-          {!isMobile && (
-            <div style={{ display: "inline-flex", gap: 4 }}>
-              <Button
-                size="sm"
-                aria-label="Вид списка"
-                variant={viewMode === "list" ? "filled" : "glass"}
-                icon={<List size={13} strokeWidth={1.7} />}
-                onClick={() => setViewMode("list")}
-              />
-              <Button
-                size="sm"
-                aria-label="Вид карточек"
-                variant={viewMode === "grid" ? "filled" : "glass"}
-                icon={<LayoutGrid size={13} strokeWidth={1.7} />}
-                onClick={() => setViewMode("grid")}
-              />
-            </div>
-          )}
+          <div style={{ display: "inline-flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+            <Select
+              aria-label="Сортировка хостов"
+              size="sm"
+              value={sortBy}
+              onValueChange={(v) => setSortBy(v as typeof sortBy)}
+              items={[
+                { value: "default", label: "Сорт: Закреплённые" },
+                { value: "name", label: "По имени" },
+                { value: "recent", label: "По недавним" },
+                { value: "rtt", label: "По RTT" },
+                { value: "env", label: "По контуру" },
+              ]}
+            />
+            {!isMobile && (
+              <div style={{ display: "inline-flex", gap: 4 }}>
+                <Button
+                  size="sm"
+                  aria-label="Вид списка"
+                  variant={viewMode === "list" ? "filled" : "glass"}
+                  icon={<List size={13} strokeWidth={1.7} />}
+                  onClick={() => setViewMode("list")}
+                />
+                <Button
+                  size="sm"
+                  aria-label="Вид карточек"
+                  variant={viewMode === "grid" ? "filled" : "glass"}
+                  icon={<LayoutGrid size={13} strokeWidth={1.7} />}
+                  onClick={() => setViewMode("grid")}
+                />
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -402,7 +460,7 @@ export function HostsVaultView() {
             {filteredHosts.map((host) => {
               const eff =
                 effectiveByHostId.get(host.id) ??
-                resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
+                resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, defaultThemeId);
               const envColor =
                 host.environment === "prod"
                   ? "var(--tvx-danger)"
@@ -493,7 +551,7 @@ export function HostsVaultView() {
                     <Button size="sm" variant="filled" onClick={() => void openHostSession(host)}>
                       Подключиться
                     </Button>
-                    {tabs.length > 0 && (
+                    {hasTabs && (
                       <Button size="sm" onClick={() => void openHostSession(host, { inSplit: "vertical" })}>
                         Сплит
                       </Button>
@@ -612,7 +670,7 @@ export function HostsVaultView() {
                         whiteSpace: "nowrap",
                       }}
                     >
-                      {g.name}
+                      {g.name} ({groupHostCounts.get(g.id) ?? 0})
                     </button>
                     <Button size="sm" onClick={() => openGroupEditor(g)}>
                       Изм.
@@ -670,7 +728,7 @@ export function HostsVaultView() {
               {filteredHosts.map((host) => {
                 const eff =
                   effectiveByHostId.get(host.id) ??
-                  resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
+                  resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, defaultThemeId);
                 const probe = hostProbes[host.id];
                 return (
                   <div
@@ -776,7 +834,7 @@ export function HostsVaultView() {
                 {filteredHosts.map((host) => {
                   const eff =
                 effectiveByHostId.get(host.id) ??
-                resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
+                resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, defaultThemeId);
                   const inheritedUser =
                     eff.inheritedFrom.username && eff.inheritedFrom.username !== "host"
                       ? eff.inheritedFrom.username
@@ -876,7 +934,7 @@ export function HostsVaultView() {
                           <Button size="sm" variant="filled" onClick={() => void openHostSession(host)}>
                             Подключиться
                           </Button>
-                          {tabs.length > 0 && (
+                          {hasTabs && (
                             <Button
                               size="sm"
                               onClick={() => void openHostSession(host, { inSplit: "vertical" })}
@@ -922,22 +980,33 @@ export function HostsVaultView() {
         title={editingGroup ? `Группа: ${editingGroup.name}` : "Новая группа хостов"}
         size="sm"
         footer={
-          <div style={{ display: "flex", justifyContent: "space-between", width: "100%" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", width: "100%", gap: 8, flexWrap: "wrap" }}>
             {editingGroup ? (
-              <Button
-                destructive
-                onClick={async () => {
-                  setVaultError(null);
-                  try {
-                    await deleteGroup(editingGroup.id);
-                    setGroupModalOpen(false);
-                  } catch (err) {
-                    setVaultError(err instanceof Error ? err.message : String(err));
-                  }
-                }}
-              >
-                Удалить
-              </Button>
+              confirmDeleteGroup ? (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <Button
+                    destructive
+                    variant="filled"
+                    onClick={async () => {
+                      setVaultError(null);
+                      try {
+                        await deleteGroup(editingGroup.id);
+                        setConfirmDeleteGroup(false);
+                        setGroupModalOpen(false);
+                      } catch (err) {
+                        setVaultError(err instanceof Error ? err.message : String(err));
+                      }
+                    }}
+                  >
+                    Подтвердить
+                  </Button>
+                  <Button onClick={() => setConfirmDeleteGroup(false)}>Отмена</Button>
+                </div>
+              ) : (
+                <Button destructive onClick={() => setConfirmDeleteGroup(true)}>
+                  Удалить
+                </Button>
+              )
             ) : (
               <span />
             )}
@@ -974,7 +1043,7 @@ export function HostsVaultView() {
               onValueChange={setGrpKeyId}
               items={[
                 { value: "", label: "Не задан" },
-                ...snapshot.keys.filter((k) => !k.deleted).map((k) => ({ value: k.id, label: k.label })),
+                ...snapKeys.filter((k) => !k.deleted).map((k) => ({ value: k.id, label: k.label })),
               ]}
             />
           </div>
@@ -1004,12 +1073,16 @@ export function HostsVaultView() {
               onValueChange={setGrpThemeId}
               items={[
                 { value: "", label: "Глобальная тема" },
-                ...snapshot.customThemes.map((t) => ({ value: t.id, label: `${t.name} (iTerm)` })),
+                ...customThemes.map((t) => ({ value: t.id, label: `${t.name} (iTerm)` })),
                 ...TERMINVOX_THEMES.map((t) => ({ value: t.id, label: t.name })),
               ]}
             />
           </div>
-          {vaultError && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{vaultError}</div>}
+          {vaultError && (
+            <div role="alert" style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>
+              {vaultError}
+            </div>
+          )}
         </div>
       </Modal>
     </div>

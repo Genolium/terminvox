@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { Button, Glass } from "glisse";
 import { useTerminvoxStore } from "../store/useTerminvoxStore";
 
@@ -64,10 +64,24 @@ export function applyTouchModifiers(sessionId: string, data: string): string {
   return transformed;
 }
 
-export function TouchTerminalBar({ sessionId }: { sessionId: string }) {
+export function TouchTerminalBar({
+  sessionId,
+  onPasteText,
+}: {
+  sessionId: string;
+  onPasteText?: (text: string) => void;
+}) {
   const sendTerminalInput = useTerminvoxStore((s) => s.sendTerminalInput);
   const terminalFontSize = useTerminvoxStore((s) => s.terminalFontSize);
   const setTerminalFontSize = useTerminvoxStore((s) => s.setTerminalFontSize);
+
+  useEffect(() => {
+    return () => {
+      if (stickyModifierMap.delete(sessionId)) {
+        notifyModifierListeners();
+      }
+    };
+  }, [sessionId]);
 
   const modifiers = useSyncExternalStore(
     subscribeStickyModifiers,
@@ -100,7 +114,10 @@ export function TouchTerminalBar({ sessionId }: { sessionId: string }) {
   };
 
   return (
-    <div style={{ padding: "6px 10px", background: "var(--tvx-toolbar-bg)", borderTop: "1px solid var(--tvx-border)" }}>
+    <div
+      className="tvx-touchbar"
+      style={{ padding: "6px 10px", background: "var(--tvx-toolbar-bg)", borderTop: "1px solid var(--tvx-border)" }}
+    >
       <Glass
         variant="regular"
         className="tvx-no-scrollbar"
@@ -150,7 +167,9 @@ export function TouchTerminalBar({ sessionId }: { sessionId: string }) {
         </Button>
         <Button size="sm" aria-label="Вставить из буфера обмена" onMouseDown={preventFocusSteal} onClick={() => {
           void navigator.clipboard?.readText().then((txt) => {
-            if (txt) sendTerminalInput(sessionId, txt);
+            if (!txt) return;
+            if (onPasteText) onPasteText(txt);
+            else sendTerminalInput(sessionId, txt);
           }).catch(() => {});
         }}>
           Вставить

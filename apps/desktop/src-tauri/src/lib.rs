@@ -201,85 +201,88 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn list_local_fs_sync(path: Option<String>) -> Result<LocalFsListResult, String> {
+    let default_root = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                PathBuf::from("C:\\")
+            } else {
+                PathBuf::from("/")
+            }
+        });
+
+    let target = match path {
+        Some(ref s) if !s.trim().is_empty() => PathBuf::from(validate_local_fs_path(s)?),
+        _ => default_root,
+    };
+
+    let resolved = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+    let rd = std::fs::read_dir(&resolved).map_err(|e| format!("Не удалось открыть локальную папку: {e}"))?;
+    let mut entries = Vec::new();
+
+    for item in rd.flatten() {
+        if entries.len() >= MAX_LOCAL_FS_ENTRIES {
+            break;
+        }
+        let name = item.file_name().to_string_lossy().to_string();
+        let full_path = item.path();
+        let sym_meta = match std::fs::symlink_metadata(&full_path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let is_symlink = sym_meta.file_type().is_symlink();
+        let meta = if is_symlink {
+            std::fs::metadata(&full_path).unwrap_or(sym_meta)
+        } else {
+            sym_meta
+        };
+        let is_directory = meta.is_dir();
+        let size = if is_directory { 0 } else { meta.len() };
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode()
+        };
+        #[cfg(not(unix))]
+        let mode: u32 = if is_directory { 0o040755 } else { 0o100644 };
+        let mode_octal = format!("0{:03o}", mode & 0o777);
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        entries.push(LocalFsEntry {
+            name,
+            path: strip_windows_verbatim_prefix(&full_path),
+            is_directory,
+            is_symlink,
+            size,
+            mode,
+            mode_octal,
+            uid: 0,
+            gid: 0,
+            mtime_ms,
+        });
+    }
+
+    entries.sort_by_cached_key(|e| (!e.is_directory, e.name.to_lowercase()));
+
+    Ok(LocalFsListResult {
+        path: strip_windows_verbatim_prefix(&resolved),
+        entries,
+    })
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
 async fn list_local_fs(path: Option<String>) -> Result<LocalFsListResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let default_root = std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                if cfg!(windows) {
-                    PathBuf::from("C:\\")
-                } else {
-                    PathBuf::from("/")
-                }
-            });
-
-        let target = match path {
-            Some(ref s) if !s.trim().is_empty() => PathBuf::from(validate_local_fs_path(s)?),
-            _ => default_root,
-        };
-
-        let resolved = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
-        let rd = std::fs::read_dir(&resolved).map_err(|e| format!("Не удалось открыть локальную папку: {e}"))?;
-        let mut entries = Vec::new();
-
-        for item in rd.flatten() {
-            if entries.len() >= MAX_LOCAL_FS_ENTRIES {
-                break;
-            }
-            let name = item.file_name().to_string_lossy().to_string();
-            let full_path = item.path();
-            let sym_meta = match std::fs::symlink_metadata(&full_path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            let is_symlink = sym_meta.file_type().is_symlink();
-            let meta = if is_symlink {
-                std::fs::metadata(&full_path).unwrap_or(sym_meta)
-            } else {
-                sym_meta
-            };
-            let is_directory = meta.is_dir();
-            let size = if is_directory { 0 } else { meta.len() };
-            #[cfg(unix)]
-            let mode = {
-                use std::os::unix::fs::PermissionsExt;
-                meta.permissions().mode()
-            };
-            #[cfg(not(unix))]
-            let mode: u32 = if is_directory { 0o040755 } else { 0o100644 };
-            let mode_octal = format!("0{:03o}", mode & 0o777);
-            let mtime_ms = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-
-            entries.push(LocalFsEntry {
-                name,
-                path: strip_windows_verbatim_prefix(&full_path),
-                is_directory,
-                is_symlink,
-                size,
-                mode,
-                mode_octal,
-                uid: 0,
-                gid: 0,
-                mtime_ms,
-            });
-        }
-
-        entries.sort_by_cached_key(|e| (!e.is_directory, e.name.to_lowercase()));
-
-        Ok(LocalFsListResult {
-            path: strip_windows_verbatim_prefix(&resolved),
-            entries,
-        })
-    })
-    .await
-    .map_err(|e| format!("FS task failed: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || list_local_fs_sync(path))
+        .await
+        .map_err(|e| format!("FS task failed: {e}"))?
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -390,26 +393,29 @@ fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn write_local_file_base64_sync(path: &str, content_base64: &str) -> Result<usize, String> {
+    let valid_path = validate_local_fs_path(path)?;
+    if content_base64.len() > MAX_LOCAL_BASE64_INPUT_BYTES {
+        return Err(format!(
+            "Переданный файл превышает допустимый размер ({MAX_LOCAL_TRANSFER_BYTES} байт)"
+        ));
+    }
+    let bytes = base64_decode(content_base64)?;
+    if bytes.len() > MAX_LOCAL_TRANSFER_BYTES as usize {
+        return Err(format!(
+            "Декодированный файл превышает допустимый размер ({MAX_LOCAL_TRANSFER_BYTES} байт)"
+        ));
+    }
+    write_bytes_atomic(Path::new(&valid_path), &bytes)?;
+    Ok(bytes.len())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
 async fn write_local_file_base64(path: String, content_base64: String) -> Result<usize, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let valid_path = validate_local_fs_path(&path)?;
-        if content_base64.len() > MAX_LOCAL_BASE64_INPUT_BYTES {
-            return Err(format!(
-                "Переданный файл превышает допустимый размер ({MAX_LOCAL_TRANSFER_BYTES} байт)"
-            ));
-        }
-        let bytes = base64_decode(&content_base64)?;
-        if bytes.len() > MAX_LOCAL_TRANSFER_BYTES as usize {
-            return Err(format!(
-                "Декодированный файл превышает допустимый размер ({MAX_LOCAL_TRANSFER_BYTES} байт)"
-            ));
-        }
-        write_bytes_atomic(Path::new(&valid_path), &bytes)?;
-        Ok(bytes.len())
-    })
-    .await
-    .map_err(|e| format!("FS write task failed: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || write_local_file_base64_sync(&path, &content_base64))
+        .await
+        .map_err(|e| format!("FS write task failed: {e}"))?
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -913,6 +919,68 @@ mod tests {
         std::fs::write(&file, &oversized).unwrap();
         let err = super::read_file_base64_bounded(file.to_str().unwrap()).unwrap_err();
         assert!(err.contains("велик"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_local_fs_sync_sorts_directories_before_files() {
+        let dir = std::env::temp_dir().join(format!("tvx_list_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ZedDir")).unwrap();
+        std::fs::create_dir_all(dir.join("alphaDir")).unwrap();
+        std::fs::write(dir.join("beta.txt"), b"b").unwrap();
+        std::fs::write(dir.join("Alpha.txt"), b"a").unwrap();
+
+        #[cfg(unix)]
+        let sym_created = std::os::unix::fs::symlink(dir.join("alphaDir"), dir.join("linkDir")).is_ok();
+        #[cfg(windows)]
+        let sym_created = std::os::windows::fs::symlink_dir(dir.join("alphaDir"), dir.join("linkDir")).is_ok();
+
+        let listed = super::list_local_fs_sync(Some(dir.to_string_lossy().to_string())).unwrap();
+        let names: Vec<(&str, bool)> = listed.entries.iter().map(|e| (e.name.as_str(), e.is_directory)).collect();
+
+        if sym_created {
+            assert_eq!(
+                names,
+                vec![
+                    ("alphaDir", true),
+                    ("linkDir", true),
+                    ("ZedDir", true),
+                    ("Alpha.txt", false),
+                    ("beta.txt", false),
+                ]
+            );
+            assert!(listed.entries.iter().find(|e| e.name == "linkDir").unwrap().is_symlink);
+        } else {
+            assert_eq!(
+                names,
+                vec![
+                    ("alphaDir", true),
+                    ("ZedDir", true),
+                    ("Alpha.txt", false),
+                    ("beta.txt", false),
+                ]
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_local_file_base64_sync_enforces_size_cap_and_writes_atomically() {
+        let dir = std::env::temp_dir().join(format!("tvx_write_cap_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("written.txt");
+
+        let written_len = super::write_local_file_base64_sync(target.to_str().unwrap(), "dGVybWludm94").unwrap();
+        assert_eq!(written_len, 9);
+        assert_eq!(std::fs::read(&target).unwrap(), b"terminvox");
+
+        let oversized_b64 = "A".repeat(super::MAX_LOCAL_BASE64_INPUT_BYTES + 4);
+        let err = super::write_local_file_base64_sync(target.to_str().unwrap(), &oversized_b64).unwrap_err();
+        assert!(err.contains("превышает"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

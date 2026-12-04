@@ -1,5 +1,25 @@
 import { useEffect, useMemo, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
+import type { SshConnectRequest } from "@terminvox/transport";
 import { randomUuid, resolveEffectiveHostConfig, tickHlc } from "@terminvox/core";
+
+async function computeOpenSshPubFingerprint(publicKey: string): Promise<string | null> {
+  const parts = publicKey.trim().split(/\s+/);
+  const b64 = parts.length >= 2 ? parts[1] : "";
+  if (!b64 || typeof crypto === "undefined" || !crypto.subtle) return null;
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    const arr = new Uint8Array(digest);
+    let out = "";
+    for (let i = 0; i < arr.length; i++) out += String.fromCharCode(arr[i]);
+    return `SHA256:${btoa(out).replace(/=+$/, "")}`;
+  } catch {
+    return null;
+  }
+}
 import { Button, Input, Modal, Select } from "glisse";
 import { useIsMobile } from "../hooks/useIsMobile";
 import { backend, formatLocalDateStamp, useTerminvoxStore } from "../store/useTerminvoxStore";
@@ -28,17 +48,25 @@ function copyTextSafe(text: string): void {
 
 export function KeychainSecurityView() {
   const isMobile = useIsMobile();
-  const snapshot = useTerminvoxStore((s) => s.snapshot);
+  const { snapHosts, snapKeys, snapIdentities, snapKnownHosts, defaultVaultId } = useTerminvoxStore(
+    useShallow((s) => ({
+      snapHosts: s.snapshot.hosts,
+      snapKeys: s.snapshot.keys,
+      snapIdentities: s.snapshot.identities,
+      snapKnownHosts: s.snapshot.knownHosts,
+      defaultVaultId: s.snapshot.vaults[0]?.id ?? "vault_personal",
+    }))
+  );
   const addKeyRecord = useTerminvoxStore((s) => s.addKeyRecord);
   const deleteKeyRecord = useTerminvoxStore((s) => s.deleteKeyRecord);
   const addIdentityRecord = useTerminvoxStore((s) => s.addIdentityRecord);
   const deleteIdentityRecord = useTerminvoxStore((s) => s.deleteIdentityRecord);
   const persistSnapshot = useTerminvoxStore((s) => s.persistSnapshot);
 
-  const activeHosts = useMemo(() => snapshot.hosts.filter((h) => !h.deleted), [snapshot.hosts]);
-  const activeKeys = useMemo(() => snapshot.keys.filter((k) => !k.deleted), [snapshot.keys]);
-  const activeIdentities = useMemo(() => snapshot.identities.filter((i) => !i.deleted), [snapshot.identities]);
-  const activeKnownHosts = useMemo(() => snapshot.knownHosts.filter((k) => !k.deleted), [snapshot.knownHosts]);
+  const activeHosts = useMemo(() => snapHosts.filter((h) => !h.deleted), [snapHosts]);
+  const activeKeys = useMemo(() => snapKeys.filter((k) => !k.deleted), [snapKeys]);
+  const activeIdentities = useMemo(() => snapIdentities.filter((i) => !i.deleted), [snapIdentities]);
+  const activeKnownHosts = useMemo(() => snapKnownHosts.filter((k) => !k.deleted), [snapKnownHosts]);
 
   const [keyLabel, setKeyLabel] = useState("");
   const [algo, setAlgo] = useState<"ed25519" | "rsa" | "ecdsa">("ed25519");
@@ -69,6 +97,9 @@ export function KeychainSecurityView() {
   const [idUser, setIdUser] = useState("");
   const [idPass, setIdPass] = useState("");
   const [idKeyId, setIdKeyId] = useState("");
+  const [confirmDeleteKeyId, setConfirmDeleteKeyId] = useState<string | null>(null);
+  const [confirmDeleteIdentId, setConfirmDeleteIdentId] = useState<string | null>(null);
+  const [confirmDeleteKnownHostId, setConfirmDeleteKnownHostId] = useState<string | null>(null);
 
   const handleGenerateKey = async () => {
     setFeedback(null);
@@ -78,7 +109,7 @@ export function KeychainSecurityView() {
       const now = Date.now();
       await addKeyRecord({
         id: `key_${randomUuid().slice(0, 8)}`,
-        vaultId: snapshot.vaults[0].id,
+        vaultId: defaultVaultId,
         label,
         algorithm: res.algorithm,
         fingerprintSha256: res.fingerprintSha256,
@@ -95,18 +126,34 @@ export function KeychainSecurityView() {
   };
 
   const handleImportKey = async () => {
-    if (!importLabel.trim() || !importPrivate.trim()) return;
+    if (!importLabel.trim() || !importPrivate.trim()) {
+      setFeedback("Укажите название и содержимое приватного ключа (PEM / OpenSSH).", true);
+      return;
+    }
+    const privTrimmed = importPrivate.trim();
+    if (!/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(privTrimmed)) {
+      setFeedback("Некорректный формат приватного ключа: ожидается PEM / OpenSSH заголовок.", true);
+      return;
+    }
+    const pubTrimmed = importPublic.trim();
+    const detectedAlgo: "ed25519" | "rsa" | "ecdsa" =
+      pubTrimmed.includes("ssh-rsa") || privTrimmed.includes("RSA PRIVATE KEY")
+        ? "rsa"
+        : pubTrimmed.includes("ecdsa-sha2") || privTrimmed.includes("EC PRIVATE KEY")
+          ? "ecdsa"
+          : "ed25519";
     setFeedback(null);
     try {
       const now = Date.now();
+      const computedFp = pubTrimmed ? await computeOpenSshPubFingerprint(pubTrimmed) : null;
       await addKeyRecord({
         id: `key_${randomUuid().slice(0, 8)}`,
-        vaultId: snapshot.vaults[0].id,
+        vaultId: defaultVaultId,
         label: importLabel.trim(),
-        algorithm: importPublic.includes("ssh-rsa") ? "rsa" : "ed25519",
-        fingerprintSha256: `SHA256:imported_${now.toString(36)}`,
-        publicKey: importPublic.trim() || "(imported private key)",
-        privateKeyPem: importPrivate.trim(),
+        algorithm: detectedAlgo,
+        fingerprintSha256: computedFp || `SHA256:imported_${now.toString(36)}`,
+        publicKey: pubTrimmed || "(imported private key)",
+        privateKeyPem: privTrimmed,
         updatedAt: now,
         hlc: `${now}:0:desktop`,
       });
@@ -128,11 +175,30 @@ export function KeychainSecurityView() {
     }
     setFeedback(null);
     try {
-      const groupsMap = new Map(snapshot.groups.filter((g) => !g.deleted).map((g) => [g.id, g]));
+      const snap = useTerminvoxStore.getState().snapshot;
+      const groupsMap = new Map(snap.groups.filter((g) => !g.deleted).map((g) => [g.id, g]));
       const idsMap = new Map(activeIdentities.map((i) => [i.id, i]));
       const keysMap = new Map(activeKeys.map((k) => [k.id, k]));
-      const eff = resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
+      const eff = resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snap.defaultThemeId);
       const known = activeKnownHosts.find((k) => k.host === host.address && k.port === host.port);
+      let jumpHost: SshConnectRequest["host"]["jumpHost"] | undefined;
+      if (eff.jumpHostId) {
+        const jHost = activeHosts.find((h) => h.id === eff.jumpHostId);
+        if (jHost) {
+          const jEff = resolveEffectiveHostConfig(jHost, groupsMap, idsMap, keysMap, snap.defaultThemeId);
+          const jKnown = activeKnownHosts.find((k) => k.host === jHost.address && k.port === jHost.port);
+          jumpHost = {
+            address: jHost.address,
+            port: jHost.port,
+            username: jEff.username || "root",
+            password: jEff.password,
+            privateKeyPem: jEff.privateKeyPem,
+            passphrase: jEff.passphrase,
+            expectedFingerprintSha256: jKnown?.fingerprintSha256,
+            trustOnFirstUse: !jKnown,
+          };
+        }
+      }
       await backend.exportPublicKeyToHost(
         {
           address: host.address,
@@ -144,6 +210,8 @@ export function KeychainSecurityView() {
           expectedFingerprintSha256: known?.fingerprintSha256,
           trustOnFirstUse: !known,
           legacyKex: host.legacyKex,
+          agentForwarding: host.agentForwarding,
+          jumpHost,
         },
         publicKey
       );
@@ -154,13 +222,16 @@ export function KeychainSecurityView() {
   };
 
   const handleAddIdentity = async () => {
-    if (!idLabel.trim() || !idUser.trim()) return;
+    if (!idLabel.trim() || !idUser.trim()) {
+      setFeedback("Укажите название профиля Identity и логин.", true);
+      return;
+    }
     setFeedback(null);
     try {
       const now = Date.now();
       await addIdentityRecord({
         id: `ident_${randomUuid().slice(0, 8)}`,
-        vaultId: snapshot.vaults[0].id,
+        vaultId: defaultVaultId,
         label: idLabel.trim(),
         username: idUser.trim(),
         password: idPass || undefined,
@@ -313,9 +384,28 @@ export function KeychainSecurityView() {
                       ssh-copy-id
                     </Button>
                   )}
-                  <Button size="sm" destructive aria-label={`Удалить ключ ${k.label}`} onClick={() => void deleteKeyRecord(k.id)}>
-                    ×
-                  </Button>
+                  {confirmDeleteKeyId === k.id ? (
+                    <>
+                      <Button
+                        size="sm"
+                        destructive
+                        variant="filled"
+                        onClick={() => {
+                          setConfirmDeleteKeyId(null);
+                          void deleteKeyRecord(k.id);
+                        }}
+                      >
+                        Удалить
+                      </Button>
+                      <Button size="sm" onClick={() => setConfirmDeleteKeyId(null)}>
+                        Отмена
+                      </Button>
+                    </>
+                  ) : (
+                    <Button size="sm" destructive aria-label={`Удалить ключ ${k.label}`} onClick={() => setConfirmDeleteKeyId(k.id)}>
+                      ×
+                    </Button>
+                  )}
                 </div>
               </div>
             ))}
@@ -354,9 +444,28 @@ export function KeychainSecurityView() {
                           ssh-copy-id
                         </Button>
                       )}
-                      <Button size="sm" destructive aria-label={`Удалить ключ ${k.label}`} onClick={() => void deleteKeyRecord(k.id)}>
-                        ×
-                      </Button>
+                      {confirmDeleteKeyId === k.id ? (
+                        <>
+                          <Button
+                            size="sm"
+                            destructive
+                            variant="filled"
+                            onClick={() => {
+                              setConfirmDeleteKeyId(null);
+                              void deleteKeyRecord(k.id);
+                            }}
+                          >
+                            Удалить
+                          </Button>
+                          <Button size="sm" onClick={() => setConfirmDeleteKeyId(null)}>
+                            Отмена
+                          </Button>
+                        </>
+                      ) : (
+                        <Button size="sm" destructive aria-label={`Удалить ключ ${k.label}`} onClick={() => setConfirmDeleteKeyId(k.id)}>
+                          ×
+                        </Button>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -421,9 +530,28 @@ export function KeychainSecurityView() {
                 <span>
                   <strong>{ident.label}</strong> · <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)" }}>{ident.username}</span>
                 </span>
-                <Button size="sm" destructive onClick={() => void deleteIdentityRecord(ident.id)}>
-                  Удалить
-                </Button>
+                {confirmDeleteIdentId === ident.id ? (
+                  <div style={{ display: "inline-flex", gap: 6 }}>
+                    <Button
+                      size="sm"
+                      destructive
+                      variant="filled"
+                      onClick={() => {
+                        setConfirmDeleteIdentId(null);
+                        void deleteIdentityRecord(ident.id);
+                      }}
+                    >
+                      Удалить
+                    </Button>
+                    <Button size="sm" onClick={() => setConfirmDeleteIdentId(null)}>
+                      Отмена
+                    </Button>
+                  </div>
+                ) : (
+                  <Button size="sm" destructive onClick={() => setConfirmDeleteIdentId(ident.id)}>
+                    Удалить
+                  </Button>
+                )}
               </div>
             ))
           )}
@@ -461,27 +589,41 @@ export function KeychainSecurityView() {
                 <span style={{ fontFamily: "var(--tvx-mono)" }}>
                   {kh.host}:{kh.port} — {kh.fingerprintSha256.slice(0, 28)}...
                 </span>
-                <Button
-                  size="sm"
-                  destructive
-                  onClick={async () => {
-                    try {
-                      const now = Date.now();
-                      const nextHlc = tickHlc(kh.hlc, now, "desktop");
-                      await persistSnapshot({
-                        ...snapshot,
-                        knownHosts: snapshot.knownHosts.map((x) =>
-                          x.id === kh.id ? { ...x, deleted: true, updatedAt: now, hlc: nextHlc } : x
-                        ),
-                      });
-                      setFeedback(`Отпечаток ${kh.host}:${kh.port} отозван.`);
-                    } catch (err) {
-                      setFeedback(err instanceof Error ? err.message : String(err), true);
-                    }
-                  }}
-                >
-                  Отозвать
-                </Button>
+                {confirmDeleteKnownHostId === kh.id ? (
+                  <div style={{ display: "inline-flex", gap: 6 }}>
+                    <Button
+                      size="sm"
+                      destructive
+                      variant="filled"
+                      onClick={async () => {
+                        try {
+                          const now = Date.now();
+                          const nextHlc = tickHlc(kh.hlc, now, "desktop");
+                          const snap = useTerminvoxStore.getState().snapshot;
+                          await persistSnapshot({
+                            ...snap,
+                            knownHosts: snap.knownHosts.map((x) =>
+                              x.id === kh.id ? { ...x, deleted: true, updatedAt: now, hlc: nextHlc } : x
+                            ),
+                          });
+                          setConfirmDeleteKnownHostId(null);
+                          setFeedback(`Отпечаток ${kh.host}:${kh.port} отозван.`);
+                        } catch (err) {
+                          setFeedback(err instanceof Error ? err.message : String(err), true);
+                        }
+                      }}
+                    >
+                      Отозвать
+                    </Button>
+                    <Button size="sm" onClick={() => setConfirmDeleteKnownHostId(null)}>
+                      Отмена
+                    </Button>
+                  </div>
+                ) : (
+                  <Button size="sm" destructive onClick={() => setConfirmDeleteKnownHostId(kh.id)}>
+                    Отозвать
+                  </Button>
+                )}
               </div>
             ))
           )}

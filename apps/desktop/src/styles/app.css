@@ -251,6 +251,26 @@ textarea:focus-visible,
   select {
     font-size: 16px;
   }
+
+  /* Ensure comfortable mobile touch targets (Apple HIG / WCAG 2.5.8 >= 40-44px) */
+  :is(.lg-button, .lg-input, .lg-select, .lg-searchfield)[data-size="sm"] {
+    --lg-control-size: 40px;
+    min-height: 40px;
+  }
+
+  .tvx-touchbar .lg-button[data-size="sm"] {
+    --lg-control-size: 44px;
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .tvx-touch-target {
+    min-width: 44px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

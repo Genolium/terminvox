@@ -10,6 +10,7 @@ const MAX_ROOM_TAIL_BYTES = 65_536;
 const MAX_ROOM_AGE_MS = 24 * 60 * 60 * 1000;
 const MAX_ROOMS = 200;
 const MAX_SYNC_KEYS = 2000;
+const MAX_SYNC_LOGS_PER_VAULT = 20;
 const MAX_AUDIT_SCOPES = 500;
 
 export interface MultiplayerRoom {
@@ -160,7 +161,7 @@ export class SyncStore {
   }
 
   async saveVault(payload: StoredVaultPayload, scopeKey = "local"): Promise<void> {
-    await writeJsonAtomic(this.vaultPath(scopeKey), payload);
+    await writeJsonAtomic(this.vaultPath(scopeKey), payload, true);
   }
 
   async deleteVault(scopeKey = "local"): Promise<void> {
@@ -183,12 +184,12 @@ export class SyncStore {
     const nextRev = list.length > 0 ? list[list.length - 1].revision + 1 : 1;
     const stored: SyncEnvelope = { ...envelope, vaultId, revision: nextRev };
     list.push(stored);
-    // Bound sync history to latest 500 envelopes per vault
-    if (list.length > 500) {
-      list.splice(0, list.length - 500);
+    // Bound sync history to latest snapshots per vault (each envelope carries full merged snapshot)
+    if (list.length > MAX_SYNC_LOGS_PER_VAULT) {
+      list.splice(0, list.length - MAX_SYNC_LOGS_PER_VAULT);
     }
     this.syncLogs.set(compositeKey, list);
-    await writeJsonAtomic(this.syncLogFilePath(scopeKey, vaultId), { key: compositeKey, envelopes: list });
+    await writeJsonAtomic(this.syncLogFilePath(scopeKey, vaultId), { key: compositeKey, envelopes: list }, true);
     return nextRev;
   }
 

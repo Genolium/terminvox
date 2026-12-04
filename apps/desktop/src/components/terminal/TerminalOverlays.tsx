@@ -1,4 +1,4 @@
-import { useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { Button, Checkbox, Dialog, Glass, Input, Modal, Progress, Select } from "glisse";
 import { X } from "lucide-react";
 import type { SshKeyRecord } from "@terminvox/core";
@@ -168,6 +168,7 @@ export function VoxAiDrawer({
             <Input
               aria-label="Запрос к VoxAI"
               size="sm"
+              autoFocus
               value={aiPrompt}
               onValueChange={onChangePrompt}
               placeholder={`Опишите задачу (${osHint || "Linux/POSIX"})...`}
@@ -376,8 +377,42 @@ export function InteractiveAuthOverlay({
   onCancel: () => void;
   onSubmit: () => void;
 }) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCancel();
+        return;
+      }
+      if (e.key === "Tab" && dialogRef.current) {
+        const focusable = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        );
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onCancel]);
+
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Аутентификация ${session.title}`}
       style={{
         position: "absolute",
         inset: isMobileViewport ? 12 : 40,
@@ -390,53 +425,56 @@ export function InteractiveAuthOverlay({
         overflowY: "auto",
       }}
     >
-      <Glass variant="regular" style={{ width: 400, maxWidth: "100%", borderRadius: 18, padding: 20, display: "flex", flexDirection: "column", gap: 12 }}>
-        <div>
-          <h3 style={{ fontSize: 16, fontWeight: 600 }}>Аутентификация: {session.title}</h3>
-          <p style={{ fontSize: 12.5, color: "var(--tvx-muted)", marginTop: 4 }}>
-            Для этого сервера не заданы учётные данные. Введите пароль или выберите SSH-ключ из Keychain.
-          </p>
-        </div>
-        {keys.length > 0 && (
-          <Select
-            aria-label="SSH-ключ"
-            size="sm"
-            value={promptKeyId}
-            onValueChange={onChangeKeyId}
-            items={[{ value: "", label: "Использовать пароль ниже" }, ...keys.map((k) => ({ value: k.id, label: k.label }))]}
-          />
-        )}
-        <Input
-          aria-label="Пароль SSH"
-          type="password"
-          size="sm"
-          value={promptPassword}
-          onValueChange={onChangePassword}
-          placeholder="Пароль или passphrase..."
-          onKeyDown={(e) => {
-            if (e.key === "Enter") onSubmit();
-          }}
-        />
-        {session.hostId && (
-          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--tvx-text-secondary)", cursor: "pointer" }}>
-            <Checkbox checked={saveCredentials} onCheckedChange={onChangeSaveCredentials} />
-            <span>Сохранить в зашифрованном сейфе для этого хоста</span>
-          </label>
-        )}
-        {authError && (
-          <div role="alert" style={{ fontSize: 12, color: "var(--tvx-danger)" }}>
-            {authError}
+      <div ref={dialogRef} style={{ width: 400, maxWidth: "100%" }}>
+        <Glass variant="regular" style={{ width: "100%", borderRadius: 18, padding: 20, display: "flex", flexDirection: "column", gap: 12 }}>
+          <div>
+            <h3 style={{ fontSize: 16, fontWeight: 600 }}>Аутентификация: {session.title}</h3>
+            <p style={{ fontSize: 12.5, color: "var(--tvx-muted)", marginTop: 4 }}>
+              Для этого сервера не заданы учётные данные. Введите пароль или выберите SSH-ключ из Keychain.
+            </p>
           </div>
-        )}
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-          <Button size="sm" onClick={onCancel}>
-            Отмена
-          </Button>
-          <Button size="sm" variant="filled" loading={authBusy} onClick={onSubmit}>
-            Войти
-          </Button>
-        </div>
-      </Glass>
+          {keys.length > 0 && (
+            <Select
+              aria-label="SSH-ключ"
+              size="sm"
+              value={promptKeyId}
+              onValueChange={onChangeKeyId}
+              items={[{ value: "", label: "Использовать пароль ниже" }, ...keys.map((k) => ({ value: k.id, label: k.label }))]}
+            />
+          )}
+          <Input
+            aria-label="Пароль SSH"
+            type="password"
+            size="sm"
+            autoFocus
+            value={promptPassword}
+            onValueChange={onChangePassword}
+            placeholder="Пароль или passphrase..."
+            onKeyDown={(e) => {
+              if (e.key === "Enter") onSubmit();
+            }}
+          />
+          {session.hostId && (
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--tvx-text-secondary)", cursor: "pointer" }}>
+              <Checkbox checked={saveCredentials} onCheckedChange={onChangeSaveCredentials} />
+              <span>Сохранить в зашифрованном сейфе для этого хоста</span>
+            </label>
+          )}
+          {authError && (
+            <div role="alert" style={{ fontSize: 12, color: "var(--tvx-danger)" }}>
+              {authError}
+            </div>
+          )}
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <Button size="sm" onClick={onCancel}>
+              Отмена
+            </Button>
+            <Button size="sm" variant="filled" loading={authBusy} onClick={onSubmit}>
+              Войти
+            </Button>
+          </div>
+        </Glass>
+      </div>
     </div>
   );
 }
@@ -514,6 +552,8 @@ export function ShareSessionModal({
   onOpenChange: (open: boolean) => void;
   onCreateShare: (mode: "read-only" | "read-write") => void;
 }) {
+  const [copiedLink, setCopiedLink] = useState(false);
+
   return (
     <Modal
       open={open}
@@ -526,7 +566,7 @@ export function ShareSessionModal({
         <p style={{ fontSize: 13, color: "var(--tvx-muted)" }}>
           Поделитесь живым потоком терминала с коллегой в реальном времени.
         </p>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <Button onClick={() => onCreateShare("read-only")}>Ссылка (Только чтение)</Button>
           <Button variant="filled" onClick={() => onCreateShare("read-write")}>
             Ссылка (Co-Pilot ввод)
@@ -537,7 +577,22 @@ export function ShareSessionModal({
             {shareError}
           </div>
         )}
-        {shareLink && <Input aria-label="Ссылка на комнату" value={shareLink} readOnly />}
+        {shareLink && (
+          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            <Input aria-label="Ссылка на комнату" value={shareLink} readOnly style={{ flex: 1 }} />
+            <Button
+              size="sm"
+              onClick={() => {
+                void navigator.clipboard?.writeText(shareLink).then(() => {
+                  setCopiedLink(true);
+                  setTimeout(() => setCopiedLink(false), 1600);
+                }).catch(() => {});
+              }}
+            >
+              {copiedLink ? "Скопировано" : "Копировать"}
+            </Button>
+          </div>
+        )}
       </div>
     </Modal>
   );

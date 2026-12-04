@@ -4,6 +4,24 @@
 
 ---
 
+## `v2.7.0` — Bundle Lazy-Splitting, Store & Gateway Reliability, UX/A11y Polish & E2E Suite
+
+### Производительность, сборка и Backend (`@terminvox/desktop`, `@terminvox/gateway`, `@terminvox/core`)
+- **Оптимизация бандла (`vite.config.ts`, `App.tsx`, `RemoteFileEditorModal.tsx`):** вынос `@xterm/xterm/css/xterm.css` в ленивые компоненты терминала/мультиплеера, пропуск `.css` в `manualChunks`, разделение `react_vendor` и `crypto_core`, условный рендер и `React.lazy` для модальных окон (`AuthOnboardingFlow`, `CommandPalette`, `HostEditorModal`, `KeyboardShortcutsModal`, `VaultGate`), динамический `import()` языковых парсеров CodeMirror (`json`, `yaml`, `javascript`) — стартовый чанк `index` сокращён с `~360 кБ` до `~108 кБ` без предварительной загрузки `xterm`/`codemirror` на экране входа.
+- **Шлюз (`@terminvox/gateway`):** рассылка `broadcastEvent()` за `O(1)` по карте `clientsByScope`, чтение статики через одиночный `stat` + асинхронный `gzip` (с пропуском тела на `HEAD`), ограничение `MAX_SYNC_LOGS_PER_VAULT = 20` в компактном JSON (`atomicFs.ts` + `syncStore.ts`), корректная очистка `latestGeneration` в `sshManager.ts` при завершении подключений, `60s` idle-таймаут потока `writeBufferToStream` и разрешение `isDirectory` симлинков через ограниченный `sftp.stat` (при безопасном удалении через `lstat`), `404` для несуществующих `sessionId` в `/api/sftp/*`, `/api/pulse/*`, `/api/multiplayer/rooms`, передача `multiplayer-error` при отсутствии комнаты, полный loopback-чек в `probeSingleHost` (включая `127.0.0.2` и `::ffff:127.0.0.1`) и `terminalTail` + нормализация URL + проброс HTTP-ошибок в `resolveVoxAi`.
+- **Хайлайтер и парсер (`@terminvox/core`):** быстрая проверка `hasColonAfterWhitespace` без лишних аллокаций, блочное копирование CSI/OSC при разорванных ESC-цепочках (`escInString`) и поддержка `ssh://` URL в `parseQuickConnect`.
+
+### Стор, рендеринг терминала, UX, A11y и CLI (`@terminvox/desktop`, `@terminvox/cli`)
+- **Надёжность стора (`useTerminvoxStore.ts`):** курсорная очистка кольцевого буфера терминалов `headIdx`, референциальная стабильность `setActivePane`, очистка вытесненных сессий и обновление `broadcastSessionIds` в `placeSessionInWorkspace`, отмена зависшей «призрачной» сессии при закрытии вкладки до ответа backend, автозапуск `startupSnippetId`, автовосстановление при `ws-status: connected` и событии `online`, корректный выход из `leaveMultiplayerRoom` (`locked`/`onboarding`), CRDT re-merge перед `syncNow` и точное сохранение `split-h`/`split-v` в `saveWorkspacePreset`.
+- **Производительность и UX вьюшек:** `rAF`-батчинг данных xterm + обход хайлайтера на чанках `> 32 КБ`, лимиты `.cast`-записи (`25 МБ` / `100k` событий), дедупликация `resizeTerminal`, последовательный цикл `VoxPulse` с защитой от размонтирования, безопасная вставка через `DangerousPasteDialog` в `TouchTerminalBar`, фокус-ловушки/ARIA-роли (`combobox`, `tablist`, `dialog`, `alert`), подтверждение несохранённых правок в `RemoteFileEditorModal`, кросс-девайсное восстановление зашифрованного `.tvx.json` по встроенной соли, сортировка и подтверждения в `HostsVaultView`, `SnippetsMultiExecView`, `KeychainSecurityView`, `DualPaneSftpView`, `TunnelStudioView`, и мобильные сенсорные цели `>= 40px` (`44px` в `.tvx-touchbar`).
+- **CLI (`@terminvox/cli`):** маскирование ввода пароля в TTY raw-mode без эха, парсинг IPv6-целей `[addr]:port` и `addr` в `tvx probe`, и запись ключа перед `--json` с валидацией аргумента в `keygen --out`.
+
+### Автотесты и сквозная проверка (`E2E`)
+- Расширены наборы Vitest (`storeSessions.test.ts`, `backupAndSnippets.test.ts`, `themeAndStore.test.ts`), `integration.test.ts` (VoxAI, SFTP symlink/404, Multiplayer error/share, `127.0.0.2`/`::ffff:127.0.0.1`), `core.test.ts`, `tvx.test.mjs` и Rust `cargo test` (`14` тестов).
+- Добавлен воспроизводимый сценарий **`npm run test:e2e`** (`scripts/e2e-playwright.mjs`), проверяющий в реальном браузере (`1440×900` и `390×844`) онбординг, Lock/Unlock, импорт OpenSSH/закрепление/сортировку, палитру `Ctrl+K`, локальный шелл + сплит + защиту опасной вставки, SFTP, переключение темы, экспорт `.tvx.json` и отсутствие горизонтального переполнения на мобильном экране с `0` ошибок консоли.
+
+---
+
 ## `v2.6.0` — Security Hardening (Round 3), Modular Terminal & SFTP Overhaul, CLI Expansion
 
 ### Безопасность, криптография и надежность (`@terminvox/core`, `@terminvox/transport`, `@terminvox/gateway`, Rust)

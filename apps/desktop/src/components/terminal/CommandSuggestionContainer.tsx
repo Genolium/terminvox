@@ -78,6 +78,22 @@ export function CommandSuggestionContainer({
   const popupVisibleRef = useRef(false);
   const anchorRafRef = useRef<number | null>(null);
 
+  const renderedSnippets = useMemo(() => {
+    const out: Array<{ name: string; rendered: string; renderedLower: string; nameLower: string }> = [];
+    for (const snip of snippets) {
+      if (snip.deleted) continue;
+      const rendered = renderSnippet(snip.script, {}).trim();
+      if (!rendered) continue;
+      out.push({
+        name: snip.name,
+        rendered,
+        renderedLower: rendered.toLowerCase(),
+        nameLower: snip.name.toLowerCase(),
+      });
+    }
+    return out;
+  }, [snippets]);
+
   const suggestions = useMemo<CommandSuggestion[]>(() => {
     const q = typedLine.trim();
     const qLower = q.toLowerCase();
@@ -108,16 +124,14 @@ export function CommandSuggestionContainer({
       }
     }
 
-    for (const snip of snippets) {
-      if (snip.deleted) continue;
-      const rendered = renderSnippet(snip.script, {}).trim();
-      if (!rendered || seen.has(rendered)) continue;
-      if (rendered.toLowerCase().startsWith(qLower)) {
-        seen.add(rendered);
-        prefixMatches.push({ cmd: rendered, source: "snippet", label: snip.name });
-      } else if (rendered.toLowerCase().includes(qLower) || snip.name.toLowerCase().includes(qLower)) {
-        seen.add(rendered);
-        subMatches.push({ cmd: rendered, source: "snippet", label: snip.name });
+    for (const snip of renderedSnippets) {
+      if (seen.has(snip.rendered)) continue;
+      if (snip.renderedLower.startsWith(qLower)) {
+        seen.add(snip.rendered);
+        prefixMatches.push({ cmd: snip.rendered, source: "snippet", label: snip.name });
+      } else if (snip.renderedLower.includes(qLower) || snip.nameLower.includes(qLower)) {
+        seen.add(snip.rendered);
+        subMatches.push({ cmd: snip.rendered, source: "snippet", label: snip.name });
       }
     }
 
@@ -136,7 +150,7 @@ export function CommandSuggestionContainer({
       return [];
     }
     return combined;
-  }, [commandHistory, snippets, typedLine, historyOpen]);
+  }, [commandHistory, renderedSnippets, typedLine, historyOpen]);
 
   const showSuggestionPopup =
     isFocused &&

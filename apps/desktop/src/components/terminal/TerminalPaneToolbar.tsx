@@ -12,6 +12,7 @@ import {
   Minimize2,
   MoreHorizontal,
   Radio,
+  RefreshCw,
   Search,
   Share2,
 } from "lucide-react";
@@ -34,6 +35,7 @@ export const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   searchOpen,
   recording,
   broadcastEnabled,
+  broadcastCount,
   isZoomed,
   onOpenSftp,
   onChangeTheme,
@@ -53,6 +55,7 @@ export const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   onToggleBroadcast,
   onToggleTouchBar,
   onToggleZoom,
+  onReconnect,
   onClosePane,
 }: {
   status: LiveSession["status"];
@@ -70,6 +73,7 @@ export const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   searchOpen: boolean;
   recording: boolean;
   broadcastEnabled: boolean;
+  broadcastCount?: number;
   isZoomed: boolean;
   onOpenSftp: () => void;
   onChangeTheme: (val: string) => void;
@@ -89,6 +93,7 @@ export const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   onToggleBroadcast: () => void;
   onToggleTouchBar: () => void;
   onToggleZoom: () => void;
+  onReconnect?: () => void;
   onClosePane: () => void;
 }) {
   const isMobile = useIsMobile();
@@ -203,7 +208,9 @@ export const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
           </button>
         )}
         {broadcastEnabled && (
-          <span style={{ color: "var(--tvx-warning)", fontWeight: 700, whiteSpace: "nowrap" }}>Мультиввод</span>
+          <span style={{ color: "var(--tvx-warning)", fontWeight: 700, whiteSpace: "nowrap" }}>
+            Мультиввод{broadcastCount && broadcastCount > 1 ? ` (${broadcastCount})` : ""}
+          </span>
         )}
         {recording && (
           <span style={{ color: "var(--tvx-danger)", fontWeight: 700, whiteSpace: "nowrap" }}>● REC</span>
@@ -330,6 +337,15 @@ export const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
               icon: <Keyboard size={13} strokeWidth={1.7} />,
               onSelect: onToggleTouchBar,
             },
+            ...(onReconnect
+              ? [
+                  {
+                    label: "Переподключить панель (Ctrl+Shift+R)",
+                    icon: <RefreshCw size={13} strokeWidth={1.7} />,
+                    onSelect: onReconnect,
+                  },
+                ]
+              : []),
           ]}
         />
         <Button size="sm" aria-label="Закрыть панель" onClick={onClosePane}>

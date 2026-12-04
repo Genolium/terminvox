@@ -1,4 +1,4 @@
-import { useRef, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { useTerminvoxStore, type SplitNode } from "../../store/useTerminvoxStore";
 
 function findLeafByPaneId(
@@ -20,6 +20,14 @@ function SplitDivider({
 }) {
   const dividerRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef(false);
+  const moveRafRef = useRef<number | null>(null);
+  const pendingPointerRef = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (moveRafRef.current !== null) cancelAnimationFrame(moveRafRef.current);
+    };
+  }, []);
 
   const computeRatioFromPointer = (clientX: number, clientY: number) => {
     const parent = dividerRef.current?.parentElement;
@@ -29,6 +37,16 @@ function SplitDivider({
       ? (clientX - rect.left) / Math.max(rect.width, 1)
       : (clientY - rect.top) / Math.max(rect.height, 1);
     onRatioChange(Math.max(0.15, Math.min(0.85, raw)));
+  };
+
+  const scheduleRatioUpdate = (clientX: number, clientY: number) => {
+    pendingPointerRef.current = { x: clientX, y: clientY };
+    if (moveRafRef.current !== null) return;
+    moveRafRef.current = requestAnimationFrame(() => {
+      moveRafRef.current = null;
+      const pt = pendingPointerRef.current;
+      if (pt) computeRatioFromPointer(pt.x, pt.y);
+    });
   };
 
   return (
@@ -49,17 +67,26 @@ function SplitDivider({
       }}
       onPointerMove={(e) => {
         if (!draggingRef.current) return;
-        computeRatioFromPointer(e.clientX, e.clientY);
+        scheduleRatioUpdate(e.clientX, e.clientY);
       }}
       onPointerUp={(e) => {
         if (!draggingRef.current) return;
         draggingRef.current = false;
+        if (moveRafRef.current !== null) {
+          cancelAnimationFrame(moveRafRef.current);
+          moveRafRef.current = null;
+          computeRatioFromPointer(e.clientX, e.clientY);
+        }
         if (e.currentTarget.hasPointerCapture(e.pointerId)) {
           e.currentTarget.releasePointerCapture(e.pointerId);
         }
       }}
       onPointerCancel={(e) => {
         draggingRef.current = false;
+        if (moveRafRef.current !== null) {
+          cancelAnimationFrame(moveRafRef.current);
+          moveRafRef.current = null;
+        }
         if (e.currentTarget.hasPointerCapture(e.pointerId)) {
           e.currentTarget.releasePointerCapture(e.pointerId);
         }

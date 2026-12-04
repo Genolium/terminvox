@@ -1,18 +1,27 @@
 import { Component, lazy, Suspense, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import { getThemeById } from "@terminvox/core";
 import { Button } from "glisse";
-import { AuthOnboardingFlow } from "./components/AuthOnboardingFlow";
-import { CommandPalette } from "./components/CommandPalette";
 import { DynamicVoxCapsule } from "./components/DynamicVoxCapsule";
-import { HostEditorModal } from "./components/HostEditorModal";
 import { HostsVaultView } from "./components/HostsVaultView";
-import { KeyboardShortcutsModal } from "./components/KeyboardShortcutsModal";
 import { TerminvoxLogo } from "./components/TerminvoxLogo";
-import { VaultGate } from "./components/VaultGate";
 import { collectLeafPanes, useTerminvoxStore, type AppSection } from "./store/useTerminvoxStore";
 import { applyAppTheme } from "./styles/themeEngine";
 
-const DualPaneSftpView = lazy(() => import("./components/DualPaneSftpView").then((m) => ({ default: m.DualPaneSftpView })));
+const AuthOnboardingFlow = lazy(() =>
+  import("./components/AuthOnboardingFlow").then((m) => ({ default: m.AuthOnboardingFlow }))
+);
+const CommandPalette = lazy(() =>
+  import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette }))
+);
+const DualPaneSftpView = lazy(() =>
+  import("./components/DualPaneSftpView").then((m) => ({ default: m.DualPaneSftpView }))
+);
+const HostEditorModal = lazy(() =>
+  import("./components/HostEditorModal").then((m) => ({ default: m.HostEditorModal }))
+);
+const KeyboardShortcutsModal = lazy(() =>
+  import("./components/KeyboardShortcutsModal").then((m) => ({ default: m.KeyboardShortcutsModal }))
+);
 const KeychainSecurityView = lazy(() =>
   import("./components/KeychainSecurityView").then((m) => ({ default: m.KeychainSecurityView }))
 );
@@ -30,6 +39,9 @@ const TerminalWorkspace = lazy(() =>
 );
 const TunnelStudioView = lazy(() =>
   import("./components/TunnelStudioView").then((m) => ({ default: m.TunnelStudioView }))
+);
+const VaultGate = lazy(() =>
+  import("./components/VaultGate").then((m) => ({ default: m.VaultGate }))
 );
 
 class WorkspaceErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean; message: string }> {
@@ -99,6 +111,7 @@ export function App() {
   const masterKey = useTerminvoxStore((s) => s.masterKey);
   const authUser = useTerminvoxStore((s) => s.authUser);
   const gatewayOnline = useTerminvoxStore((s) => s.gatewayOnline);
+  const refreshGatewayHealth = useTerminvoxStore((s) => s.refreshGatewayHealth);
   const syncNow = useTerminvoxStore((s) => s.syncNow);
   const lockVault = useTerminvoxStore((s) => s.lockVault);
   const customThemes = useTerminvoxStore((s) => s.snapshot.customThemes);
@@ -115,6 +128,11 @@ export function App() {
 
   const setSection = useTerminvoxStore((s) => s.setSection);
   const setShortcutsOpen = useTerminvoxStore((s) => s.setShortcutsOpen);
+  const setPaletteOpen = useTerminvoxStore((s) => s.setPaletteOpen);
+  const paletteOpen = useTerminvoxStore((s) => s.paletteOpen);
+  const shortcutsOpen = useTerminvoxStore((s) => s.shortcutsOpen);
+  const hostModalOpen = useTerminvoxStore((s) => s.hostModalOpen);
+  const settingsOpen = useTerminvoxStore((s) => s.settingsOpen);
   const lastActivityAtRef = useRef<number>(Date.now());
   const lastWakeSyncAtRef = useRef<number>(0);
 
@@ -124,7 +142,7 @@ export function App() {
     void bootstrap();
   }, [bootstrap]);
 
-  // Global Alt+1..Alt+6 section navigation & ? / Ctrl+/ shortcuts modal
+  // Global Alt+1..Alt+6 section navigation, Ctrl+K palette & ? / Ctrl+/ shortcuts modal
   useEffect(() => {
     if (lifecycle !== "ready") return;
     const sectionsOrder: AppSection[] = ["hosts", "shell", "sftp", "tunnels", "keychain", "snippets"];
@@ -137,6 +155,17 @@ export function App() {
             target.tagName === "SELECT" ||
             target.isContentEditable)
       );
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen(!useTerminvoxStore.getState().paletteOpen);
+        return;
+      }
+
+      if (e.key === "Escape" && useTerminvoxStore.getState().paletteOpen) {
+        setPaletteOpen(false);
+        return;
+      }
 
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === "/") {
         e.preventDefault();
@@ -159,7 +188,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [lifecycle, setSection, setShortcutsOpen]);
+  }, [lifecycle, setPaletteOpen, setSection, setShortcutsOpen]);
 
   // Keep previously opened sections & terminal workspace mounted across navigation switches
   useEffect(() => {
@@ -254,6 +283,13 @@ export function App() {
     };
   }, [lifecycle, authUser, masterKey, gatewayOnline, syncNow]);
 
+  // Recover gatewayOnline immediately when browser connectivity returns
+  useEffect(() => {
+    const onOnline = () => void refreshGatewayHealth();
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [refreshGatewayHealth]);
+
   if (activeMultiplayerRoomId) {
     return (
       <WorkspaceErrorBoundary>
@@ -341,17 +377,25 @@ export function App() {
             )}
             </WorkspaceErrorBoundary>
           </main>
-          <CommandPalette />
-          <KeyboardShortcutsModal />
-          <HostEditorModal />
           <Suspense fallback={null}>
-            <SettingsAccountModal />
+            {paletteOpen && <CommandPalette />}
+            {shortcutsOpen && <KeyboardShortcutsModal />}
+            {hostModalOpen && <HostEditorModal />}
+            {settingsOpen && <SettingsAccountModal />}
           </Suspense>
         </>
       )}
 
-      {lifecycle === "onboarding" && <AuthOnboardingFlow />}
-      {lifecycle === "locked" && <VaultGate />}
+      {lifecycle === "onboarding" && (
+        <Suspense fallback={<ViewFallback />}>
+          <AuthOnboardingFlow />
+        </Suspense>
+      )}
+      {lifecycle === "locked" && (
+        <Suspense fallback={<ViewFallback />}>
+          <VaultGate />
+        </Suspense>
+      )}
     </div>
   );
 }

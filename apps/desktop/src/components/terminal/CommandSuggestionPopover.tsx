@@ -133,8 +133,8 @@ export function CommandSuggestionPopover({
               type="button"
               onMouseDown={(e) => {
                 e.preventDefault();
-                onApply(item.cmd, false);
               }}
+              onClick={() => onApply(item.cmd, false)}
               style={{
                 flex: 1,
                 minWidth: 0,
@@ -172,8 +172,8 @@ export function CommandSuggestionPopover({
               title="Выполнить сразу"
               onMouseDown={(e) => {
                 e.preventDefault();
-                onApply(item.cmd, true);
               }}
+              onClick={() => onApply(item.cmd, true)}
               style={{
                 border: "1px solid var(--tvx-border)",
                 background: "var(--tvx-elevated)",

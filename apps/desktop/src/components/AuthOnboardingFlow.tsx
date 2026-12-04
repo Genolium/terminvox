@@ -45,7 +45,7 @@ export function AuthOnboardingFlow() {
         if (cancelled || !res.raw.trim()) return;
         const drafts = parseOpenSshConfig(res.raw);
         if (drafts.length > 0) {
-          const built = buildImportedEntities(drafts, snapshot.vaults[0].id);
+          const built = buildImportedEntities(drafts, snapshot.vaults[0]?.id ?? "vault_personal");
           setDiscoveredSshPath(res.path);
           setDiscoveredHosts(built.hosts);
           setDiscoveredTunnels(built.tunnels);
@@ -315,7 +315,7 @@ export function AuthOnboardingFlow() {
                   );
                 })()}
 
-                {error && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{error}</div>}
+                {error && <div role="alert" style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{error}</div>}
 
                 <Button type="submit" variant="filled" loading={busy} disabled={busy}>
                   {authTab === "register" ? "Создать аккаунт и продолжить" : "Войти и продолжить"}
@@ -400,7 +400,7 @@ export function AuthOnboardingFlow() {
                   />
                 </div>
 
-                {error && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{error}</div>}
+                {error && <div role="alert" style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{error}</div>}
 
                 <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginTop: 4, flexWrap: "wrap" }}>
                   <Button type="button" onClick={() => setStep(1)}>

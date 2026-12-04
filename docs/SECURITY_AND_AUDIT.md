@@ -145,3 +145,18 @@
 - **Rust Tauri Core (`src-tauri/src/lib.rs`) и доступность UI (`@terminvox/desktop`)**:
   - Проверка `symlink_metadata` перед чтением/операциями, монотонный `NEXT_TEMP_SEQ` и зачистка `TERMINVOX_*` переменных окружения при запуске дочернего PTY-шелла (`12` тестов `cargo test`).
   - Контрастность WCAG AA подтверждена автотестами (`themeAndStore.test.ts`) на всех `63` встроенных темах, а `npm run unslop` и `npm audit --omit=dev --audit-level=high` подтверждают отсутствие уязвимостей и визуальных антипаттернов.
+
+---
+
+## 7. Надёжность, оптимизация и E2E-верификация (`v2.7.0`)
+
+- **Защита от утечек и зависаний (`@terminvox/gateway`)**:
+  - Устранена утечка счётчика `latestGeneration` в `sshManager.ts` через `inFlightConnects` + `finally`.
+  - В `sftpManager.ts` добавлен `60s` idle-таймаут потока `writeBufferToStream` с защитой от двойного завершения и безопасный выбор `lstat` при удалении симлинков при сохранении разрешения `isDirectory` для листинга.
+  - Полная проверка loopback (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/8`) в `probeSingleHost`, `404` для неизвестных `sessionId` и явные ошибки `multiplayer-error` в WS.
+- **Стойкость клиента и конфиденциальность (`@terminvox/desktop`, `@terminvox/cli`)**:
+  - Защита от «призрачных» сессий при закрытии вкладки во время установления соединения, маршрутизация вставки `TouchTerminalBar` через `DangerousPasteDialog`, подтверждение удаления вьюшек и несохранённых правок в `RemoteFileEditorModal`.
+  - Маскирование пароля в TTY raw-mode без эха в `tvx` и строгая валидация `--out` в `keygen`.
+- **Верификация `v2.7.0`**:
+  - Юнит/интеграционные тесты: `packages/core` (`20`), `packages/transport` (`8`), `services/gateway` (`14`), `apps/desktop` (`17`), `apps/cli` (`6`) и Rust `cargo test` (`14`).
+  - Воспроизводимый E2E-прогон `npm run test:e2e` (`scripts/e2e-playwright.mjs`) на `1440×900` и `390×844` с `0` ошибок консоли, а также `npm run unslop` и `npm audit --omit=dev --audit-level=high` (`0` уязвимостей).

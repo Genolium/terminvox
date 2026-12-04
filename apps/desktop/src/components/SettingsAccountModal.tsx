@@ -2,13 +2,16 @@ import { useMemo, useRef, useState } from "react";
 import { Button, Input, Modal, SearchField, SegmentedControl, Select, Switch } from "glisse";
 import {
   decryptPayload,
+  deriveMasterKeyAsync,
   encryptPayload,
+  fromBase64,
   mergeVaultSnapshots,
   parseItermColorsXml,
   parseSafeJson,
   randomUuid,
   TERMINVOX_THEMES,
   VaultSnapshotSchema,
+  zeroizeBytes,
   type HostConfig,
   type TerminalTheme,
 } from "@terminvox/core";
@@ -96,6 +99,13 @@ export function SettingsAccountModal() {
   // Security password form & refs
   const [newMasterPw, setNewMasterPw] = useState("");
   const [confirmReset, setConfirmReset] = useState(false);
+  const [pendingEncryptedBackup, setPendingEncryptedBackup] = useState<{
+    saltB64: string;
+    blob: Parameters<typeof decryptPayload>[1];
+    fileName: string;
+  } | null>(null);
+  const [backupDecryptPw, setBackupDecryptPw] = useState("");
+  const [restoringBackup, setRestoringBackup] = useState(false);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const itermInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -200,20 +210,33 @@ export function SettingsAccountModal() {
   const handleImportBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setPendingEncryptedBackup(null);
+    setBackupDecryptPw("");
     try {
       const raw = await file.text();
       const rawObj = parseSafeJson<Record<string, unknown>>(raw);
       let imported;
       if (rawObj && rawObj.format === "terminvox-encrypted-backup" && rawObj.blob) {
-        if (!masterKey) {
-          throw new Error("Для импорта зашифрованного бэкапа сначала задайте или разблокируйте тем же мастер-паролем.");
+        const fileSalt = typeof rawObj.saltB64 === "string" ? rawObj.saltB64 : "";
+        if (masterKey && fileSalt && fileSalt === vaultSaltB64) {
+          const dec = decryptPayload(
+            masterKey,
+            rawObj.blob as Parameters<typeof decryptPayload>[1],
+            "terminvox-backup:v1"
+          );
+          imported = VaultSnapshotSchema.parse(dec);
+        } else {
+          if (!fileSalt) {
+            throw new Error("В зашифрованном бэкапе отсутствует saltB64.");
+          }
+          setPendingEncryptedBackup({
+            saltB64: fileSalt,
+            blob: rawObj.blob as Parameters<typeof decryptPayload>[1],
+            fileName: file.name,
+          });
+          setFeedback(`Введите мастер-пароль для расшифровки файла «${file.name}».`);
+          return;
         }
-        const dec = decryptPayload(
-          masterKey,
-          rawObj.blob as Parameters<typeof decryptPayload>[1],
-          "terminvox-backup:v1"
-        );
-        imported = VaultSnapshotSchema.parse(dec);
       } else {
         imported = VaultSnapshotSchema.parse(rawObj);
       }
@@ -224,6 +247,32 @@ export function SettingsAccountModal() {
       setFeedback(err instanceof Error ? err.message : "Неверный формат файла резервной копии.", true);
     } finally {
       e.target.value = "";
+    }
+  };
+
+  const handleUnlockEncryptedBackup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingEncryptedBackup || !backupDecryptPw) return;
+    setRestoringBackup(true);
+    let derived: Uint8Array | null = null;
+    try {
+      derived = await deriveMasterKeyAsync(
+        backupDecryptPw,
+        fromBase64(pendingEncryptedBackup.saltB64),
+        16384
+      );
+      const dec = decryptPayload(derived, pendingEncryptedBackup.blob, "terminvox-backup:v1");
+      const imported = VaultSnapshotSchema.parse(dec);
+      const merged = mergeVaultSnapshots(snapshot, imported);
+      await persistSnapshot(merged);
+      setPendingEncryptedBackup(null);
+      setBackupDecryptPw("");
+      setFeedback(`Резервная копия импортирована (хостов: ${merged.hosts.filter((h) => !h.deleted).length}).`);
+    } catch {
+      setFeedback("Неверный мастер-пароль для расшифровки резервной копии.", true);
+    } finally {
+      if (derived) zeroizeBytes(derived);
+      setRestoringBackup(false);
     }
   };
 
@@ -247,7 +296,7 @@ export function SettingsAccountModal() {
           if (ips[0] || dns) {
             imported.push({
               id: `host_${randomUuid().slice(0, 8)}`,
-              vaultId: snapshot.vaults[0].id,
+              vaultId: snapshot.vaults[0]?.id ?? "vault_personal",
               groupId: null,
               label: hostName || ips[0],
               address: ips[0] || dns,
@@ -292,7 +341,7 @@ export function SettingsAccountModal() {
         if (ip) {
           imported.push({
             id: `host_${randomUuid().slice(0, 8)}`,
-            vaultId: snapshot.vaults[0].id,
+            vaultId: snapshot.vaults[0]?.id ?? "vault_personal",
             groupId: null,
             label: String(label),
             address: ip,
@@ -712,6 +761,46 @@ export function SettingsAccountModal() {
                 </Button>
               )}
             </div>
+
+            {pendingEncryptedBackup && (
+              <form
+                onSubmit={(e) => void handleUnlockEncryptedBackup(e)}
+                style={{
+                  display: "flex",
+                  gap: 8,
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  padding: 10,
+                  borderRadius: 10,
+                  background: "var(--tvx-surface-soft)",
+                  border: "1px solid var(--tvx-border)",
+                }}
+              >
+                <Input
+                  aria-label="Мастер-пароль резервной копии"
+                  type="password"
+                  size="sm"
+                  autoFocus
+                  value={backupDecryptPw}
+                  onValueChange={setBackupDecryptPw}
+                  placeholder={`Пароль для ${pendingEncryptedBackup.fileName}`}
+                  style={{ flex: "1 1 200px" }}
+                />
+                <Button size="sm" variant="filled" type="submit" disabled={restoringBackup || !backupDecryptPw}>
+                  {restoringBackup ? "Расшифровка..." : "Импортировать"}
+                </Button>
+                <Button
+                  size="sm"
+                  type="button"
+                  onClick={() => {
+                    setPendingEncryptedBackup(null);
+                    setBackupDecryptPw("");
+                  }}
+                >
+                  Отмена
+                </Button>
+              </form>
+            )}
           </div>
         )}
 
@@ -942,9 +1031,9 @@ export function SettingsAccountModal() {
                 onValueChange={(endpoint) => setVoxAiConfig({ endpoint })}
                 placeholder={
                   voxAiConfig.provider === "ollama"
-                    ? "http://127.0.0.1:11434/api/chat"
+                    ? "http://127.0.0.1:11434"
                     : voxAiConfig.provider === "openai"
-                      ? "https://api.openai.com/v1/chat/completions"
+                      ? "https://api.openai.com/v1"
                       : "По умолчанию (Google Gemini API)"
                 }
               />

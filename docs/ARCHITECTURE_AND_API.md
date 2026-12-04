@@ -93,4 +93,9 @@ Booting ──(найден vault.enc.json)────────────�
 - `{"type":"resize","sessionId":"...","cols":120,"rows":34}` — изменение PTY (`1..500 × 1..200`).
 - `{"type":"multiplayer-join","roomId":"vox_..."}` / `{"type":"multiplayer-stdin","roomId":"vox_...","data":"..."}` (ввод принимается только от подписанного участника при `mode: "read-write"`).
 
-Серверные события: `data`, `exit`, `error`, `transfer`, `sync-update`, `multiplayer-meta`, `multiplayer-data`.
+Серверные события: `data`, `exit`, `error`, `transfer`, `sync-update`, `multiplayer-meta`, `multiplayer-data`, `multiplayer-error`.
+
+Дополнительно в `v2.7.0`:
+- `broadcastEvent()` маршрутизирует события за `O(1)` через индекс `clientsByScope`.
+- Отдача статических файлов объединена в один `stat` с асинхронным сжатием `gzip` и пропуском тела для `HEAD`.
+- Логи синхронизации в `syncStore.ts` хранятся в компактном JSON (`MAX_SYNC_LOGS_PER_VAULT = 20`).

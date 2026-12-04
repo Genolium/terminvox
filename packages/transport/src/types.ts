@@ -163,6 +163,7 @@ export type TerminalServerEvent =
   | { type: "sync-update"; vaultId: string; revision: number }
   | { type: "multiplayer-meta"; roomId: string; mode: "read-only" | "read-write" }
   | { type: "multiplayer-data"; roomId: string; data: string }
+  | { type: "multiplayer-error"; roomId: string; message: string }
   | { type: "ws-status"; status: "connected" | "disconnected" }
   | { type: "auth-ok" }
   | { type: "auth-error"; message: string };

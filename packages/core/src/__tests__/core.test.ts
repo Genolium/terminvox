@@ -1039,4 +1039,38 @@ Host edge
     );
     expect(eff.username).toBe("iduser");
   });
+
+  it("parses ssh:// quick-connect URLs and preserves split CSI/OSC sequences & JSON fast-path", () => {
+    expect(parseQuickConnect("ssh://deploy@10.0.0.1:2222")).toMatchObject({
+      protocol: "ssh",
+      username: "deploy",
+      address: "10.0.0.1",
+      port: 2222,
+    });
+    expect(parseQuickConnect("ssh://ops@[2001:db8::1]:2222")).toMatchObject({
+      protocol: "ssh",
+      username: "ops",
+      address: "2001:db8::1",
+      port: 2222,
+    });
+
+    // JSON key-colon fast-path highlights key, whereas plain prose without quotes/colons keeps no JSON magenta
+    const jsonLine = highlightTerminalLine('  "status"  : "ok"');
+    expect(jsonLine).toContain('\x1b[95m"status"\x1b[');
+    const proseLine = highlightTerminalLine("plain text line with status word");
+    expect(proseLine).not.toContain("\x1b[95m");
+
+    // Split CSI sequence across two processChunk() calls preserves both CSI and subsequent token highlighting
+    const hl = new TerminalSyntaxHighlighter({ enabled: true });
+    const part1 = hl.processChunk("hello \x1b[38;2;255");
+    const part2 = hl.processChunk(";100;50mERROR /var/log/syslog\n");
+    const combined = part1 + part2;
+    expect(combined).toContain("\x1b[38;2;255;100;50m");
+    expect(combined).toContain("/var/log/syslog");
+
+    // Split OSC ST sequence across two chunks preserves title cleanly
+    const osc1 = hl.processChunk("\x1b]0;Terminvox");
+    const osc2 = hl.processChunk(" Title\x1b\\OK\n");
+    expect(osc1 + osc2).toContain("\x1b]0;Terminvox Title\x1b\\");
+  });
 });

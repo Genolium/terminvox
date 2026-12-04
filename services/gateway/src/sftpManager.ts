@@ -55,6 +55,50 @@ function assertValidLocalPath(p: unknown, label = "localPath"): string {
   return path.resolve(p);
 }
 
+function writeBufferToStream(
+  ws: ReturnType<SFTPWrapper["createWriteStream"]>,
+  buf: Buffer,
+  idleMs = SFTP_STREAM_IDLE_MS
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let idleTimer: NodeJS.Timeout | undefined;
+    const armTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        const err = new Error("SFTP write timeout: stalled transfer");
+        try {
+          ws.destroy();
+        } catch {
+          // Ignore
+        }
+        fail(err);
+      }, idleMs);
+      idleTimer.unref?.();
+    };
+    const cleanup = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+    };
+    const succeed = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    armTimer();
+    ws.on("drain", armTimer);
+    ws.on("error", fail);
+    ws.on("close", succeed);
+    ws.end(buf);
+  });
+}
+
 export class SftpManager {
   private sftpCache = new Map<string, Promise<SFTPWrapper>>();
   private sshManager: SshManager;
@@ -169,8 +213,32 @@ export class SftpManager {
           gid: item.attrs.gid,
           mtimeMs: item.attrs.mtime * 1000,
         };
-      })
-      .sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory) || a.name.localeCompare(b.name));
+      });
+
+    // Resolve symlink targets via bounded stat so symlinked directories can be navigated cleanly,
+    // while keeping isSymlink: true so recursive delete still uses lstat safely.
+    const symlinkEntries = entries.filter((e) => e.isSymlink);
+    for (let i = 0; i < symlinkEntries.length; i += STAT_CONCURRENCY) {
+      const batch = symlinkEntries.slice(i, i + STAT_CONCURRENCY);
+      await Promise.all(
+        batch.map(async (entry) => {
+          try {
+            const st = await new Promise<{ mode: number; size: number }>((resolve, reject) => {
+              sftp.stat(entry.path, (err, stats) => (err ? reject(err) : resolve(stats as never)));
+            });
+            entry.isDirectory = (st.mode & 0o170000) === 0o040000;
+            if (!entry.isDirectory && Number.isFinite(st.size)) {
+              entry.size = st.size;
+            }
+          } catch {
+            // Broken symlink or unreadable target remains non-directory file entry
+            entry.isDirectory = false;
+          }
+        })
+      );
+    }
+
+    entries.sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory) || a.name.localeCompare(b.name));
 
     return { path: resolvedPath, entries };
   }
@@ -245,12 +313,7 @@ export class SftpManager {
     }
     if (!useSudo) {
       const sftp = await this.getSftp(sessionId);
-      await new Promise<void>((resolve, reject) => {
-        const ws = sftp.createWriteStream(safePath);
-        ws.on("error", reject);
-        ws.on("close", () => resolve());
-        ws.end(buf);
-      });
+      await writeBufferToStream(sftp.createWriteStream(safePath), buf);
       return;
     }
 
@@ -261,12 +324,7 @@ export class SftpManager {
     const tmpPath = `/tmp/.tvx-${crypto.randomBytes(12).toString("hex")}`;
     const sftp = await this.getSftp(sessionId);
     try {
-      await new Promise<void>((resolve, reject) => {
-        const ws = sftp.createWriteStream(tmpPath, { mode: 0o600 });
-        ws.on("error", reject);
-        ws.on("close", () => resolve());
-        ws.end(buf);
-      });
+      await writeBufferToStream(sftp.createWriteStream(tmpPath, { mode: 0o600 }), buf);
       const escapedTarget = safePath.replace(/'/g, "'\\''");
       const res = await execSshCommand(session.client, `sudo -n tee -- '${escapedTarget}' < '${tmpPath}' >/dev/null`);
       if (res.exitCode !== 0) {

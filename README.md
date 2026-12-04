@@ -139,4 +139,7 @@ npm run dev
 npm run typecheck
 npm run test
 npm run build
+npm run test:e2e
+npm run unslop
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 ```

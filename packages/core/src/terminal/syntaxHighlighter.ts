@@ -152,6 +152,15 @@ const TOKEN_SCANNER_RE = new RegExp(
   "g"
 );
 
+function hasColonAfterWhitespace(line: string, startIdx: number): boolean {
+  for (let i = startIdx; i < line.length; i++) {
+    const c = line.charCodeAt(i);
+    if (c === 58) return true; // ':'
+    if (c !== 32 && c !== 9) return false; // space or tab
+  }
+  return false;
+}
+
 function highlightGeneralTokens(line: string, rst = "\x1b[22;24;39m"): string {
   if (!line) return line;
   TOKEN_SCANNER_RE.lastIndex = 0;
@@ -188,13 +197,11 @@ function highlightGeneralTokens(line: string, rst = "\x1b[22;24;39m"): string {
         out += delim + paint("1;96", g.ip, rst);
       }
     } else if (g.dquote) {
-      const after = line.slice(idx + raw.length);
-      const isJsonKey = /^\s*:/.test(after);
+      const isJsonKey = hasColonAfterWhitespace(line, idx + raw.length);
       out += paint(isJsonKey ? "95" : "32", g.dquote, rst);
     } else if (g.squote) {
       const delim = g.sqDelim ?? "";
-      const after = line.slice(idx + raw.length);
-      const isJsonKey = /^\s*:/.test(after);
+      const isJsonKey = hasColonAfterWhitespace(line, idx + raw.length);
       out += delim + paint(isJsonKey ? "95" : "32", g.squote, rst);
     } else if (g.systemdUnit) {
       out += paint("1;96", g.systemdUnit, rst);
@@ -424,13 +431,18 @@ export function highlightTerminalLine(
 ): string {
   if (!line || line.length > MAX_HIGHLIGHT_LINE_CHARS) return line;
   const rst = buildResetSeq(Boolean(options?.preserveBold), Boolean(options?.preserveUnderline));
+  const firstCh = line.charCodeAt(0);
 
-  const lsLong = LS_LONG_RE.exec(line);
-  if (lsLong) return highlightLsLongLine(lsLong, rst);
+  if (firstCh === 45 || firstCh === 100 || firstCh === 108 || firstCh === 99 || firstCh === 98 || firstCh === 112 || firstCh === 115) {
+    const lsLong = LS_LONG_RE.exec(line);
+    if (lsLong) return highlightLsLongLine(lsLong, rst);
+  }
 
-  const totalMatch = TOTAL_LINE_RE.exec(line);
-  if (totalMatch) {
-    return paint("90", totalMatch[1], rst) + totalMatch[2] + paint("1;93", totalMatch[3], rst);
+  if (firstCh === 116 || firstCh === 105 || firstCh === 84 || firstCh === 1046) {
+    const totalMatch = TOTAL_LINE_RE.exec(line);
+    if (totalMatch) {
+      return paint("90", totalMatch[1], rst) + totalMatch[2] + paint("1;93", totalMatch[3], rst);
+    }
   }
 
   // Unified diff / git diff header & hunks (checked after ls -la so regular files `-rw-r--r--` are never miscolored)
@@ -438,41 +450,45 @@ export function highlightTerminalLine(
   if (line.startsWith("--- ") || line.startsWith("+++ ") || /^index [0-9a-f]+\.\.[0-9a-f]+/.test(line)) {
     return paint("90", line, rst);
   }
-  const hunk = /^(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)(.*)$/.exec(line);
-  if (hunk) return paint("1;96", hunk[1], rst) + paint("90", hunk[2], rst);
-  if (line.startsWith("+") && !line.startsWith("+++") && !line.startsWith("+ ")) return paint("32", line, rst);
-  if (line.startsWith("-") && !line.startsWith("---") && !/^-\s/.test(line) && !/^-{3,}$/.test(line)) {
+  if (firstCh === 64) {
+    const hunk = /^(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)(.*)$/.exec(line);
+    if (hunk) return paint("1;96", hunk[1], rst) + paint("90", hunk[2], rst);
+  }
+  if (firstCh === 43 && !line.startsWith("+++") && !line.startsWith("+ ")) return paint("32", line, rst);
+  if (firstCh === 45 && !line.startsWith("---") && !/^-\s/.test(line) && !/^-{3,}$/.test(line)) {
     return paint("31", line, rst);
   }
 
-  const promptMatch = PROMPT_RE.exec(line);
-  if (promptMatch) {
-    const [, openBr, user, at, host, sep, cwdPart, closeBr, sigil, space, rest] = promptMatch;
-    const bracketsMatched = (openBr === "[" && closeBr === "]") || (openBr === "" && closeBr === "");
-    const pathLike = cwdPart.startsWith("~") || cwdPart.startsWith("/") || cwdPart.startsWith(".");
-    const numericPercentFalsePositive = sigil === "%" && /^\d+$/.test(cwdPart);
-    const validSep = openBr === "[" ? true : sep === ":" || pathLike;
-    const validPromptPath =
-      bracketsMatched &&
-      validSep &&
-      !numericPercentFalsePositive &&
-      !cwdPart.includes("@") &&
-      (pathLike || !rest || space.length > 0);
-    if (validPromptPath) {
-      const userCode = user === "root" ? "1;91" : "1;92";
-      const sigilCode = sigil === "#" ? "1;91" : "1;93";
-      return (
-        (openBr ? paint("90", openBr, rst) : "") +
-        paint(userCode, user, rst) +
-        paint("90", at, rst) +
-        paint("1;95", host, rst) +
-        paint("90", sep, rst) +
-        paint("1;96", cwdPart, rst) +
-        (closeBr ? paint("90", closeBr, rst) : "") +
-        paint(sigilCode, sigil, rst) +
-        space +
-        (rest ? highlightShellCommand(rest, rst) : "")
-      );
+  if (line.includes("@")) {
+    const promptMatch = PROMPT_RE.exec(line);
+    if (promptMatch) {
+      const [, openBr, user, at, host, sep, cwdPart, closeBr, sigil, space, rest] = promptMatch;
+      const bracketsMatched = (openBr === "[" && closeBr === "]") || (openBr === "" && closeBr === "");
+      const pathLike = cwdPart.startsWith("~") || cwdPart.startsWith("/") || cwdPart.startsWith(".");
+      const numericPercentFalsePositive = sigil === "%" && /^\d+$/.test(cwdPart);
+      const validSep = openBr === "[" ? true : sep === ":" || pathLike;
+      const validPromptPath =
+        bracketsMatched &&
+        validSep &&
+        !numericPercentFalsePositive &&
+        !cwdPart.includes("@") &&
+        (pathLike || !rest || space.length > 0);
+      if (validPromptPath) {
+        const userCode = user === "root" ? "1;91" : "1;92";
+        const sigilCode = sigil === "#" ? "1;91" : "1;93";
+        return (
+          (openBr ? paint("90", openBr, rst) : "") +
+          paint(userCode, user, rst) +
+          paint("90", at, rst) +
+          paint("1;95", host, rst) +
+          paint("90", sep, rst) +
+          paint("1;96", cwdPart, rst) +
+          (closeBr ? paint("90", closeBr, rst) : "") +
+          paint(sigilCode, sigil, rst) +
+          space +
+          (rest ? highlightShellCommand(rest, rst) : "")
+        );
+      }
     }
   }
 
@@ -480,10 +496,12 @@ export function highlightTerminalLine(
   if (lsCols !== null) return lsCols;
 
   // 7. Structured YAML / key: value output lines (e.g. kubectl describe, docker inspect, YAML configs)
-  const kvMatch = /^(\s*)([A-Za-z_][A-Za-z0-9_.-]{0,48})(:)(\s+.*|\s*)$/.exec(line);
-  if (kvMatch && kvMatch[2].toLowerCase() !== "http" && kvMatch[2].toLowerCase() !== "https") {
-    const [, indent, keyName, colon, rest] = kvMatch;
-    return indent + paint("96", keyName, rst) + paint("90", colon, rst) + highlightGeneralTokens(rest, rst);
+  if (line.includes(":")) {
+    const kvMatch = /^(\s*)([A-Za-z_][A-Za-z0-9_.-]{0,48})(:)(\s+.*|\s*)$/.exec(line);
+    if (kvMatch && kvMatch[2].toLowerCase() !== "http" && kvMatch[2].toLowerCase() !== "https") {
+      const [, indent, keyName, colon, rest] = kvMatch;
+      return indent + paint("96", keyName, rst) + paint("90", colon, rst) + highlightGeneralTokens(rest, rst);
+    }
   }
 
   return highlightGeneralTokens(line, rst);
@@ -724,55 +742,128 @@ export class TerminalSyntaxHighlighter {
       }
 
       if (this.vtState === "CSI") {
-        if (code === 0x1b) {
-          out += this.seqBuf;
+        let j = i;
+        let ended = false;
+        let abortedEsc = false;
+        const maxTake = MAX_VT_SEQ_CHARS - this.seqBuf.length;
+        const limit = Math.min(chunk.length, i + Math.max(1, maxTake));
+        for (; j < limit; j++) {
+          const c = chunk.charCodeAt(j);
+          if (c === 0x1b) {
+            abortedEsc = true;
+            break;
+          }
+          if (c >= 0x40 && c <= 0x7e) {
+            ended = true;
+            break;
+          }
+        }
+        if (abortedEsc) {
+          out += this.seqBuf + chunk.slice(i, j);
           this.seqBuf = "\x1b";
           this.vtState = "ESC";
+          i = j;
+          plainStart = j + 1;
           continue;
         }
-        this.seqBuf += ch;
-        if (code >= 0x40 && code <= 0x7e) {
+        if (ended) {
+          this.seqBuf += chunk.slice(i, j + 1);
           this.handleCompleteCsi(this.seqBuf);
           activeAltScreen = this.inAltScreen || isAltScreenHint;
           out += this.seqBuf;
           this.seqBuf = "";
           this.vtState = "GROUND";
-        } else if (this.seqBuf.length >= MAX_VT_SEQ_CHARS) {
+          i = j;
+          plainStart = j + 1;
+          continue;
+        }
+        this.seqBuf += chunk.slice(i, limit);
+        if (this.seqBuf.length >= MAX_VT_SEQ_CHARS) {
           out += this.seqBuf;
           this.seqBuf = "";
           this.vtState = "GROUND";
         }
+        i = limit - 1;
+        plainStart = limit;
         continue;
       }
 
       // OSC or DCS_STR (terminated by ST = ESC \, or BEL for OSC)
-      this.seqBuf += ch;
       if (this.escInString) {
         this.escInString = false;
+        this.seqBuf += ch;
         if (ch === "\\") {
           if (this.vtState === "OSC") this.handleCompleteOsc(this.seqBuf);
           out += this.seqBuf;
           this.seqBuf = "";
           this.vtState = "GROUND";
+          plainStart = i + 1;
           continue;
         }
+        if (code === 0x1b) {
+          this.escInString = true;
+        }
+        if (this.seqBuf.length >= MAX_VT_SEQ_CHARS) {
+          out += this.seqBuf;
+          this.seqBuf = "";
+          this.vtState = "GROUND";
+          this.escInString = false;
+        }
+        plainStart = i + 1;
+        continue;
       }
-      if (this.vtState === "OSC" && code === 0x07) {
+
+      const belIdx = this.vtState === "OSC" ? chunk.indexOf("\x07", i) : -1;
+      const escIdx = chunk.indexOf("\x1b", i);
+      const nextStop =
+        belIdx !== -1 && escIdx !== -1
+          ? Math.min(belIdx, escIdx)
+          : belIdx !== -1
+            ? belIdx
+            : escIdx;
+      const maxRemaining = Math.max(1, MAX_VT_SEQ_CHARS - this.seqBuf.length);
+      if (nextStop === -1 || nextStop - i >= maxRemaining) {
+        const end = Math.min(chunk.length, i + maxRemaining);
+        this.seqBuf += chunk.slice(i, end);
+        if (this.seqBuf.length >= MAX_VT_SEQ_CHARS) {
+          out += this.seqBuf;
+          this.seqBuf = "";
+          this.vtState = "GROUND";
+        }
+        i = end - 1;
+        plainStart = end;
+        continue;
+      }
+      this.seqBuf += chunk.slice(i, nextStop + 1);
+      if (this.vtState === "OSC" && chunk.charCodeAt(nextStop) === 0x07) {
         this.handleCompleteOsc(this.seqBuf);
         out += this.seqBuf;
         this.seqBuf = "";
         this.vtState = "GROUND";
+        i = nextStop;
+        plainStart = nextStop + 1;
         continue;
       }
-      if (code === 0x1b) {
-        this.escInString = true;
+      // Hit 0x1b at nextStop: check if immediately followed by '\' inside this chunk
+      if (nextStop + 1 < chunk.length && chunk[nextStop + 1] === "\\") {
+        this.seqBuf += "\\";
+        if (this.vtState === "OSC") this.handleCompleteOsc(this.seqBuf);
+        out += this.seqBuf;
+        this.seqBuf = "";
+        this.vtState = "GROUND";
+        i = nextStop + 1;
+        plainStart = nextStop + 2;
+        continue;
       }
+      this.escInString = true;
       if (this.seqBuf.length >= MAX_VT_SEQ_CHARS) {
         out += this.seqBuf;
         this.seqBuf = "";
         this.vtState = "GROUND";
         this.escInString = false;
       }
+      i = nextStop;
+      plainStart = nextStop + 1;
     }
 
     if (this.vtState === "GROUND") {

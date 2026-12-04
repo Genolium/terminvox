@@ -168,7 +168,7 @@ describe("E2EE v2 sync envelope AAD & store safety", () => {
     expect(legacyDecrypted.vaults[0].id).toBe(vaultId);
   });
 
-  it("never writes plaintext vault when locked or encrypted vault already exists", async () => {
+  it("never writes plaintext vault when locked or encrypted vault already exists, and writes when unlocked without key", async () => {
     const snap = storeMod.createEmptySnapshot();
     storeMod.useTerminvoxStore.setState({
       lifecycle: "locked",
@@ -176,7 +176,7 @@ describe("E2EE v2 sync envelope AAD & store safety", () => {
       masterKey: null,
     });
     await storeMod.useTerminvoxStore.getState().persistSnapshot(snap);
-    expect(memoryStorage.getItem("terminvox_plain_vault_v1")).toBeNull();
+    expect(memoryStorage.getItem(storeMod.PLAIN_VAULT_KEY)).toBeNull();
 
     storeMod.useTerminvoxStore.setState({
       lifecycle: "ready",
@@ -184,7 +184,15 @@ describe("E2EE v2 sync envelope AAD & store safety", () => {
       masterKey: null,
     });
     await storeMod.useTerminvoxStore.getState().persistSnapshot(snap);
-    expect(memoryStorage.getItem("terminvox_plain_vault_v1")).toBeNull();
+    expect(memoryStorage.getItem(storeMod.PLAIN_VAULT_KEY)).toBeNull();
+
+    storeMod.useTerminvoxStore.setState({
+      lifecycle: "ready",
+      hasEncryptedVaultOnDisk: false,
+      masterKey: null,
+    });
+    await storeMod.useTerminvoxStore.getState().persistSnapshot(snap);
+    expect(memoryStorage.getItem(storeMod.PLAIN_VAULT_KEY)).toBeTruthy();
   });
 
   it("setSessionTheme only updates target session without mutating defaultThemeId or sibling sessions", () => {

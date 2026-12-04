@@ -7,7 +7,7 @@ import readline from "node:readline/promises";
 import { parseOpenSshConfig, parseQuickConnect, TERMINVOX_THEMES } from "@terminvox/core";
 import { WsBridgeTransport, normalizeGatewayUrl } from "@terminvox/transport";
 
-const CLI_VERSION = "2.6.0";
+const CLI_VERSION = "2.7.0";
 
 const rawArgs = process.argv.slice(2);
 const jsonMode = rawArgs.includes("--json");
@@ -44,6 +44,41 @@ async function resolvePasswordArg(rawArg: string | undefined): Promise<string> {
       chunks.push(String(chunk));
     }
     return chunks.join("").replace(/\r?\n$/, "");
+  }
+  if (typeof process.stdin.setRawMode === "function") {
+    return await new Promise<string>((resolve) => {
+      process.stderr.write("Password: ");
+      const wasRaw = process.stdin.isRaw;
+      process.stdin.setRawMode(true);
+      process.stdin.resume();
+      let pw = "";
+      const onData = (buf: Buffer) => {
+        const s = buf.toString("utf8");
+        for (const ch of s) {
+          if (ch === "\r" || ch === "\n") {
+            process.stdin.off("data", onData);
+            process.stdin.setRawMode(Boolean(wasRaw));
+            process.stdin.pause();
+            process.stderr.write("\n");
+            resolve(pw.trim());
+            return;
+          }
+          if (ch === "\u0003") {
+            process.stdin.off("data", onData);
+            process.stdin.setRawMode(Boolean(wasRaw));
+            process.stdin.pause();
+            process.stderr.write("\n");
+            process.exit(130);
+          }
+          if (ch === "\u007f" || ch === "\b") {
+            pw = pw.slice(0, -1);
+          } else {
+            pw += ch;
+          }
+        }
+      };
+      process.stdin.on("data", onData);
+    });
   }
   const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
   try {
@@ -96,10 +131,26 @@ function parseProbeTargets(rawTargets: string[]) {
   }
   return rawTargets.map((item, idx) => {
     const clean = item.trim();
-    const lastColon = clean.lastIndexOf(":");
     let address = clean;
     let port = 22;
-    if (lastColon > 0 && !clean.includes("]")) {
+
+    if (clean.startsWith("[")) {
+      const closeIdx = clean.indexOf("]");
+      if (closeIdx > 0) {
+        address = clean.slice(1, closeIdx);
+        const tail = clean.slice(closeIdx + 1);
+        if (tail.startsWith(":")) {
+          const p = Number.parseInt(tail.slice(1), 10);
+          if (Number.isInteger(p) && p >= 1 && p <= 65535) port = p;
+        }
+        return { id: `cli_${idx}`, address, port };
+      }
+    }
+
+    const firstColon = clean.indexOf(":");
+    const lastColon = clean.lastIndexOf(":");
+    // Only split host:port when there is a single ':' (so bare IPv6 like 2001:db8::1 stays intact)
+    if (firstColon > 0 && firstColon === lastColon) {
       const p = Number.parseInt(clean.slice(lastColon + 1), 10);
       if (Number.isInteger(p) && p >= 1 && p <= 65535) {
         address = clean.slice(0, lastColon);
@@ -331,26 +382,33 @@ async function main() {
     case "keygen": {
       const outIdx = args.indexOf("--out");
       const outPath = outIdx !== -1 ? args[outIdx + 1] : undefined;
+      if (outIdx !== -1 && (!outPath || outPath.startsWith("-"))) {
+        throw new Error("Usage: tvx keygen [ed25519|rsa|ecdsa] [comment] [--out <path>] [--json]");
+      }
       const positional = args.slice(1).filter((a, i) => a !== "--out" && (outIdx === -1 || i + 1 !== outIdx + 1));
       const rawAlgo = positional[0] || "ed25519";
       if (rawAlgo !== "ed25519" && rawAlgo !== "rsa" && rawAlgo !== "ecdsa") {
         throw new Error(`Unsupported algorithm "${rawAlgo}". Use ed25519, rsa, or ecdsa.`);
       }
       const kp = await transport.generateSshKey(rawAlgo, positional[1] || "tvx-cli");
-      if (jsonMode) {
-        printOutput(kp);
-        return;
-      }
-      console.log(`Algorithm:   ${kp.algorithm}`);
-      console.log(`Fingerprint: ${kp.fingerprintSha256}`);
-      console.log(`Public Key:\n${kp.publicKey}`);
+      let savedPrivatePath: string | undefined;
       if (outPath) {
         const resolvedPriv = path.resolve(outPath);
         await fs.mkdir(path.dirname(resolvedPriv), { recursive: true, mode: 0o700 });
         await fs.writeFile(resolvedPriv, kp.privateKeyPem, { encoding: "utf8", mode: 0o600 });
         if (process.platform !== "win32") await fs.chmod(resolvedPriv, 0o600).catch(() => {});
         await fs.writeFile(`${resolvedPriv}.pub`, `${kp.publicKey}\n`, { encoding: "utf8", mode: 0o644 });
-        console.log(`Saved private key (0600) to ${resolvedPriv} and public key to ${resolvedPriv}.pub`);
+        savedPrivatePath = resolvedPriv;
+      }
+      if (jsonMode) {
+        printOutput({ ...kp, savedPrivatePath, savedPublicPath: savedPrivatePath ? `${savedPrivatePath}.pub` : undefined });
+        return;
+      }
+      console.log(`Algorithm:   ${kp.algorithm}`);
+      console.log(`Fingerprint: ${kp.fingerprintSha256}`);
+      console.log(`Public Key:\n${kp.publicKey}`);
+      if (savedPrivatePath) {
+        console.log(`Saved private key (0600) to ${savedPrivatePath} and public key to ${savedPrivatePath}.pub`);
       } else {
         console.log(`\nPrivate Key (save securely, pass --out <path> to write file):\n${kp.privateKeyPem}`);
       }
