@@ -1,8 +1,10 @@
 import { useMemo, useState } from "react";
 import { Button, Input, Modal, SearchField, Select } from "glisse";
+import { LayoutGrid, List, Star, Wifi } from "lucide-react";
 import { exportHostsToOpenSshConfig, resolveEffectiveHostConfig, TERMINVOX_THEMES, type EnvironmentKind, type HostGroup } from "@terminvox/core";
 import { useIsMobile } from "../hooks/useIsMobile";
 import { useTerminvoxStore } from "../store/useTerminvoxStore";
+import { downloadTextFile } from "../utils/downloadBlob";
 
 export function HostsVaultView() {
   const isMobile = useIsMobile();
@@ -10,6 +12,10 @@ export function HostsVaultView() {
   const tabs = useTerminvoxStore((s) => s.tabs);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
   const upsertHost = useTerminvoxStore((s) => s.upsertHost);
+  const toggleHostPinned = useTerminvoxStore((s) => s.toggleHostPinned);
+  const probeHosts = useTerminvoxStore((s) => s.probeHosts);
+  const hostProbes = useTerminvoxStore((s) => s.hostProbes);
+  const probingHosts = useTerminvoxStore((s) => s.probingHosts);
   const openHostSession = useTerminvoxStore((s) => s.openHostSession);
   const openHostInSftp = useTerminvoxStore((s) => s.openHostInSftp);
   const openLocalShell = useTerminvoxStore((s) => s.openLocalShell);
@@ -22,19 +28,15 @@ export function HostsVaultView() {
   const [envFilter, setEnvFilter] = useState<"all" | EnvironmentKind>("all");
   const [tagFilter, setTagFilter] = useState<string>("all");
   const [selectedGroupId, setSelectedGroupId] = useState<string>("all");
+  const [pinnedOnly, setPinnedOnly] = useState(false);
+  const [viewMode, setViewMode] = useState<"list" | "grid">("list");
   const [copiedHostId, setCopiedHostId] = useState<string | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
 
   const handleExportSshConfig = () => {
     const configText = exportHostsToOpenSshConfig(activeHosts, groupsMap, idsMap);
     if (!configText.trim()) return;
-    const blob = new Blob([configText], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "terminvox-ssh-config";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadTextFile("terminvox-ssh-config", configText);
   };
 
   const handleDuplicateHost = async (host: typeof activeHosts[number]) => {
@@ -115,6 +117,7 @@ export function HostsVaultView() {
     const q = query.trim().toLowerCase();
     return activeHosts
       .filter((h) => {
+        if (pinnedOnly && !h.pinned) return false;
         if (envFilter !== "all" && h.environment !== envFilter) return false;
         if (tagFilter !== "all" && !h.tags.includes(tagFilter)) return false;
         if (selectedGroupId === "ungrouped" && h.groupId) return false;
@@ -127,8 +130,23 @@ export function HostsVaultView() {
           (h.osHint && h.osHint.toLowerCase().includes(q))
         );
       })
-      .sort((a, b) => (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0));
-  }, [activeHosts, envFilter, tagFilter, selectedGroupId, query]);
+      .sort(
+        (a, b) =>
+          Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
+          (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0)
+      );
+  }, [activeHosts, pinnedOnly, envFilter, tagFilter, selectedGroupId, query]);
+
+  const recentHosts = useMemo(
+    () =>
+      activeHosts
+        .filter((h) => typeof h.lastConnectedAt === "number" && h.lastConnectedAt > 0)
+        .sort((a, b) => (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0))
+        .slice(0, 4),
+    [activeHosts]
+  );
+
+  const ungroupedCount = useMemo(() => activeHosts.filter((h) => !h.groupId).length, [activeHosts]);
 
   const openGroupEditor = (grp: HostGroup | null) => {
     setEditingGroup(grp);
@@ -195,9 +213,20 @@ export function HostsVaultView() {
             + Группа
           </Button>
           {activeHosts.length > 0 && (
-            <Button size="sm" onClick={handleExportSshConfig} title="Экспортировать SSH-хосты в формат ~/.ssh/config">
-              Экспорт ssh config
-            </Button>
+            <>
+              <Button
+                size="sm"
+                loading={probingHosts}
+                icon={<Wifi size={12} strokeWidth={1.7} />}
+                onClick={() => void probeHosts()}
+                title="Проверить TCP/SSH доступность всех серверов"
+              >
+                Проверить
+              </Button>
+              <Button size="sm" onClick={handleExportSshConfig} title="Экспортировать SSH-хосты в формат ~/.ssh/config">
+                Экспорт ssh config
+              </Button>
+            </>
           )}
           <Button size="sm" onClick={() => void openLocalShell("auto")}>
             Локальный шелл
@@ -210,44 +239,107 @@ export function HostsVaultView() {
 
       {/* Environment Filter Row */}
       {activeHosts.length > 0 && (
-        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-          {(
-            [
-              { id: "all", label: "Все контуры" },
-              { id: "prod", label: "PROD" },
-              { id: "staging", label: "Staging" },
-              { id: "dev", label: "Development" },
-            ] as const
-          ).map((item) => (
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
             <Button
-              key={item.id}
               size="sm"
-              variant={envFilter === item.id ? "filled" : "glass"}
-              onClick={() => setEnvFilter(item.id)}
+              variant={pinnedOnly ? "filled" : "glass"}
+              icon={<Star size={12} strokeWidth={1.8} fill={pinnedOnly ? "currentColor" : "none"} />}
+              onClick={() => setPinnedOnly((v) => !v)}
             >
-              {item.label}
+              Избранные
             </Button>
-          ))}
-          {allTags.length > 0 && (
-            <div style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap", marginLeft: 6 }}>
-              <span style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Теги:</span>
-              {tagFilter !== "all" && (
-                <Button size="sm" variant="glass" onClick={() => setTagFilter("all")}>
-                  Все теги
-                </Button>
-              )}
-              {allTags.slice(0, 10).map((tag) => (
-                <Button
-                  key={tag}
-                  size="sm"
-                  variant={tagFilter === tag ? "filled" : "glass"}
-                  onClick={() => setTagFilter((cur) => (cur === tag ? "all" : tag))}
-                >
-                  #{tag}
-                </Button>
-              ))}
+            {(
+              [
+                { id: "all", label: "Все контуры" },
+                { id: "prod", label: "PROD" },
+                { id: "staging", label: "Staging" },
+                { id: "dev", label: "Development" },
+              ] as const
+            ).map((item) => (
+              <Button
+                key={item.id}
+                size="sm"
+                variant={envFilter === item.id ? "filled" : "glass"}
+                onClick={() => setEnvFilter(item.id)}
+              >
+                {item.label}
+              </Button>
+            ))}
+            {allTags.length > 0 && (
+              <div style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap", marginLeft: 6 }}>
+                <span style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Теги:</span>
+                {tagFilter !== "all" && (
+                  <Button size="sm" variant="glass" onClick={() => setTagFilter("all")}>
+                    Все теги
+                  </Button>
+                )}
+                {allTags.slice(0, 10).map((tag) => (
+                  <Button
+                    key={tag}
+                    size="sm"
+                    variant={tagFilter === tag ? "filled" : "glass"}
+                    onClick={() => setTagFilter((cur) => (cur === tag ? "all" : tag))}
+                  >
+                    #{tag}
+                  </Button>
+                ))}
+              </div>
+            )}
+          </div>
+          {!isMobile && (
+            <div style={{ display: "inline-flex", gap: 4 }}>
+              <Button
+                size="sm"
+                aria-label="Вид списка"
+                variant={viewMode === "list" ? "filled" : "glass"}
+                icon={<List size={13} strokeWidth={1.7} />}
+                onClick={() => setViewMode("list")}
+              />
+              <Button
+                size="sm"
+                aria-label="Вид карточек"
+                variant={viewMode === "grid" ? "filled" : "glass"}
+                icon={<LayoutGrid size={13} strokeWidth={1.7} />}
+                onClick={() => setViewMode("grid")}
+              />
             </div>
           )}
+        </div>
+      )}
+
+      {/* Recent Hosts Quick-Connect Strip */}
+      {recentHosts.length > 0 && !query.trim() && (
+        <div className="tvx-no-scrollbar" style={{ display: "flex", alignItems: "center", gap: 8, overflowX: "auto", flexShrink: 0 }}>
+          <span style={{ fontSize: 11.5, color: "var(--tvx-muted)", fontWeight: 600, whiteSpace: "nowrap" }}>
+            Недавние:
+          </span>
+          {recentHosts.map((h) => {
+            const probe = hostProbes[h.id];
+            return (
+              <Button
+                key={h.id}
+                size="sm"
+                variant="glass"
+                onClick={() => void openHostSession(h)}
+                title={`Подключиться к ${h.label} (${h.address})`}
+              >
+                <span>{h.label}</span>
+                {probe && (
+                  <span
+                    style={{
+                      marginLeft: 6,
+                      fontFamily: "var(--tvx-mono)",
+                      fontSize: 10.5,
+                      color: probe.reachable ? "var(--tvx-emerald)" : "var(--tvx-danger)",
+                    }}
+                  >
+                    {probe.reachable ? `${probe.rttMs ?? 0}мс` : "off"}
+                  </span>
+                )}
+              </Button>
+            );
+          })}
         </div>
       )}
 
@@ -277,7 +369,7 @@ export function HostsVaultView() {
             <Button variant="filled" onClick={() => openHostModal(null)}>
               + Добавить SSH-сервер
             </Button>
-            <Button onClick={() => openHostModal(null)}>Импорт ~/.ssh/config / PuTTY</Button>
+            <Button onClick={() => openHostModal(null, "import")}>Импорт ~/.ssh/config / PuTTY</Button>
             <Button onClick={() => void openLocalShell("auto")}>Открыть локальный терминал</Button>
           </div>
         </div>
@@ -332,16 +424,46 @@ export function HostsVaultView() {
                   }}
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 15, fontWeight: 600, overflowWrap: "anywhere" }}>{host.label}</div>
-                      <div style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>
-                        {host.protocol.toUpperCase()}
-                        {host.groupId && groupsMap.get(host.groupId) ? ` · ${groupsMap.get(host.groupId)?.name}` : ""}
+                    <div style={{ minWidth: 0, display: "flex", alignItems: "flex-start", gap: 8 }}>
+                      <button
+                        type="button"
+                        aria-label={host.pinned ? `Открепить ${host.label}` : `Закрепить ${host.label}`}
+                        onClick={() => void toggleHostPinned(host.id)}
+                        style={{
+                          border: "none",
+                          background: "transparent",
+                          padding: 2,
+                          cursor: "pointer",
+                          color: host.pinned ? "var(--tvx-warning)" : "var(--tvx-muted)",
+                          flexShrink: 0,
+                        }}
+                      >
+                        <Star size={14} strokeWidth={1.8} fill={host.pinned ? "currentColor" : "none"} />
+                      </button>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 15, fontWeight: 600, overflowWrap: "anywhere" }}>{host.label}</div>
+                        <div style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>
+                          {host.protocol.toUpperCase()}
+                          {host.groupId && groupsMap.get(host.groupId) ? ` · ${groupsMap.get(host.groupId)?.name}` : ""}
+                        </div>
                       </div>
                     </div>
-                    <span style={{ fontSize: 11, fontWeight: 700, color: envColor, flexShrink: 0 }}>
-                      {host.environment.toUpperCase()}
-                    </span>
+                    <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 3, flexShrink: 0 }}>
+                      <span style={{ fontSize: 11, fontWeight: 700, color: envColor }}>
+                        {host.environment.toUpperCase()}
+                      </span>
+                      {hostProbes[host.id] && (
+                        <span
+                          style={{
+                            fontFamily: "var(--tvx-mono)",
+                            fontSize: 10.5,
+                            color: hostProbes[host.id].reachable ? "var(--tvx-emerald)" : "var(--tvx-danger)",
+                          }}
+                        >
+                          {hostProbes[host.id].reachable ? `● ${hostProbes[host.id].rttMs ?? 0} мс` : "● Недоступен"}
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12.5, color: "var(--tvx-text-secondary)", overflowWrap: "anywhere" }}>
@@ -452,6 +574,24 @@ export function HostsVaultView() {
                 >
                   Все хосты ({activeHosts.length})
                 </button>
+                {ungroupedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedGroupId("ungrouped")}
+                    style={{
+                      textAlign: "left",
+                      padding: "7px 10px",
+                      borderRadius: 8,
+                      border: "none",
+                      background: selectedGroupId === "ungrouped" ? "var(--tvx-accent-soft)" : "transparent",
+                      color: "var(--tvx-text)",
+                      fontSize: 13,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Без группы ({ungroupedCount})
+                  </button>
+                )}
                 {activeGroups.map((g) => (
                   <div key={g.id} style={{ display: "flex", alignItems: "center", gap: 4 }}>
                     <button
@@ -515,7 +655,105 @@ export function HostsVaultView() {
             </aside>
           )}
 
-          {/* Inventory Table */}
+          {/* Inventory Table or Grid Cards */}
+          {viewMode === "grid" ? (
+            <div
+              style={{
+                flex: 1,
+                overflowY: "auto",
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fill, minmax(290px, 1fr))",
+                gap: 12,
+                alignContent: "start",
+              }}
+            >
+              {filteredHosts.map((host) => {
+                const eff =
+                  effectiveByHostId.get(host.id) ??
+                  resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
+                const probe = hostProbes[host.id];
+                return (
+                  <div
+                    key={host.id}
+                    className="tvx-row-hover"
+                    onDoubleClick={() => void openHostSession(host)}
+                    style={{
+                      borderRadius: 14,
+                      border: "1px solid var(--tvx-border)",
+                      background: "var(--tvx-surface)",
+                      padding: 14,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <button
+                          type="button"
+                          aria-label={host.pinned ? `Открепить ${host.label}` : `Закрепить ${host.label}`}
+                          onClick={() => void toggleHostPinned(host.id)}
+                          style={{
+                            border: "none",
+                            background: "transparent",
+                            padding: 2,
+                            cursor: "pointer",
+                            color: host.pinned ? "var(--tvx-warning)" : "var(--tvx-muted)",
+                          }}
+                        >
+                          <Star size={14} strokeWidth={1.8} fill={host.pinned ? "currentColor" : "none"} />
+                        </button>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontWeight: 600, fontSize: 14.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {host.label}
+                          </div>
+                          <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "var(--tvx-muted)" }}>
+                            {eff.username}@{host.address}:{host.port}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        style={{
+                          fontSize: 11,
+                          fontWeight: 700,
+                          color: host.environment === "prod" ? "var(--tvx-danger)" : host.environment === "staging" ? "var(--tvx-warning)" : "var(--tvx-muted)",
+                        }}
+                      >
+                        {host.environment.toUpperCase()}
+                      </span>
+                    </div>
+                    {probe && (
+                      <div
+                        style={{
+                          fontFamily: "var(--tvx-mono)",
+                          fontSize: 11,
+                          color: probe.reachable ? "var(--tvx-emerald)" : "var(--tvx-danger)",
+                        }}
+                      >
+                        {probe.reachable ? `● Доступен · ${probe.rttMs ?? 0} мс` : `● Недоступен${probe.error ? ` (${probe.error})` : ""}`}
+                      </div>
+                    )}
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: "auto" }}>
+                      <Button size="sm" variant="filled" onClick={() => void openHostSession(host)}>
+                        Подключиться
+                      </Button>
+                      <Button size="sm" onClick={() => void openHostInSftp(host.id)}>
+                        SFTP
+                      </Button>
+                      <Button size="sm" onClick={() => openHostModal(host.id)}>
+                        Изм.
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
+              {filteredHosts.length === 0 && (
+                <div style={{ gridColumn: "1 / -1", padding: 28, textAlign: "center", color: "var(--tvx-muted)" }}>
+                  По фильтру ничего не найдено.
+                </div>
+              )}
+            </div>
+          ) : (
           <div
             style={{
               flex: 1,
@@ -530,7 +768,7 @@ export function HostsVaultView() {
                 <tr style={{ color: "var(--tvx-muted)", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
                   <th style={{ padding: "12px 16px", fontWeight: 500 }}>Хост</th>
                   <th style={{ padding: "12px 16px", fontWeight: 500 }}>Адрес и маршрут</th>
-                  <th style={{ padding: "12px 16px", fontWeight: 500 }}>Контур / Теги</th>
+                  <th style={{ padding: "12px 16px", fontWeight: 500 }}>Контур / Статус</th>
                   <th style={{ padding: "12px 16px", fontWeight: 500, textAlign: "right" }}>Действия</th>
                 </tr>
               </thead>
@@ -543,14 +781,39 @@ export function HostsVaultView() {
                     eff.inheritedFrom.username && eff.inheritedFrom.username !== "host"
                       ? eff.inheritedFrom.username
                       : undefined;
+                  const probe = hostProbes[host.id];
 
                   return (
-                    <tr key={host.id} style={{ borderBottom: "1px solid var(--tvx-border-soft)" }}>
+                    <tr
+                      key={host.id}
+                      className="tvx-row-hover"
+                      onDoubleClick={() => void openHostSession(host)}
+                      style={{ borderBottom: "1px solid var(--tvx-border-soft)" }}
+                    >
                       <td style={{ padding: "12px 16px" }}>
-                        <div style={{ fontWeight: 600 }}>{host.label}</div>
-                        <div style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>
-                          {host.protocol.toUpperCase()}
-                          {host.groupId && groupsMap.get(host.groupId) ? ` · ${groupsMap.get(host.groupId)?.name}` : ""}
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <button
+                            type="button"
+                            aria-label={host.pinned ? `Открепить ${host.label}` : `Закрепить ${host.label}`}
+                            onClick={() => void toggleHostPinned(host.id)}
+                            style={{
+                              border: "none",
+                              background: "transparent",
+                              padding: 2,
+                              cursor: "pointer",
+                              color: host.pinned ? "var(--tvx-warning)" : "var(--tvx-muted)",
+                              flexShrink: 0,
+                            }}
+                          >
+                            <Star size={14} strokeWidth={1.8} fill={host.pinned ? "currentColor" : "none"} />
+                          </button>
+                          <div>
+                            <div style={{ fontWeight: 600 }}>{host.label}</div>
+                            <div style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>
+                              {host.protocol.toUpperCase()}
+                              {host.groupId && groupsMap.get(host.groupId) ? ` · ${groupsMap.get(host.groupId)?.name}` : ""}
+                            </div>
+                          </div>
                         </div>
                       </td>
                       <td style={{ padding: "12px 16px", fontFamily: "var(--tvx-mono)", fontSize: 12.5 }}>
@@ -577,6 +840,21 @@ export function HostsVaultView() {
                           >
                             {host.environment.toUpperCase()}
                           </span>
+                          {probe && (
+                            <span
+                              style={{
+                                fontFamily: "var(--tvx-mono)",
+                                fontSize: 10.5,
+                                padding: "1px 6px",
+                                borderRadius: 999,
+                                background: "var(--tvx-subtle)",
+                                color: probe.reachable ? "var(--tvx-emerald)" : "var(--tvx-danger)",
+                              }}
+                              title={probe.banner || probe.error}
+                            >
+                              {probe.reachable ? `${probe.rttMs ?? 0} мс` : "Недоступен"}
+                            </span>
+                          )}
                           {host.tags.map((t) => (
                             <span
                               key={t}
@@ -633,6 +911,7 @@ export function HostsVaultView() {
               </tbody>
             </table>
           </div>
+          )}
         </div>
       )}
 

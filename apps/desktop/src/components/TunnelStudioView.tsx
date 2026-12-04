@@ -4,14 +4,32 @@ import type { TunnelDirection } from "@terminvox/core";
 import { useIsMobile } from "../hooks/useIsMobile";
 import { useTerminvoxStore } from "../store/useTerminvoxStore";
 
+function formatTrafficBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 Б";
+  if (bytes < 1024) return `${bytes} Б`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КБ`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} ГБ`;
+}
+
 export function TunnelStudioView() {
   const isMobile = useIsMobile();
   const snapshot = useTerminvoxStore((s) => s.snapshot);
+  const section = useTerminvoxStore((s) => s.section);
   const activeTunnels = useTerminvoxStore((s) => s.activeTunnels);
+  const refreshTunnels = useTerminvoxStore((s) => s.refreshTunnels);
   const addTunnelRule = useTerminvoxStore((s) => s.addTunnelRule);
   const deleteTunnelRule = useTerminvoxStore((s) => s.deleteTunnelRule);
   const toggleTunnel = useTerminvoxStore((s) => s.toggleTunnel);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
+
+  useEffect(() => {
+    if (section !== "tunnels" || activeTunnels.length === 0) return;
+    const timer = window.setInterval(() => {
+      void refreshTunnels();
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [section, activeTunnels.length, refreshTunnels]);
 
   const hosts = useMemo(
     () => snapshot.hosts.filter((h) => !h.deleted && h.protocol === "ssh"),
@@ -164,7 +182,11 @@ export function TunnelStudioView() {
         </Button>
       </div>
 
-      {errorMsg && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{errorMsg}</div>}
+      {errorMsg && (
+        <div role="alert" style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>
+          {errorMsg}
+        </div>
+      )}
 
       {/* Rules Table or Empty State */}
       {rules.length === 0 ? (
@@ -224,7 +246,7 @@ export function TunnelStudioView() {
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                   <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-muted)" }}>
-                    {live ? `${live.activeConnections} conn · ${live.bytesRx + live.bytesTx} Б` : "Остановлен"}
+                    {live ? `${live.activeConnections} conn · ${formatTrafficBytes(live.bytesRx + live.bytesTx)}` : "Остановлен"}
                   </span>
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
                     <Switch
@@ -239,7 +261,12 @@ export function TunnelStudioView() {
                         }
                       }}
                     />
-                    <Button size="sm" destructive onClick={() => void handleDeleteRule(rule.id)}>
+                    <Button
+                      size="sm"
+                      destructive
+                      aria-label={`Удалить туннель ${rule.label}`}
+                      onClick={() => void handleDeleteRule(rule.id)}
+                    >
                       ×
                     </Button>
                   </div>
@@ -282,7 +309,7 @@ export function TunnelStudioView() {
                       {rule.direction !== "dynamic" ? ` ──▶ ${rule.targetHost}:${rule.targetPort}` : " (SOCKS5)"}
                     </td>
                     <td style={{ padding: "12px 16px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)" }}>
-                      {live ? `${live.activeConnections} conn · ${live.bytesRx + live.bytesTx} Б` : "Остановлен"}
+                      {live ? `${live.activeConnections} conn · ${formatTrafficBytes(live.bytesRx + live.bytesTx)}` : "Остановлен"}
                     </td>
                     <td style={{ padding: "12px 16px", textAlign: "right" }}>
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
@@ -298,7 +325,12 @@ export function TunnelStudioView() {
                             }
                           }}
                         />
-                        <Button size="sm" destructive onClick={() => void handleDeleteRule(rule.id)}>
+                        <Button
+                          size="sm"
+                          destructive
+                          aria-label={`Удалить туннель ${rule.label}`}
+                          onClick={() => void handleDeleteRule(rule.id)}
+                        >
                           ×
                         </Button>
                       </div>

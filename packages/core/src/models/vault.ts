@@ -119,6 +119,7 @@ export const HostConfigSchema = z
     agentForwarding: z.boolean().default(false),
     keepAliveSec: z.number().int().min(0).max(3600).default(15),
     serial: SerialConfigSchema.optional(),
+    pinned: z.boolean().optional(),
     lastConnectedAt: z.number().int().nonnegative().optional(),
     updatedAt: z.number().int().nonnegative(),
     hlc: z.string().max(128).default("0:0:local"),

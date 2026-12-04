@@ -4,6 +4,29 @@
 
 ---
 
+## `v2.6.0` — Security Hardening (Round 3), Modular Terminal & SFTP Overhaul, CLI Expansion
+
+### Безопасность, криптография и надежность (`@terminvox/core`, `@terminvox/transport`, `@terminvox/gateway`, Rust)
+- **Криптография и синхронизация (`@terminvox/core` & `useTerminvoxStore`):** привязка контекста AAD `${vaultId}:${recordId}:v2` в облачной синхронизации, проверка all-zero X25519 и `wrapped.version`, детерминированный `canonicalJson()` в CRDT с клампингом HLC и очисткой устаревших tombstones, принудительная очистка секретов при `loginAccount`/`lockVault` и guard записи `persistSnapshot`.
+- **OpenSSH и инъекции:** исправлен многосекционный разбор `Port 22` и добавлена защита от `#`/`!`/`-` опций при импорте/экспорте OpenSSH.
+- **Шлюз (`@terminvox/gateway`):** добавлен TCP-пробник `POST /api/hosts/probe`, партиционированное хранение `syncStore`, чтение крайнего правого `X-Forwarded-For` при `TERMINVOX_TRUST_PROXY=1`, единая обработка `OPTIONS 204`, корректная отдача `HEAD` статики без чтения тела, увеличенный до `24 MiB` JSON-лимит для `/api/sftp/write` (поддержка 15 МБ base64 загрузок), принудительная WS auth-проверка, проверка прав в мультиплеере и токенов `sessionOwners`.
+- **Rust Tauri Core & Транспорт:** проверка `symlink_metadata` без следования по симлинкам, монотонный `NEXT_TEMP_SEQ` для временных файлов, очистка `TERMINVOX_*` переменных окружения при запуске дочернего шелла, улучшенные статусы и переподключение `WsBridgeTransport`.
+
+### Терминал, SFTP, UI и WCAG AA (`@terminvox/desktop`)
+- **Модульный терминал (`components/terminal/`):** `TerminalWorkspace.tsx` декомпозирован на специализированные модули (`xtermHelpers`, `CommandSuggestionPopover`, `CommandSuggestionContainer`, `TerminalPaneToolbar`, `TerminalOverlays`, `SplitTreeRenderer`); управление жизненным циклом WebGL при смене видимости, синхронизация PTY при изменении шрифта, пропуск подсказок на alt-screen и оптимизация перерендеров.
+- **Продуктивность терминала:** поиск со счётчиком совпадений, регистрацией (`Aa`) и RegExp + декорации скроллбара, `copyOnSelect`, `rightClickPaste`, горячие клавиши (`Ctrl+Shift+C/V/Enter/D/E/R/W`, `Ctrl+Tab`), PointerCapture/клавиатурное изменение ширины сплита, VoxAI с контекстом ОС/ошибок/уровнем риска, прогресс-бар и автообновление VoxPulse, модал шпаргалки клавиш `KeyboardShortcutsModal` (`?` / `Ctrl+/`).
+- **Все 63 темы WCAG AA & Палитра:** в `themeEngine.ts` гарантирован контраст WCAG AA для тёмных тем средней яркости (например, `grass`) и светлых тем (например, `silver-aerogel`); `CommandPalette` (`Ctrl+K`) дополнена нечёткой подсветкой, вкладками, глобальными действиями, цветовыми образцами и ARIA-доступностью.
+- **Хосты, SFTP, Сниппеты, Туннели и Настройки:**
+  - `HostsVaultView` / `HostEditorModal`: избранное/закрепление (`pinning`), недавние хосты, TCP-пинг, сетка/список, отображение источника наследования, `keepAliveSec`, `startupSnippetId`.
+  - `DualPaneSftpView` + ленивый `RemoteFileEditorModal`: `CodeMirror 6` через `Compartment`, `Ctrl/Cmd+S`, индикатор несохранённых изменений, мультивыделение, кросс-панельный D&D, предпросмотр изображений/файлов и горячие клавиши (`Backspace`/`F2`/`F7`/`Delete`).
+  - `SnippetsMultiExecView`, `TunnelStudioView`, `KeychainSecurityView`, `SettingsAccountModal`: папки и теги сниппетов, контекст `{{host.*}}`, экспорт отчёта `.md`/`.json`, live-поллинг и форматирование трафика туннелей, зашифрованный экспорт сейфа `.tvx.json` и фильтр тем по категориям.
+
+### CLI (`@terminvox/cli`) и верификация
+- **Новые команды `tvx`:** `probe`, `tunnel stop`, `themes`, `ai`, флаги `--json` и `--version`, безопасное форматирование дат в `audit` и расширенные тесты CLI.
+- **Тесты и E2E:** добавлены модульные тесты `@terminvox/desktop` (`themeAndStore.test.ts` в общем `npm run test`), проверены все тестовые наборы (`core`, `transport`, `gateway`, `desktop`, `cli`, `cargo test`), `npm run unslop` (`0` замечаний), `npm audit --omit=dev --audit-level=high` (`0` уязвимостей) и сквозная проверка Playwright (`1440×900` и `390×844`).
+
+---
+
 ## `v2.5.0` — Round-2 Security Hardening, Deep UI Craft & Hardened Deployment
 
 ### Безопасность и Backend (`@terminvox/gateway`, `@terminvox/cli`, Docker, Rust)

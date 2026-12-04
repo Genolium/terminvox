@@ -65,6 +65,20 @@ export function clampRemoteHlc(hlc: string, nowMs = Date.now()): string {
   return `${phys}:${counter}:${sanitizeNodeId(nodeId)}`;
 }
 
+function canonicalJson(val: unknown): string {
+  if (val === null || typeof val !== "object") return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map(canonicalJson).join(",")}]`;
+  const obj = val as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const pairs: string[] = [];
+  for (const k of keys) {
+    if (obj[k] !== undefined) {
+      pairs.push(`${JSON.stringify(k)}:${canonicalJson(obj[k])}`);
+    }
+  }
+  return `{${pairs.join(",")}}`;
+}
+
 function chooseRecordDeterministic<T extends SyncableRecord>(a: T, b: T): T {
   const cmp = compareHlc(b.hlc, a.hlc);
   if (cmp > 0) return b;
@@ -73,8 +87,8 @@ function chooseRecordDeterministic<T extends SyncableRecord>(a: T, b: T): T {
   const delA = a.deleted ? 1 : 0;
   const delB = b.deleted ? 1 : 0;
   if (delA !== delB) return delB > delA ? b : a;
-  const jsonA = JSON.stringify(a);
-  const jsonB = JSON.stringify(b);
+  const jsonA = canonicalJson(a);
+  const jsonB = canonicalJson(b);
   return jsonB > jsonA ? b : a;
 }
 
@@ -157,8 +171,8 @@ function mergeCustomThemes(local: TerminalTheme[], remote: TerminalTheme[]): Ter
       if (!existing) {
         merged.set(theme.id, theme);
       } else {
-        const aJson = JSON.stringify(existing);
-        const bJson = JSON.stringify(theme);
+        const aJson = canonicalJson(existing);
+        const bJson = canonicalJson(theme);
         merged.set(theme.id, bJson > aJson ? theme : existing);
       }
     }
@@ -172,8 +186,8 @@ function isSecondSnapshotPreferred(first: VaultSnapshot, second: VaultSnapshot):
   if (second.defaultThemeId !== first.defaultThemeId) {
     return second.defaultThemeId > first.defaultThemeId;
   }
-  const h1 = (first.commandHistory ?? []).join("\n");
-  const h2 = (second.commandHistory ?? []).join("\n");
+  const h1 = canonicalJson(first.commandHistory ?? []);
+  const h2 = canonicalJson(second.commandHistory ?? []);
   return h2 > h1;
 }
 

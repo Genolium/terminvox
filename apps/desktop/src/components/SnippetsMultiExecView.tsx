@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { Button, Checkbox, Input, Modal } from "glisse";
+import { useMemo, useRef, useState } from "react";
+import { Button, Checkbox, Input, Modal, SearchField } from "glisse";
 import {
   extractSnippetParams,
   parseSafeJson,
@@ -8,14 +8,17 @@ import {
   type SnippetRecord,
 } from "@terminvox/core";
 import type { MultiExecItemResult } from "@terminvox/transport";
-import { backend, getActiveTabSessionId, useTerminvoxStore } from "../store/useTerminvoxStore";
+import { backend, formatLocalDateStamp, getActiveTabSessionId, useTerminvoxStore } from "../store/useTerminvoxStore";
+import { downloadTextFile } from "../utils/downloadBlob";
 
 export function SnippetsMultiExecView() {
   const snapshot = useTerminvoxStore((s) => s.snapshot);
   const addSnippet = useTerminvoxStore((s) => s.addSnippet);
+  const upsertSnippet = useTerminvoxStore((s) => s.upsertSnippet);
   const deleteSnippet = useTerminvoxStore((s) => s.deleteSnippet);
   const tabs = useTerminvoxStore((s) => s.tabs);
   const activeTabId = useTerminvoxStore((s) => s.activeTabId);
+  const sessions = useTerminvoxStore((s) => s.sessions);
   const sendTerminalInput = useTerminvoxStore((s) => s.sendTerminalInput);
   const setSection = useTerminvoxStore((s) => s.setSection);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
@@ -34,12 +37,51 @@ export function SnippetsMultiExecView() {
   const [multiError, setMultiError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
 
+  const [editingSnippetId, setEditingSnippetId] = useState<string | null>(null);
   const [newName, setNewName] = useState("");
   const [newScript, setNewScript] = useState("");
+  const [newFolder, setNewFolder] = useState("Custom");
+  const [newTags, setNewTags] = useState("");
+  const [snippetQuery, setSnippetQuery] = useState("");
+  const [folderFilter, setFolderFilter] = useState("all");
   const [paramSnippet, setParamSnippet] = useState<SnippetRecord | null>(null);
   const [paramValues, setParamValues] = useState<Record<string, string>>({});
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeSessionId = getActiveTabSessionId(tabs, activeTabId);
+  const activeSession = activeSessionId ? sessions[activeSessionId] : undefined;
+
+  const hostTemplateContext = useMemo((): Record<string, string> => {
+    if (!activeSession) return {};
+    return {
+      "host.label": activeSession.hostConfig?.label ?? activeSession.title ?? "",
+      "host.address": activeSession.hostConfig?.address ?? "",
+      "host.port": String(activeSession.hostConfig?.port ?? 22),
+      "host.username": activeSession.hostConfig?.username ?? "",
+    };
+  }, [activeSession]);
+
+  const folders = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of snippets) {
+      if (s.packageName?.trim()) set.add(s.packageName.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [snippets]);
+
+  const filteredSnippets = useMemo(() => {
+    const q = snippetQuery.trim().toLowerCase();
+    return snippets.filter((s) => {
+      if (folderFilter !== "all" && (s.packageName || "Custom") !== folderFilter) return false;
+      if (!q) return true;
+      return (
+        s.name.toLowerCase().includes(q) ||
+        s.script.toLowerCase().includes(q) ||
+        (s.packageName && s.packageName.toLowerCase().includes(q)) ||
+        s.tags.some((t) => t.toLowerCase().includes(q))
+      );
+    });
+  }, [snippets, folderFilter, snippetQuery]);
   const activeSelectedIds = useMemo(
     () => selectedHostIds.filter((id) => hosts.some((h) => h.id === id)),
     [selectedHostIds, hosts]
@@ -91,7 +133,9 @@ export function SnippetsMultiExecView() {
   };
 
   const launchSnippet = (snip: SnippetRecord) => {
-    const params = extractSnippetParams(snip.script);
+    const params = extractSnippetParams(snip.script).filter(
+      (p) => !Object.prototype.hasOwnProperty.call(hostTemplateContext, p.name)
+    );
     if (params.length > 0) {
       const defaults: Record<string, string> = {};
       for (const p of params) defaults[p.name] = p.defaultValue;
@@ -99,7 +143,7 @@ export function SnippetsMultiExecView() {
       setParamSnippet(snip);
       return;
     }
-    const cmd = renderSnippet(snip.script, {});
+    const cmd = renderSnippet(snip.script, hostTemplateContext);
     if (activeSessionId) {
       sendTerminalInput(activeSessionId, cmd + "\r");
       setSection("shell");
@@ -140,70 +184,64 @@ export function SnippetsMultiExecView() {
                     null,
                     2
                   );
-                  const blob = new Blob([json], { type: "application/json" });
-                  const url = URL.createObjectURL(blob);
-                  const a = document.createElement("a");
-                  a.href = url;
-                  a.download = "terminvox-snippets.json";
-                  a.click();
-                  setTimeout(() => URL.revokeObjectURL(url), 1000);
+                  downloadTextFile("terminvox-snippets.json", json, "application/json");
                 }}
               >
                 Экспорт JSON
               </Button>
             )}
-            <label style={{ display: "inline-flex", alignItems: "center", cursor: "pointer" }}>
-              <input
-                type="file"
-                accept="application/json,.json"
-                style={{ display: "none" }}
-                onChange={async (e) => {
-                  const file = e.target.files?.[0];
-                  const vaultId = snapshot.vaults[0]?.id;
-                  if (!file || !vaultId) return;
-                  setMultiError(null);
-                  try {
-                    const parsed = parseSafeJson<unknown>(await file.text());
-                    if (!Array.isArray(parsed)) throw new Error("Ожидается JSON-массив сниппетов");
-                    for (const item of parsed.slice(0, 100)) {
-                      if (!item || typeof item !== "object") continue;
-                      const obj = item as Record<string, unknown>;
-                      const name = typeof obj.name === "string" ? obj.name.trim() : "";
-                      const script = typeof obj.script === "string" ? obj.script.trim() : "";
-                      if (!name || !script) continue;
-                      await addSnippet({
-                        vaultId,
-                        packageName: typeof obj.packageName === "string" && obj.packageName.trim() ? obj.packageName.trim() : "Imported",
-                        name: name.slice(0, 100),
-                        script: script.slice(0, 4000),
-                        tags: Array.isArray(obj.tags) ? obj.tags.filter((t): t is string => typeof t === "string").slice(0, 10) : [],
-                      });
-                    }
-                  } catch (err) {
-                    setMultiError(err instanceof Error ? err.message : String(err));
-                  } finally {
-                    e.target.value = "";
+            <input
+              ref={importInputRef}
+              type="file"
+              aria-label="Импорт сниппетов JSON"
+              accept="application/json,.json"
+              className="tvx-sr-only"
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                const vaultId = snapshot.vaults[0]?.id;
+                if (!file || !vaultId) return;
+                setMultiError(null);
+                try {
+                  const parsed = parseSafeJson<unknown>(await file.text());
+                  if (!Array.isArray(parsed)) throw new Error("Ожидается JSON-массив сниппетов");
+                  for (const item of parsed.slice(0, 100)) {
+                    if (!item || typeof item !== "object") continue;
+                    const obj = item as Record<string, unknown>;
+                    const name = typeof obj.name === "string" ? obj.name.trim() : "";
+                    const script = typeof obj.script === "string" ? obj.script.trim() : "";
+                    if (!name || !script) continue;
+                    await addSnippet({
+                      vaultId,
+                      packageName: typeof obj.packageName === "string" && obj.packageName.trim() ? obj.packageName.trim() : "Imported",
+                      name: name.slice(0, 100),
+                      script: script.slice(0, 4000),
+                      tags: Array.isArray(obj.tags) ? obj.tags.filter((t): t is string => typeof t === "string").slice(0, 10) : [],
+                    });
                   }
-                }}
-              />
-              <span
-                style={{
-                  fontSize: 12,
-                  padding: "5px 10px",
-                  borderRadius: 999,
-                  border: "1px solid var(--tvx-border)",
-                  background: "var(--tvx-subtle)",
-                  color: "var(--tvx-text)",
-                }}
-              >
-                Импорт JSON
-              </span>
-            </label>
+                } catch (err) {
+                  setMultiError(err instanceof Error ? err.message : String(err));
+                } finally {
+                  e.target.value = "";
+                }
+              }}
+            />
+            <Button size="sm" onClick={() => importInputRef.current?.click()}>
+              Импорт JSON
+            </Button>
           </div>
         </div>
 
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          <div style={{ flex: "1 1 140px", minWidth: 0 }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <div style={{ flex: "1 1 130px", minWidth: 0 }}>
+            <Input
+              aria-label="Папка сниппета"
+              size="sm"
+              value={newFolder}
+              onValueChange={setNewFolder}
+              placeholder="Папка (Custom)"
+            />
+          </div>
+          <div style={{ flex: "1 1 150px", minWidth: 0 }}>
             <Input
               aria-label="Название сниппета"
               size="sm"
@@ -221,6 +259,15 @@ export function SnippetsMultiExecView() {
               placeholder="docker logs --tail {{lines=100}} {{app}}"
             />
           </div>
+          <div style={{ flex: "1 1 130px", minWidth: 0 }}>
+            <Input
+              aria-label="Теги сниппета"
+              size="sm"
+              value={newTags}
+              onValueChange={setNewTags}
+              placeholder="Теги через запятую"
+            />
+          </div>
           <Button
             size="sm"
             variant="filled"
@@ -229,31 +276,86 @@ export function SnippetsMultiExecView() {
               if (!newName.trim() || !newScript.trim() || !vaultId) return;
               setMultiError(null);
               try {
-                await addSnippet({
+                const tags = newTags
+                  .split(",")
+                  .map((t) => t.trim())
+                  .filter(Boolean)
+                  .slice(0, 10);
+                await upsertSnippet({
+                  id: editingSnippetId ?? undefined,
                   vaultId,
-                  packageName: "Custom",
+                  packageName: newFolder.trim() || "Custom",
                   name: newName.trim(),
                   script: newScript.trim(),
-                  tags: [],
+                  tags,
                 });
+                setEditingSnippetId(null);
                 setNewName("");
                 setNewScript("");
+                setNewTags("");
               } catch (err) {
                 setMultiError(err instanceof Error ? err.message : String(err));
               }
             }}
           >
-            Добавить
+            {editingSnippetId ? "Сохранить" : "Добавить"}
           </Button>
+          {editingSnippetId && (
+            <Button
+              size="sm"
+              onClick={() => {
+                setEditingSnippetId(null);
+                setNewName("");
+                setNewScript("");
+                setNewFolder("Custom");
+                setNewTags("");
+              }}
+            >
+              Отмена
+            </Button>
+          )}
         </div>
 
+        {snippets.length > 0 && (
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            <div style={{ flex: "1 1 170px", minWidth: 0 }}>
+              <SearchField
+                aria-label="Поиск сниппетов"
+                size="sm"
+                value={snippetQuery}
+                onValueChange={setSnippetQuery}
+                placeholder="Поиск сниппетов..."
+              />
+            </div>
+            <Button
+              size="sm"
+              variant={folderFilter === "all" ? "filled" : "glass"}
+              onClick={() => setFolderFilter("all")}
+            >
+              Все папки ({snippets.length})
+            </Button>
+            {folders.map((folder) => (
+              <Button
+                key={folder}
+                size="sm"
+                variant={folderFilter === folder ? "filled" : "glass"}
+                onClick={() => setFolderFilter(folder)}
+              >
+                {folder}
+              </Button>
+            ))}
+          </div>
+        )}
+
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {snippets.length === 0 ? (
+          {filteredSnippets.length === 0 ? (
             <div style={{ padding: 20, textAlign: "center", fontSize: 13, color: "var(--tvx-muted)" }}>
-              Сохранённых сниппетов пока нет. Добавьте шаблон команды с параметрами {"{{name=default}}"}.
+              {snippets.length === 0
+                ? 'Сохранённых сниппетов пока нет. Добавьте шаблон команды с параметрами {{name=default}}.'
+                : "По фильтру сниппеты не найдены."}
             </div>
           ) : (
-            snippets.map((snip) => (
+            filteredSnippets.map((snip) => (
               <div
                 key={snip.id}
                 style={{
@@ -269,11 +371,45 @@ export function SnippetsMultiExecView() {
                 }}
               >
                 <div style={{ minWidth: 0, flex: "1 1 180px" }}>
-                  <div style={{ fontSize: 13.5, fontWeight: 600 }}>{snip.name}</div>
-                  <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "var(--tvx-accent)", overflowWrap: "anywhere" }}>{snip.script}</div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 13.5, fontWeight: 600 }}>{snip.name}</span>
+                    {snip.packageName && (
+                      <span
+                        style={{
+                          fontSize: 10.5,
+                          padding: "1px 6px",
+                          borderRadius: 5,
+                          background: "var(--tvx-subtle)",
+                          color: "var(--tvx-muted)",
+                        }}
+                      >
+                        {snip.packageName}
+                      </span>
+                    )}
+                    {snip.tags.map((t) => (
+                      <span key={t} style={{ fontSize: 10.5, color: "var(--tvx-text-secondary)" }}>
+                        #{t}
+                      </span>
+                    ))}
+                  </div>
+                  <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12, color: "var(--tvx-accent)", overflowWrap: "anywhere", marginTop: 2 }}>
+                    {snip.script}
+                  </div>
                 </div>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  <Button size="sm" onClick={() => setMultiCmd(renderSnippet(snip.script, {}))}>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setEditingSnippetId(snip.id);
+                      setNewFolder(snip.packageName || "Custom");
+                      setNewName(snip.name);
+                      setNewScript(snip.script);
+                      setNewTags(snip.tags.join(", "));
+                    }}
+                  >
+                    Изм.
+                  </Button>
+                  <Button size="sm" onClick={() => setMultiCmd(renderSnippet(snip.script, hostTemplateContext))}>
                     В MultiExec
                   </Button>
                   <Button size="sm" variant="filled" onClick={() => launchSnippet(snip)}>
@@ -282,6 +418,7 @@ export function SnippetsMultiExecView() {
                   <Button
                     size="sm"
                     destructive
+                    aria-label={`Удалить сниппет ${snip.name}`}
                     onClick={async () => {
                       setMultiError(null);
                       try {
@@ -344,6 +481,11 @@ export function SnippetsMultiExecView() {
               size="sm"
               value={multiCmd}
               onValueChange={setMultiCmd}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !running && activeSelectedIds.length > 0 && multiCmd.trim()) {
+                  void handleRunMultiExec();
+                }
+              }}
               placeholder="uname -a && uptime"
             />
           </div>
@@ -356,9 +498,46 @@ export function SnippetsMultiExecView() {
           >
             Выполнить ({activeSelectedIds.length})
           </Button>
+          {multiResults.length > 0 && (
+            <>
+              <Button
+                size="sm"
+                onClick={() => {
+                  const md = [
+                    `# Отчёт MultiExec (${formatLocalDateStamp()})`,
+                    `Команда: \`${multiCmd}\``,
+                    "",
+                    ...multiResults.map(
+                      (r) =>
+                        `## ${r.label} (${r.error ? `Error: ${r.error}` : `exit ${r.exitCode}, ${r.durationMs} мс`})\n\`\`\`text\n${r.stdout || r.stderr || r.error || ""}\n\`\`\``
+                    ),
+                  ].join("\n");
+                  downloadTextFile(`multiexec-${formatLocalDateStamp()}.md`, md, "text/markdown");
+                }}
+              >
+                Отчёт .md
+              </Button>
+              <Button
+                size="sm"
+                onClick={() =>
+                  downloadTextFile(
+                    `multiexec-${formatLocalDateStamp()}.json`,
+                    JSON.stringify({ command: multiCmd, generatedAt: new Date().toISOString(), results: multiResults }, null, 2),
+                    "application/json"
+                  )
+                }
+              >
+                Отчёт .json
+              </Button>
+            </>
+          )}
         </div>
 
-        {multiError && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{multiError}</div>}
+        {multiError && (
+          <div role="alert" style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>
+            {multiError}
+          </div>
+        )}
 
         {commandHistory.length > 0 && (
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
@@ -440,7 +619,7 @@ export function SnippetsMultiExecView() {
               variant="filled"
               onClick={() => {
                 if (!paramSnippet) return;
-                const rendered = renderSnippet(paramSnippet.script, paramValues);
+                const rendered = renderSnippet(paramSnippet.script, { ...hostTemplateContext, ...paramValues });
                 setParamSnippet(null);
                 if (activeSessionId) {
                   sendTerminalInput(activeSessionId, rendered + "\r");
@@ -457,7 +636,9 @@ export function SnippetsMultiExecView() {
       >
         {paramSnippet && (
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            {extractSnippetParams(paramSnippet.script).map((p) => (
+            {extractSnippetParams(paramSnippet.script)
+              .filter((p) => !Object.prototype.hasOwnProperty.call(hostTemplateContext, p.name))
+              .map((p) => (
               <div key={p.name} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                 <label htmlFor={`param-${p.name}`} style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
                   {p.name}

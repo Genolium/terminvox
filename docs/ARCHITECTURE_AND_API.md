@@ -1,4 +1,4 @@
-# Архитектура и API Terminvox (`v2.5.0`)
+# Архитектура и API Terminvox (`v2.6.0`)
 
 ## 1. Общая гексагональная архитектура
 
@@ -55,7 +55,7 @@ Booting ──(найден vault.enc.json)────────────�
 ### Авторизация и аудит
 | Метод | Путь | Описание |
 |---|---|---|
-| `GET` / `HEAD` | `/api/health` | Статус шлюза, версия `2.5.0`, платформа, флаг `hostLocalDisabled`, флаг `authRequired`, `Cache-Control: no-store` |
+| `GET` / `HEAD` | `/api/health` | Статус шлюза, версия `2.6.0`, платформа, флаг `hostLocalDisabled`, флаг `authRequired`, `Cache-Control: no-store` |
 | `POST` | `/api/auth/register` | Регистрация (`email`, `password`, `displayName`, `deviceName`) с защитой от дублирующих гонок и rate limit |
 | `POST` | `/api/auth/login` | Вход (`email`, `password` <= 512 символов) + rate limit 10 попыток/мин (`TERMINVOX_TRUST_PROXY=1` учитывает `X-Forwarded-For`) |
 | `GET` | `/api/auth/me` | Текущий профиль и список активных устройств (`DeviceSessionInfo` с `id`, `Bearer`) |
@@ -74,10 +74,11 @@ Booting ──(найден vault.enc.json)────────────�
 ### SSH, SFTP, Туннели, Ключи и Multiplayer
 | Метод | Путь | Описание |
 |---|---|---|
+| `POST` | `/api/hosts/probe` | Пакетный неблокирующий TCP-пробник доступности и RTT указанных хостов/портов |
 | `POST` | `/api/sessions/ssh` | Подключение SSHv2 (ProxyJump до 3 хопов, TOFU/MitM fingerprint check, Legacy KEX) |
 | `POST` | `/api/sessions/local` | Запуск локальной консоли (отключается при `TERMINVOX_DISABLE_HOST_LOCAL=1`) |
 | `DELETE` | `/api/sessions/:id` | Закрытие сессии (проверяет владение `sessionOwners`) |
-| `POST` | `/api/sftp/list`, `read`, `write`, `mkdir`, `delete`, `rename`, `chmod`, `remote-to-remote` | Полный набор операций SFTP (`read` поддерживает `encoding: "utf8" \| "base64"`, валидация путей, лимит 5 МБ, защита от симлинков; на Desktop локальная панель работает через нативный Rust IPC `list_local_fs` / `read_local_file_base64` / `write_local_file_base64`) |
+| `POST` | `/api/sftp/list`, `read`, `write`, `mkdir`, `delete`, `rename`, `chmod`, `remote-to-remote` | Полный набор операций SFTP (`read` поддерживает `encoding: "utf8" \| "base64"`, валидация путей, `write` принимает JSON до `24 MiB` для файлов до `15 МБ`, защита от симлинков; на Desktop локальная панель работает через нативный Rust IPC `list_local_fs` / `read_local_file_base64` / `write_local_file_base64`) |
 | `GET` / `POST` / `DELETE` | `/api/tunnels`, `/api/tunnels/start`, `/api/tunnels/:id` | Проброс портов `-L`, `-R` и RFC 1928 `-D SOCKS5` с изоляцией владельцев (`tunnelOwners`) |
 | `POST` | `/api/keys/generate`, `/api/keys/copy-id` | Генерация `Ed25519`/`RSA`/`ECDSA` (валидация алгоритма) и безопасный `ssh-copy-id` |
 | `POST` | `/api/multiexec` | Параллельный запуск команды на группе серверов |

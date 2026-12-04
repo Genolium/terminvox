@@ -1,12 +1,11 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import { SearchAddon } from "@xterm/addon-search";
+import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { Button, Checkbox, Dialog, Glass, Input, Modal, Select } from "glisse";
-import { FolderOpen, History, X } from "lucide-react";
-import { renderSnippet, TerminalSyntaxHighlighter, TERMINVOX_THEMES, getThemeById } from "@terminvox/core";
+import { Button, Select } from "glisse";
+import { TERMINVOX_THEMES, TerminalSyntaxHighlighter, getThemeById } from "@terminvox/core";
 import type { VoxPulseMetrics } from "@terminvox/transport";
 import { useIsMobile } from "../hooks/useIsMobile";
 import {
@@ -17,284 +16,31 @@ import {
   subscribeSessionData,
   useTerminvoxStore,
   type LiveSession,
-  type SplitNode,
 } from "../store/useTerminvoxStore";
+import { downloadTextFile } from "../utils/downloadBlob";
 import { TouchTerminalBar, applyTouchModifiers } from "./TouchTerminalBar";
+import { CommandSuggestionContainer, type SuggestionController } from "./terminal/CommandSuggestionContainer";
+import { SplitTreeRenderer } from "./terminal/SplitTreeRenderer";
+import {
+  DangerousPasteDialog,
+  InteractiveAuthOverlay,
+  MitmVerificationDialog,
+  ShareSessionModal,
+  TerminalSearchBar,
+  VoxAiDrawer,
+  VoxPulsePanel,
+} from "./terminal/TerminalOverlays";
+import { TerminalPaneToolbar } from "./terminal/TerminalPaneToolbar";
+import {
+  extractTerminalTail,
+  getSearchDecorations,
+  mapThemeToXterm,
+  stripAnsi,
+  type AiSuggestionResult,
+  type SearchMatchState,
+} from "./terminal/xtermHelpers";
 
-const STARTER_COMMANDS = [
-  "docker ps",
-  "docker compose logs -f",
-  "systemctl status ",
-  "journalctl -xeu ",
-  "ss -tulpn",
-  "df -h",
-  "git status",
-  "kubectl get pods -A",
-  "ls -la",
-];
-
-interface CommandSuggestion {
-  cmd: string;
-  source: "history" | "snippet" | "starter";
-  label?: string;
-}
-
-interface SuggestionAnchor {
-  placement: "below" | "above" | "toolbar";
-  top?: number;
-  bottom?: number;
-  left?: number;
-  right?: number;
-  maxWidth: number;
-  maxHeight: number;
-}
-
-const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
-  status,
-  environment,
-  title,
-  routeLabel,
-  latencyMs,
-  cwd,
-  kind,
-  themeId,
-  themeItems,
-  syntaxHighlight,
-  historyOpen,
-  recording,
-  broadcastEnabled,
-  onOpenSftp,
-  onChangeTheme,
-  onToggleSyntaxHighlight,
-  onToggleHistory,
-  onToggleAi,
-  onTogglePulse,
-  onToggleRecording,
-  onExportLog,
-  onClearTerminal,
-  onOpenShare,
-  onSplitVertical,
-  onSplitHorizontal,
-  onToggleBroadcast,
-  onToggleTouchBar,
-  onClosePane,
-}: {
-  status: LiveSession["status"];
-  environment: LiveSession["environment"];
-  title: string;
-  routeLabel: string;
-  latencyMs?: number;
-  cwd?: string;
-  kind: LiveSession["kind"];
-  themeId: string;
-  themeItems: Array<{ value: string; label: string }>;
-  syntaxHighlight: boolean;
-  historyOpen: boolean;
-  recording: boolean;
-  broadcastEnabled: boolean;
-  onOpenSftp: () => void;
-  onChangeTheme: (val: string) => void;
-  onToggleSyntaxHighlight: () => void;
-  onToggleHistory: () => void;
-  onToggleAi: () => void;
-  onTogglePulse: () => void;
-  onToggleRecording: () => void;
-  onExportLog: () => void;
-  onClearTerminal: () => void;
-  onOpenShare: () => void;
-  onSplitVertical: () => void;
-  onSplitHorizontal: () => void;
-  onToggleBroadcast: () => void;
-  onToggleTouchBar: () => void;
-  onClosePane: () => void;
-}) {
-  const isMobile = useIsMobile();
-  const statusColor =
-    status === "connected"
-      ? "var(--tvx-emerald)"
-      : status === "connecting" || status === "awaiting-credentials"
-        ? "var(--tvx-warning)"
-        : "var(--tvx-danger)";
-  return (
-    <div
-      className={isMobile ? "tvx-no-scrollbar" : undefined}
-      style={{
-        height: isMobile ? 40 : undefined,
-        minHeight: 40,
-        padding: isMobile ? "4px 12px" : "5px 12px",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        flexWrap: isMobile ? "nowrap" : "wrap",
-        borderBottom: "1px solid var(--tvx-border-soft)",
-        background: "var(--tvx-toolbar-bg)",
-        fontSize: 12,
-        color: "var(--tvx-muted)",
-        rowGap: 6,
-        columnGap: 8,
-        overflowX: isMobile ? "auto" : "visible",
-        minWidth: 0,
-      }}
-    >
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 7,
-          minWidth: 0,
-          flexShrink: isMobile ? 0 : 1,
-        }}
-      >
-        <span
-          aria-label={`Статус: ${status}`}
-          title={`Статус: ${status}`}
-          style={{
-            width: 8,
-            height: 8,
-            borderRadius: "50%",
-            background: statusColor,
-            flexShrink: 0,
-          }}
-        />
-        {environment === "prod" && (
-          <span style={{ color: "var(--tvx-danger)", fontWeight: 700, fontSize: 11, flexShrink: 0 }}>PROD</span>
-        )}
-        <span style={{ color: "var(--tvx-text)", fontWeight: 600, whiteSpace: "nowrap" }}>{title}</span>
-        {!isMobile && (
-          <span
-            style={{
-              fontFamily: "var(--tvx-mono)",
-              fontSize: 11,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              maxWidth: 165,
-            }}
-            title={routeLabel}
-          >
-            {routeLabel}
-          </span>
-        )}
-        {latencyMs != null && (
-          <span
-            style={{
-              fontFamily: "var(--tvx-mono)",
-              fontSize: 10.5,
-              padding: "1px 6px",
-              borderRadius: 999,
-              background: "var(--tvx-subtle)",
-              color: latencyMs < 120 ? "var(--tvx-emerald)" : latencyMs < 350 ? "var(--tvx-amber)" : "var(--tvx-danger)",
-              fontWeight: 600,
-            }}
-            title="Время отклика (RTT)"
-          >
-            {latencyMs} мс
-          </span>
-        )}
-        {cwd && (
-          <button
-            type="button"
-            onClick={onOpenSftp}
-            title="Открыть текущую директорию в SFTP"
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 4,
-              padding: "2px 8px",
-              borderRadius: 6,
-              border: "1px solid var(--tvx-accent-border)",
-              background: "var(--tvx-accent-soft)",
-              color: "var(--tvx-accent)",
-              fontFamily: "var(--tvx-mono)",
-              fontSize: 11,
-              cursor: "pointer",
-              maxWidth: isMobile ? 140 : 180,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-            }}
-          >
-            <FolderOpen size={11} strokeWidth={1.8} />
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{cwd}</span>
-          </button>
-        )}
-        {broadcastEnabled && (
-          <span style={{ color: "var(--tvx-accent)", fontWeight: 600 }}>Мультиввод</span>
-        )}
-      </div>
-
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 5,
-          flexWrap: isMobile ? "nowrap" : "wrap",
-          flexShrink: isMobile ? 0 : 1,
-        }}
-      >
-        <Select
-          aria-label="Тема панели"
-          size="sm"
-          value={themeId}
-          onValueChange={onChangeTheme}
-          items={themeItems}
-        />
-        <Button
-          size="sm"
-          variant={syntaxHighlight ? "filled" : "glass"}
-          onClick={onToggleSyntaxHighlight}
-          title="Умная подсветка синтаксиса вывода в цвета текущей темы"
-        >
-          Синтаксис
-        </Button>
-        <Button
-          size="sm"
-          variant={historyOpen ? "filled" : "glass"}
-          icon={<History size={12} strokeWidth={1.7} />}
-          onClick={onToggleHistory}
-          title="История и подсказки предыдущих команд"
-        >
-          История
-        </Button>
-        <Button size="sm" onClick={onToggleAi}>
-          VoxAI
-        </Button>
-        {kind === "ssh" && (
-          <Button size="sm" onClick={onTogglePulse}>
-            VoxPulse
-          </Button>
-        )}
-        <Button size="sm" destructive={recording} onClick={onToggleRecording}>
-          {recording ? "Стоп .cast" : "Запись"}
-        </Button>
-        <Button size="sm" onClick={onExportLog} title="Скачать чистый текстовый лог сессии">
-          Лог
-        </Button>
-        <Button size="sm" onClick={onClearTerminal} title="Очистить буфер терминала">
-          Очистить
-        </Button>
-        <Button size="sm" onClick={onOpenShare}>
-          Share
-        </Button>
-        <Button size="sm" onClick={onSplitVertical} title="Вертикальный сплит">
-          Сплит ⫿
-        </Button>
-        <Button size="sm" onClick={onSplitHorizontal} title="Горизонтальный сплит">
-          Сплит ⊟
-        </Button>
-        <Button size="sm" onClick={onToggleBroadcast}>
-          {broadcastEnabled ? "Стоп ввод" : "Мультиввод"}
-        </Button>
-        <Button size="sm" onClick={onToggleTouchBar} title="Сенсорная панель клавиш">
-          Клавиши
-        </Button>
-        <Button size="sm" aria-label="Закрыть панель" onClick={onClosePane}>
-          ×
-        </Button>
-      </div>
-    </div>
-  );
-});
+const DANGEROUS_MULTILINE_RE = /(rm\s+-rf|mkfs|dd\s+if=|sudo\s+rm|shutdown|reboot)/i;
 
 const TerminalPane = memo(function TerminalPane({
   tabId,
@@ -302,12 +48,16 @@ const TerminalPane = memo(function TerminalPane({
   activePaneId,
   session,
   isVisible,
+  isZoomed,
+  onToggleZoom,
 }: {
   tabId: string;
   paneId: string;
   activePaneId: string;
   session: LiveSession;
   isVisible: boolean;
+  isZoomed: boolean;
+  onToggleZoom: () => void;
 }) {
   const paneRef = useRef<HTMLElement | null>(null);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
@@ -317,6 +67,7 @@ const TerminalPane = memo(function TerminalPane({
   const searchRef = useRef<SearchAddon | null>(null);
   const highlighterRef = useRef<TerminalSyntaxHighlighter | null>(null);
   const appliedSyntaxRef = useRef<boolean | null>(null);
+  const suggestionCtrlRef = useRef<SuggestionController | null>(null);
 
   const setActivePane = useTerminvoxStore((s) => s.setActivePane);
   const sendTerminalInput = useTerminvoxStore((s) => s.sendTerminalInput);
@@ -330,9 +81,6 @@ const TerminalPane = memo(function TerminalPane({
   const broadcastEnabled = useTerminvoxStore((s) => s.broadcastEnabled);
   const setSessionTheme = useTerminvoxStore((s) => s.setSessionTheme);
   const customThemes = useTerminvoxStore((s) => s.snapshot.customThemes);
-  const snippets = useTerminvoxStore((s) => s.snapshot.snippets);
-  const commandHistory = useTerminvoxStore((s) => s.commandHistory);
-  const clearCommandHistory = useTerminvoxStore((s) => s.clearCommandHistory);
   const keys = useTerminvoxStore((s) => s.snapshot.keys);
   const openHostSession = useTerminvoxStore((s) => s.openHostSession);
   const voxAiConfig = useTerminvoxStore((s) => s.voxAiConfig);
@@ -346,34 +94,17 @@ const TerminalPane = memo(function TerminalPane({
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
+  const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
+  const [searchRegex, setSearchRegex] = useState(false);
+  const [searchMatch, setSearchMatch] = useState<SearchMatchState | null>(null);
+
   const [aiOpen, setAiOpen] = useState(false);
   const [aiPrompt, setAiPrompt] = useState("");
-  const [aiResult, setAiResult] = useState<{ command: string; explanation: string; risk: string } | null>(null);
+  const [aiResult, setAiResult] = useState<AiSuggestionResult | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
 
-  // Command history & live autosuggestion state
-  const [typedLine, setTypedLine] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [selectedSuggestionIdx, setSelectedSuggestionIdx] = useState(0);
-  const [dismissedPrefix, setDismissedPrefix] = useState<string | null>(null);
-  const [isAltBuffer, setIsAltBuffer] = useState(false);
-
-  const currentLineRef = useRef("");
-  const promptEndColRef = useRef<number | null>(null);
-  const suggestionsRef = useRef<CommandSuggestion[]>([]);
-  const selectedIdxRef = useRef(0);
-  const hasMovedSelectionRef = useRef(false);
-  const historyOpenRef = useRef(false);
-  const popupVisibleRef = useRef(false);
-  const applySuggestionRef = useRef<(cmd: string, executeNow: boolean) => void>(() => {});
-  const [suggestionAnchor, setSuggestionAnchor] = useState<SuggestionAnchor>({
-    placement: "below",
-    top: 46,
-    left: 14,
-    maxWidth: 460,
-    maxHeight: 210,
-  });
 
   const [pulseOpen, setPulseOpen] = useState(false);
   const [pulseData, setPulseData] = useState<VoxPulseMetrics | null>(null);
@@ -383,232 +114,56 @@ const TerminalPane = memo(function TerminalPane({
   const [shareLink, setShareLink] = useState<string | null>(null);
   const [shareError, setShareError] = useState<string | null>(null);
 
-  // Interactive pending credentials state
   const [promptPassword, setPromptPassword] = useState("");
   const [promptKeyId, setPromptKeyId] = useState("");
   const [saveCredentials, setSaveCredentials] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
 
-  // Dangerous multiline paste protection
   const [dangerousPaste, setDangerousPaste] = useState<string | null>(null);
 
-  // Asciinema v2 .cast recording
   const [recording, setRecording] = useState(false);
   const castStartRef = useRef<number>(0);
   const castEventsRef = useRef<Array<[number, "o", string]>>([]);
   const recordingRef = useRef(false);
   recordingRef.current = recording;
 
-  const [isMobileViewport, setIsMobileViewport] = useState(() => window.innerWidth <= 860);
-
-  useEffect(() => {
-    const onResize = () => setIsMobileViewport(window.innerWidth <= 860);
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
-
+  const isMobileViewport = useIsMobile(860);
   const theme = useMemo(() => getThemeById(session.themeId, customThemes), [session.themeId, customThemes]);
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+
   const themeItems = useMemo(
     () => [...TERMINVOX_THEMES, ...customThemes].map((t) => ({ value: t.id, label: t.name })),
     [customThemes]
   );
   const isFocused = activePaneId === paneId;
 
-  const suggestions = useMemo<CommandSuggestion[]>(() => {
-    const q = typedLine.trim();
-    const qLower = q.toLowerCase();
-    const seen = new Set<string>();
-    const prefixMatches: CommandSuggestion[] = [];
-    const subMatches: CommandSuggestion[] = [];
-
-    if (historyOpen && q.length === 0) {
-      for (const cmd of commandHistory) {
-        if (seen.has(cmd)) continue;
-        seen.add(cmd);
-        prefixMatches.push({ cmd, source: "history" });
-        if (prefixMatches.length >= 6) break;
+  const runPasteWithSafety = useCallback(
+    (text: string) => {
+      if (!text) return;
+      if (text.includes("\n") && DANGEROUS_MULTILINE_RE.test(text)) {
+        setDangerousPaste(text);
+        return;
       }
-      return prefixMatches;
+      sendTerminalInput(session.id, text);
+    },
+    [sendTerminalInput, session.id]
+  );
+
+  const handleClipboardPaste = useCallback(async () => {
+    try {
+      const text = await navigator.clipboard?.readText();
+      if (text) runPasteWithSafety(text);
+    } catch {
+      // Clipboard read permission denied in headless/unfocused context
     }
+  }, [runPasteWithSafety]);
 
-    if (q.length === 0) return [];
+  const handleClipboardPasteRef = useRef(handleClipboardPaste);
+  handleClipboardPasteRef.current = handleClipboardPaste;
 
-    for (const cmd of commandHistory) {
-      if (seen.has(cmd)) continue;
-      if (cmd.startsWith(typedLine) || cmd.toLowerCase().startsWith(qLower)) {
-        seen.add(cmd);
-        prefixMatches.push({ cmd, source: "history" });
-      } else if (cmd.toLowerCase().includes(qLower)) {
-        seen.add(cmd);
-        subMatches.push({ cmd, source: "history" });
-      }
-    }
-
-    for (const snip of snippets) {
-      if (snip.deleted) continue;
-      const rendered = renderSnippet(snip.script, {}).trim();
-      if (!rendered || seen.has(rendered)) continue;
-      if (rendered.toLowerCase().startsWith(qLower)) {
-        seen.add(rendered);
-        prefixMatches.push({ cmd: rendered, source: "snippet", label: snip.name });
-      } else if (rendered.toLowerCase().includes(qLower) || snip.name.toLowerCase().includes(qLower)) {
-        seen.add(rendered);
-        subMatches.push({ cmd: rendered, source: "snippet", label: snip.name });
-      }
-    }
-
-    if (q.length >= 2 && prefixMatches.length + subMatches.length < 6) {
-      for (const starter of STARTER_COMMANDS) {
-        if (seen.has(starter)) continue;
-        if (starter.toLowerCase().startsWith(qLower)) {
-          seen.add(starter);
-          subMatches.push({ cmd: starter, source: "starter" });
-        }
-      }
-    }
-
-    const combined = [...prefixMatches, ...subMatches].slice(0, historyOpen ? 6 : 5);
-    if (!historyOpen && combined.length === 1 && combined[0].cmd === typedLine) {
-      return [];
-    }
-    return combined;
-  }, [commandHistory, snippets, typedLine, historyOpen]);
-
-  const showSuggestionPopup =
-    isFocused &&
-    suggestions.length > 0 &&
-    !aiOpen &&
-    !searchOpen &&
-    (historyOpen || (!isAltBuffer && typedLine.trim().length > 0 && dismissedPrefix !== typedLine));
-
-  const recomputeAnchor = useCallback(() => {
-    const paneEl = paneRef.current;
-    const hostEl = containerRef.current;
-    const term = termRef.current;
-    if (!paneEl || !hostEl || !term) return;
-
-    const paneRect = paneEl.getBoundingClientRect();
-    const hostRect = hostEl.getBoundingClientRect();
-    if (paneRect.width === 0 || paneRect.height === 0) return;
-
-    if (historyOpenRef.current && currentLineRef.current.trim().length === 0) {
-      setSuggestionAnchor({
-        placement: "toolbar",
-        top: 46,
-        right: 14,
-        maxWidth: Math.round(Math.min(480, Math.max(240, paneRect.width - 28))),
-        maxHeight: 260,
-      });
-      return;
-    }
-
-    const screenEl = (hostEl.querySelector(".xterm-screen") as HTMLElement | null) ?? hostEl;
-    const screenRect = screenEl.getBoundingClientRect();
-    const rows = Math.max(term.rows, 1);
-    const cols = Math.max(term.cols, 1);
-    const cellH = screenRect.height / rows;
-    const cellW = screenRect.width / cols;
-
-    const buf = term.buffer.active;
-    const visibleCursorY = Math.max(0, Math.min(rows - 1, buf.cursorY + (buf.baseY - buf.viewportY)));
-    let startBufRow = buf.cursorY;
-    while (startBufRow > 0 && buf.getLine(buf.baseY + startBufRow)?.isWrapped) {
-      startBufRow--;
-    }
-    const wrappedSpan = buf.cursorY - startBufRow;
-    const visibleStartRow = Math.max(0, visibleCursorY - wrappedSpan);
-
-    const inputTopPx = (screenRect.top - paneRect.top) + visibleStartRow * cellH;
-    const inputBottomPx = (screenRect.top - paneRect.top) + (visibleCursorY + 1) * cellH;
-
-    const topLimit = Math.max(44, hostRect.top - paneRect.top + 4);
-    const bottomLimit = hostRect.bottom - paneRect.top - 4;
-    const gap = 8;
-
-    const spaceBelow = bottomLimit - (inputBottomPx + gap);
-    const spaceAbove = inputTopPx - gap - topLimit;
-
-    const anchorCol =
-      wrappedSpan === 0
-        ? (promptEndColRef.current ?? Math.max(0, buf.cursorX - currentLineRef.current.length))
-        : 0;
-    const rawLeft = (screenRect.left - paneRect.left) + anchorCol * cellW;
-    const left = Math.round(Math.max(12, Math.min(rawLeft, Math.max(12, paneRect.width - 300))));
-    const maxWidth = Math.round(Math.min(480, Math.max(220, paneRect.width - left - 12)));
-
-    const count = suggestionsRef.current.length;
-    const desiredHeight = Math.min(34 + count * 32, 165);
-    if (spaceBelow >= desiredHeight || spaceBelow >= spaceAbove) {
-      setSuggestionAnchor({
-        placement: "below",
-        top: Math.round(inputBottomPx + gap),
-        left,
-        maxWidth,
-        maxHeight: Math.max(92, Math.floor(spaceBelow)),
-      });
-    } else {
-      setSuggestionAnchor({
-        placement: "above",
-        bottom: Math.round(paneRect.height - inputTopPx + gap),
-        left,
-        maxWidth,
-        maxHeight: Math.max(92, Math.floor(spaceAbove)),
-      });
-    }
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!showSuggestionPopup || !isVisible) return;
-    recomputeAnchor();
-  }, [
-    showSuggestionPopup,
-    isVisible,
-    typedLine,
-    historyOpen,
-    suggestions.length,
-    isMobileViewport,
-    touchBarForced,
-    terminalFontSize,
-    recomputeAnchor,
-  ]);
-
-  const applySuggestion = (cmd: string, executeNow: boolean) => {
-    const cur = currentLineRef.current;
-    const suffix = executeNow ? "\r" : "";
-    if (cmd.startsWith(cur)) {
-      sendTerminalInput(session.id, cmd.slice(cur.length) + suffix);
-    } else {
-      sendTerminalInput(session.id, "\x15" + cmd + suffix);
-    }
-
-    if (executeNow) {
-      useTerminvoxStore.getState().recordCommand(cmd);
-      currentLineRef.current = "";
-      promptEndColRef.current = null;
-      setTypedLine("");
-      setHistoryOpen(false);
-      setDismissedPrefix(null);
-    } else {
-      if (promptEndColRef.current === null && termRef.current) {
-        promptEndColRef.current = Math.max(0, termRef.current.buffer.active.cursorX - cur.length);
-      }
-      currentLineRef.current = cmd;
-      setTypedLine(cmd);
-      setDismissedPrefix(null);
-    }
-    selectedIdxRef.current = 0;
-    setSelectedSuggestionIdx(0);
-    hasMovedSelectionRef.current = false;
-    termRef.current?.focus();
-  };
-
-  suggestionsRef.current = suggestions;
-  selectedIdxRef.current = Math.min(selectedSuggestionIdx, Math.max(suggestions.length - 1, 0));
-  historyOpenRef.current = historyOpen;
-  popupVisibleRef.current = showSuggestionPopup;
-  applySuggestionRef.current = applySuggestion;
-
+  // Mount & manage xterm instance for session lifecycle
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -619,30 +174,9 @@ const TerminalPane = memo(function TerminalPane({
       fontSize: terminalFontSize,
       lineHeight: 1.5,
       scrollback: 20000,
+      overviewRulerWidth: 8,
       allowProposedApi: true,
-      theme: {
-        background: theme.background,
-        foreground: theme.foreground,
-        cursor: theme.cursor,
-        cursorAccent: theme.cursorAccent,
-        selectionBackground: theme.selectionBackground,
-        black: theme.black,
-        red: theme.red,
-        green: theme.green,
-        yellow: theme.yellow,
-        blue: theme.blue,
-        magenta: theme.magenta,
-        cyan: theme.cyan,
-        white: theme.white,
-        brightBlack: theme.brightBlack,
-        brightRed: theme.brightRed,
-        brightGreen: theme.brightGreen,
-        brightYellow: theme.brightYellow,
-        brightBlue: theme.brightBlue,
-        brightMagenta: theme.brightMagenta,
-        brightCyan: theme.brightCyan,
-        brightWhite: theme.brightWhite,
-      },
+      theme: mapThemeToXterm(theme),
     });
 
     const fit = new FitAddon();
@@ -654,26 +188,13 @@ const TerminalPane = memo(function TerminalPane({
           window.open(parsed.toString(), "_blank", "noopener,noreferrer");
         }
       } catch {
-        // Block invalid or unsafe URI schemes (javascript:, file:, etc.)
+        // Ignore malformed or unsafe URIs
       }
     });
     term.loadAddon(fit);
     term.loadAddon(search);
     term.loadAddon(links);
     term.open(el);
-
-    let webglAddon: WebglAddon | null = null;
-    try {
-      webglAddon = new WebglAddon();
-      webglAddon.onContextLoss(() => {
-        webglAddon?.dispose();
-        webglAddon = null;
-      });
-      term.loadAddon(webglAddon);
-    } catch {
-      webglAddon?.dispose();
-      webglAddon = null;
-    }
 
     fit.fit();
     termRef.current = term;
@@ -685,129 +206,85 @@ const TerminalPane = memo(function TerminalPane({
     highlighterRef.current = highlighter;
     appliedSyntaxRef.current = initialSyntax;
 
-    // Replay captured output (banner, initial prompt, prior scrollback across split remounts)
     const existingOutput = getSessionBuffer(session.id);
     if (existingOutput) {
       term.write(highlighter.processChunk(existingOutput, false));
     }
 
+    const searchResultsSub = search.onDidChangeResults((res) => {
+      setSearchMatch(res);
+    });
+
+    const selectionSub = term.onSelectionChange(() => {
+      if (!useTerminvoxStore.getState().copyOnSelect) return;
+      const sel = term.getSelection();
+      if (sel) {
+        void navigator.clipboard?.writeText(sel).catch(() => {});
+      }
+    });
+
     const onDomPaste = (e: ClipboardEvent) => {
       const text = e.clipboardData?.getData("text") || "";
-      if (text.includes("\n") && /(rm\s+-rf|mkfs|dd\s+if=|sudo\s+rm|shutdown|reboot)/i.test(text)) {
+      if (text.includes("\n") && DANGEROUS_MULTILINE_RE.test(text)) {
         e.preventDefault();
         e.stopPropagation();
         setDangerousPaste(text);
       }
     };
+
+    const onContextMenu = (e: MouseEvent) => {
+      if (!useTerminvoxStore.getState().rightClickPaste) return;
+      if (term.hasSelection()) return;
+      e.preventDefault();
+      void handleClipboardPasteRef.current();
+    };
+
     el.addEventListener("paste", onDomPaste, true);
+    el.addEventListener("contextmenu", onContextMenu);
 
     term.attachCustomKeyEventHandler((ev) => {
       if (ev.type !== "keydown") return true;
-      const list = suggestionsRef.current;
-      const visible = popupVisibleRef.current && list.length > 0;
-      if (!visible) return true;
 
-      if (ev.key === "Tab" && !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
-        ev.preventDefault();
-        const item = list[Math.min(selectedIdxRef.current, list.length - 1)];
-        if (item) applySuggestionRef.current(item.cmd, false);
-        return false;
-      }
-      if (ev.key === "ArrowRight" && !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
-        const item = list[Math.min(selectedIdxRef.current, list.length - 1)];
-        if (item && currentLineRef.current.length > 0 && item.cmd.startsWith(currentLineRef.current)) {
+      if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && !ev.altKey) {
+        const lower = ev.key.toLowerCase();
+        if (lower === "c" && term.hasSelection()) {
           ev.preventDefault();
-          applySuggestionRef.current(item.cmd, false);
+          void navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+          return false;
+        }
+        if (lower === "v") {
+          ev.preventDefault();
+          void handleClipboardPasteRef.current();
+          return false;
+        }
+        if (lower === "d" || lower === "e" || lower === "r" || lower === "w" || ev.key === "Enter") {
           return false;
         }
       }
-      if ((ev.key === "ArrowDown" || ev.key === "ArrowUp") && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
-        ev.preventDefault();
-        const nextIdx =
-          ev.key === "ArrowDown"
-            ? (selectedIdxRef.current + 1) % list.length
-            : (selectedIdxRef.current - 1 + list.length) % list.length;
-        selectedIdxRef.current = nextIdx;
-        hasMovedSelectionRef.current = true;
-        setSelectedSuggestionIdx(nextIdx);
-        return false;
+
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey) {
+        const lower = ev.key.toLowerCase();
+        if (lower === "f" || lower === "i") {
+          return false;
+        }
       }
-      if (ev.key === "Enter" && (hasMovedSelectionRef.current || historyOpenRef.current)) {
-        ev.preventDefault();
-        const item = list[Math.min(selectedIdxRef.current, list.length - 1)];
-        if (item) applySuggestionRef.current(item.cmd, historyOpenRef.current);
-        hasMovedSelectionRef.current = false;
-        return false;
-      }
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        setDismissedPrefix(currentLineRef.current);
-        setHistoryOpen(false);
-        return false;
-      }
-      return true;
+
+      return suggestionCtrlRef.current?.handleCustomKey(ev) ?? true;
     });
 
     const dataSub = term.onData((rawData) => {
       const data = applyTouchModifiers(session.id, rawData);
       sendTerminalInput(session.id, data);
-      if (data.startsWith("\x1b")) return;
-
-      let line = currentLineRef.current;
-      let changed = false;
-      for (const ch of data) {
-        if (ch === "\r" || ch === "\n") {
-          const submitted = line.trim();
-          if (submitted && term.buffer.active.type !== "alternate") {
-            useTerminvoxStore.getState().recordCommand(submitted);
-          }
-          line = "";
-          promptEndColRef.current = null;
-          changed = true;
-        } else if (ch === "\x7f" || ch === "\b") {
-          if (line.length > 0) {
-            line = line.slice(0, -1);
-            if (line.length === 0) promptEndColRef.current = null;
-            changed = true;
-          }
-        } else if (ch === "\x15" || ch === "\x03" || ch === "\x04" || ch === "\x0c") {
-          line = "";
-          promptEndColRef.current = null;
-          changed = true;
-        } else if (ch === "\x17") {
-          line = line.replace(/\s*\S+\s*$/, "");
-          if (line.length === 0) promptEndColRef.current = null;
-          changed = true;
-        } else if (ch >= " ") {
-          if (line.length === 0 && promptEndColRef.current === null) {
-            promptEndColRef.current = term.buffer.active.cursorX;
-          }
-          line += ch;
-          changed = true;
-        }
-      }
-      if (changed) {
-        currentLineRef.current = line;
-        hasMovedSelectionRef.current = false;
-        setDismissedPrefix(null);
-        setSelectedSuggestionIdx(0);
-        setTypedLine(line);
-      }
+      suggestionCtrlRef.current?.handleInputData(data, term);
     });
 
     const bufferSub = term.buffer.onBufferChange((buf) => {
-      setIsAltBuffer(buf.type === "alternate");
+      suggestionCtrlRef.current?.handleBufferChange(buf.type === "alternate");
     });
 
-    let anchorRaf: number | null = null;
-    const scheduleAnchorUpdate = () => {
-      if (!popupVisibleRef.current || anchorRaf !== null) return;
-      anchorRaf = requestAnimationFrame(() => {
-        anchorRaf = null;
-        recomputeAnchor();
-      });
-    };
-    const cursorSub = term.onCursorMove(scheduleAnchorUpdate);
+    const cursorSub = term.onCursorMove(() => {
+      suggestionCtrlRef.current?.scheduleAnchor();
+    });
 
     const unsubStream = subscribeSessionData(session.id, (chunk) => {
       term.write(highlighter.processChunk(chunk, term.buffer.active.type === "alternate"));
@@ -827,9 +304,9 @@ const TerminalPane = memo(function TerminalPane({
         try {
           fit.fit();
           backend.resizeTerminal(session.id, term.cols, term.rows);
-          scheduleAnchorUpdate();
+          suggestionCtrlRef.current?.scheduleAnchor();
         } catch {
-          // Ignore transient zero-size layout ticks
+          // Ignore transient layout ticks
         }
       });
     });
@@ -837,18 +314,18 @@ const TerminalPane = memo(function TerminalPane({
 
     return () => {
       if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
-      if (anchorRaf !== null) cancelAnimationFrame(anchorRaf);
       el.removeEventListener("paste", onDomPaste, true);
+      el.removeEventListener("contextmenu", onContextMenu);
       resizeObs.disconnect();
       unsubStream();
       cursorSub.dispose();
       bufferSub.dispose();
       dataSub.dispose();
+      selectionSub.dispose();
+      searchResultsSub.dispose();
       highlighter.reset();
       highlighterRef.current = null;
       appliedSyntaxRef.current = null;
-      webglAddon?.dispose();
-      webglAddon = null;
       termRef.current = null;
       fitRef.current = null;
       searchRef.current = null;
@@ -856,6 +333,32 @@ const TerminalPane = memo(function TerminalPane({
       term.dispose();
     };
   }, [session.id]);
+
+  // Attach WebGL renderer ONLY while the pane is actively visible to avoid exhausting GPU contexts across tabs
+  useEffect(() => {
+    const term = termRef.current;
+    if (!isVisible || !term) return;
+    let addon: WebglAddon | null = null;
+    let disposed = false;
+    try {
+      addon = new WebglAddon();
+      addon.onContextLoss(() => {
+        if (!disposed) {
+          addon?.dispose();
+          addon = null;
+        }
+      });
+      term.loadAddon(addon);
+    } catch {
+      addon?.dispose();
+      addon = null;
+    }
+    return () => {
+      disposed = true;
+      addon?.dispose();
+      addon = null;
+    };
+  }, [isVisible, session.id]);
 
   // Live syntax-highlighting toggle without losing session or scrollback
   useEffect(() => {
@@ -875,7 +378,7 @@ const TerminalPane = memo(function TerminalPane({
     }
   }, [terminalSyntaxHighlight, session.id]);
 
-  // Refit & sync PTY geometry when hidden keep-alive tab/section becomes visible again
+  // Refit & sync PTY geometry when tab becomes visible
   useEffect(() => {
     if (!isVisible || !fitRef.current || !termRef.current || !containerRef.current) return;
     const raf = requestAnimationFrame(() => {
@@ -891,48 +394,89 @@ const TerminalPane = memo(function TerminalPane({
       }
     });
     return () => cancelAnimationFrame(raf);
-  }, [isVisible, session.id]);
+  }, [isVisible, isZoomed, session.id]);
 
-  // Live theme / font / cursor updates without resetting buffer
+  // Live theme / font / cursor updates without resetting buffer + PTY geometry sync
   useEffect(() => {
-    if (!termRef.current) return;
-    termRef.current.options.fontSize = terminalFontSize;
-    termRef.current.options.cursorBlink = cursorBlink;
-    termRef.current.options.theme = {
-      background: theme.background,
-      foreground: theme.foreground,
-      cursor: theme.cursor,
-      cursorAccent: theme.cursorAccent,
-      selectionBackground: theme.selectionBackground,
-      black: theme.black,
-      red: theme.red,
-      green: theme.green,
-      yellow: theme.yellow,
-      blue: theme.blue,
-      magenta: theme.magenta,
-      cyan: theme.cyan,
-      white: theme.white,
-      brightBlack: theme.brightBlack,
-      brightRed: theme.brightRed,
-      brightGreen: theme.brightGreen,
-      brightYellow: theme.brightYellow,
-      brightBlue: theme.brightBlue,
-      brightMagenta: theme.brightMagenta,
-      brightCyan: theme.brightCyan,
-      brightWhite: theme.brightWhite,
-    };
-    fitRef.current?.fit();
-  }, [theme, terminalFontSize, cursorBlink]);
+    const term = termRef.current;
+    if (!term) return;
+    term.options.fontSize = terminalFontSize;
+    term.options.cursorBlink = cursorBlink;
+    term.options.theme = mapThemeToXterm(theme);
+    try {
+      fitRef.current?.fit();
+      backend.resizeTerminal(session.id, term.cols, term.rows);
+    } catch {
+      // Ignore unmounted/zero-size container
+    }
+  }, [theme, terminalFontSize, cursorBlink, session.id]);
 
-  // Pane keyboard shortcuts (Ctrl+F search, Ctrl+I VoxAI, Ctrl++/-/0 zoom)
+  // Search helper executing findNext / findPrevious safely with decorations
+  const executeSearch = useCallback(
+    (termText: string, direction: "next" | "prev", opts?: { caseSensitive?: boolean; regex?: boolean }) => {
+      const addon = searchRef.current;
+      if (!addon) return;
+      if (!termText) {
+        addon.clearDecorations();
+        setSearchMatch(null);
+        return;
+      }
+      const searchOpts: ISearchOptions = {
+        caseSensitive: opts?.caseSensitive ?? searchCaseSensitive,
+        regex: opts?.regex ?? searchRegex,
+        decorations: getSearchDecorations(themeRef.current),
+      };
+      try {
+        if (direction === "prev") {
+          addon.findPrevious(termText, searchOpts);
+        } else {
+          addon.findNext(termText, searchOpts);
+        }
+      } catch {
+        // Invalid regex while user is typing (e.g. trailing '[')
+        setSearchMatch({ resultIndex: -1, resultCount: 0 });
+      }
+    },
+    [searchCaseSensitive, searchRegex]
+  );
+
+  // Focused pane keyboard shortcuts
   useEffect(() => {
     if (!isFocused || !isVisible) return;
     const onKey = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       const lower = e.key.toLowerCase();
+
+      if (e.shiftKey) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          onToggleZoom();
+        } else if (lower === "d") {
+          e.preventDefault();
+          void splitPane(paneId, "vertical");
+        } else if (lower === "e") {
+          e.preventDefault();
+          void splitPane(paneId, "horizontal");
+        } else if (lower === "r") {
+          e.preventDefault();
+          void reconnectSession(paneId);
+        } else if (lower === "w") {
+          e.preventDefault();
+          void closePane(paneId);
+        }
+        return;
+      }
+
       if (lower === "f") {
         e.preventDefault();
-        setSearchOpen((v) => !v);
+        setSearchOpen((v) => {
+          if (v) {
+            searchRef.current?.clearDecorations();
+            setSearchMatch(null);
+            termRef.current?.focus();
+          }
+          return !v;
+        });
       } else if (lower === "i") {
         e.preventDefault();
         setAiOpen((v) => !v);
@@ -949,7 +493,16 @@ const TerminalPane = memo(function TerminalPane({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [isFocused, isVisible, setTerminalFontSize]);
+  }, [
+    closePane,
+    isFocused,
+    isVisible,
+    onToggleZoom,
+    paneId,
+    reconnectSession,
+    setTerminalFontSize,
+    splitPane,
+  ]);
 
   useEffect(() => {
     if (!searchOpen) return;
@@ -959,7 +512,31 @@ const TerminalPane = memo(function TerminalPane({
     return () => cancelAnimationFrame(raf);
   }, [searchOpen]);
 
-  const toggleRecording = () => {
+  const loadPulse = useCallback(async () => {
+    if (session.kind !== "ssh") {
+      setPulseError("VoxPulse доступен для активных SSH-сессий");
+      return;
+    }
+    setPulseError(null);
+    try {
+      const m = await backend.fetchVoxPulse(session.id);
+      setPulseData(m);
+    } catch (err) {
+      setPulseError(err instanceof Error ? err.message : String(err));
+    }
+  }, [session.id, session.kind]);
+
+  // Fetch immediately and auto-refresh every 5s while VoxPulse is open (avoids side effects inside setState updaters)
+  useEffect(() => {
+    if (!pulseOpen || !isVisible) return;
+    void loadPulse();
+    const timer = window.setInterval(() => {
+      void loadPulse();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [pulseOpen, isVisible, loadPulse]);
+
+  const toggleRecording = useCallback(() => {
     if (!recording) {
       castStartRef.current = performance.now();
       castEventsRef.current = [];
@@ -976,41 +553,24 @@ const TerminalPane = memo(function TerminalPane({
         title: session.title,
       });
       const lines = [header, ...castEventsRef.current.map((ev) => JSON.stringify(ev))].join("\n");
-      const blob = new Blob([lines], { type: "application/x-asciicast" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${session.title.replace(/[^a-zA-Z0-9_-]/g, "_")}.cast`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      downloadTextFile(`${session.title.replace(/[^a-zA-Z0-9_-]/g, "_")}.cast`, lines, "application/x-asciicast");
     }
-  };
+  }, [recording, session.title]);
 
-  const loadPulse = async () => {
-    if (session.kind !== "ssh") {
-      setPulseError("VoxPulse доступен для активных SSH-сессий");
-      return;
-    }
-    setPulseError(null);
-    try {
-      const m = await backend.fetchVoxPulse(session.id);
-      setPulseData(m);
-    } catch (err) {
-      setPulseError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleAskAi = async () => {
-    if (!aiPrompt.trim()) return;
+  const runAiRequest = async (promptText: string) => {
+    if (!promptText.trim()) return;
     setAiBusy(true);
     setAiError(null);
     try {
+      const tail = extractTerminalTail(termRef.current, 35);
       const res = await backend.askVoxAi({
         provider: voxAiConfig.provider,
         apiKey: voxAiConfig.apiKey || undefined,
         endpoint: voxAiConfig.endpoint || undefined,
         model: voxAiConfig.model || undefined,
-        prompt: aiPrompt,
+        prompt: promptText,
+        osHint: session.osHint,
+        terminalTail: tail || undefined,
       });
       setAiResult(res);
     } catch (err) {
@@ -1032,36 +592,39 @@ const TerminalPane = memo(function TerminalPane({
 
   const handleOpenSftp = useCallback(() => openLocationInSftp(session.id), [openLocationInSftp, session.id]);
   const handleChangeTheme = useCallback((val: string) => setSessionTheme(session.id, val), [setSessionTheme, session.id]);
+  const handleDecreaseFont = useCallback(
+    () => setTerminalFontSize(useTerminvoxStore.getState().terminalFontSize - 1),
+    [setTerminalFontSize]
+  );
+  const handleIncreaseFont = useCallback(
+    () => setTerminalFontSize(useTerminvoxStore.getState().terminalFontSize + 1),
+    [setTerminalFontSize]
+  );
   const handleToggleSyntaxHighlight = useCallback(
     () => setTerminalSyntaxHighlight(!useTerminvoxStore.getState().terminalSyntaxHighlight),
     [setTerminalSyntaxHighlight]
   );
   const handleToggleHistory = useCallback(() => {
     setHistoryOpen((v) => !v);
-    setSelectedSuggestionIdx(0);
+    suggestionCtrlRef.current?.resetSelection();
     termRef.current?.focus();
   }, []);
-  const handleToggleAi = useCallback(() => setAiOpen((v) => !v), []);
-  const handleTogglePulse = useCallback(() => {
-    setPulseOpen((prev) => {
-      const next = !prev;
-      if (next) void loadPulse();
-      return next;
+  const handleCloseHistory = useCallback(() => setHistoryOpen(false), []);
+  const handleToggleSearch = useCallback(() => {
+    setSearchOpen((v) => {
+      if (v) {
+        searchRef.current?.clearDecorations();
+        setSearchMatch(null);
+        termRef.current?.focus();
+      }
+      return !v;
     });
-  }, [session.id, session.kind]);
-  const handleToggleRecording = useCallback(() => toggleRecording(), [recording, session.id, session.title]);
+  }, []);
+  const handleToggleAi = useCallback(() => setAiOpen((v) => !v), []);
+  const handleTogglePulse = useCallback(() => setPulseOpen((v) => !v), []);
   const handleExportLog = useCallback(() => {
-    const rawBuf = getSessionBuffer(session.id);
-    const cleanText = rawBuf
-      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
-    const blob = new Blob([cleanText], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${session.title.replace(/[^a-zA-Z0-9_-]/g, "_")}.log`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const cleanText = stripAnsi(getSessionBuffer(session.id));
+    downloadTextFile(`${session.title.replace(/[^a-zA-Z0-9_-]/g, "_")}.log`, cleanText);
   }, [session.id, session.title]);
   const handleClearTerminal = useCallback(() => {
     clearSessionScrollback(session.id);
@@ -1072,8 +635,13 @@ const TerminalPane = memo(function TerminalPane({
   const handleOpenShare = useCallback(() => setShareOpen(true), []);
   const handleSplitVertical = useCallback(() => void splitPane(paneId, "vertical"), [splitPane, paneId]);
   const handleSplitHorizontal = useCallback(() => void splitPane(paneId, "horizontal"), [splitPane, paneId]);
-  const handleToggleTouchBar = useCallback(() => setTouchBarForced(!touchBarForced), [setTouchBarForced, touchBarForced]);
+  const handleToggleTouchBar = useCallback(
+    () => setTouchBarForced(!touchBarForced),
+    [setTouchBarForced, touchBarForced]
+  );
   const handleClosePane = useCallback(() => void closePane(paneId), [closePane, paneId]);
+
+  const activeKeys = useMemo(() => keys.filter((k) => !k.deleted), [keys]);
 
   return (
     <section
@@ -1088,12 +656,17 @@ const TerminalPane = memo(function TerminalPane({
         display: "flex",
         flexDirection: "column",
         background: theme.background,
-        borderTop: session.environment === "prod" ? "2px solid var(--tvx-danger)" : "2px solid transparent",
+        borderTop:
+          broadcastEnabled
+            ? "2px solid var(--tvx-warning)"
+            : session.environment === "prod"
+              ? "2px solid var(--tvx-danger)"
+              : "2px solid transparent",
+        boxShadow: broadcastEnabled ? "inset 0 0 0 1px var(--tvx-warning)" : undefined,
         minWidth: 0,
         minHeight: 0,
       }}
     >
-      {/* Pane Toolbar (memoized to prevent keystroke re-renders) */}
       <TerminalPaneToolbar
         status={session.status}
         environment={session.environment}
@@ -1104,17 +677,23 @@ const TerminalPane = memo(function TerminalPane({
         kind={session.kind}
         themeId={session.themeId}
         themeItems={themeItems}
+        fontSize={terminalFontSize}
         syntaxHighlight={terminalSyntaxHighlight}
         historyOpen={historyOpen}
+        searchOpen={searchOpen}
         recording={recording}
         broadcastEnabled={broadcastEnabled}
+        isZoomed={isZoomed}
         onOpenSftp={handleOpenSftp}
         onChangeTheme={handleChangeTheme}
+        onDecreaseFont={handleDecreaseFont}
+        onIncreaseFont={handleIncreaseFont}
         onToggleSyntaxHighlight={handleToggleSyntaxHighlight}
         onToggleHistory={handleToggleHistory}
+        onToggleSearch={handleToggleSearch}
         onToggleAi={handleToggleAi}
         onTogglePulse={handleTogglePulse}
-        onToggleRecording={handleToggleRecording}
+        onToggleRecording={toggleRecording}
         onExportLog={handleExportLog}
         onClearTerminal={handleClearTerminal}
         onOpenShare={handleOpenShare}
@@ -1122,10 +701,10 @@ const TerminalPane = memo(function TerminalPane({
         onSplitHorizontal={handleSplitHorizontal}
         onToggleBroadcast={toggleBroadcast}
         onToggleTouchBar={handleToggleTouchBar}
+        onToggleZoom={onToggleZoom}
         onClosePane={handleClosePane}
       />
 
-      {/* Connecting / Error / Closed Recovery Banners */}
       {session.status === "connecting" && (
         <div
           style={{
@@ -1172,140 +751,69 @@ const TerminalPane = memo(function TerminalPane({
         </div>
       )}
 
-      {/* Optional Ctrl+F Search Bar */}
       {searchOpen && (
-        <div
-          ref={searchBoxRef}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") {
-              e.preventDefault();
-              setSearchOpen(false);
-              termRef.current?.focus();
-            } else if (e.key === "Enter" && searchTerm) {
-              e.preventDefault();
-              if (e.shiftKey) {
-                searchRef.current?.findPrevious(searchTerm);
-              } else {
-                searchRef.current?.findNext(searchTerm);
-              }
-            }
+        <TerminalSearchBar
+          searchBoxRef={searchBoxRef}
+          searchTerm={searchTerm}
+          caseSensitive={searchCaseSensitive}
+          useRegex={searchRegex}
+          matchState={searchMatch}
+          onChangeTerm={(v) => {
+            setSearchTerm(v);
+            executeSearch(v, "next");
           }}
-          style={{
-            padding: "6px 14px",
-            background: "var(--tvx-surface)",
-            borderBottom: "1px solid var(--tvx-border)",
-            display: "flex",
-            gap: 8,
-            alignItems: "center",
+          onToggleCaseSensitive={() => {
+            const next = !searchCaseSensitive;
+            setSearchCaseSensitive(next);
+            if (searchTerm) executeSearch(searchTerm, "next", { caseSensitive: next });
           }}
-        >
-          <Input
-            aria-label="Поиск в терминале"
-            size="sm"
-            value={searchTerm}
-            onValueChange={(v) => {
-              setSearchTerm(v);
-              if (v) searchRef.current?.findNext(v);
-            }}
-            placeholder="Поиск по выводу терминала (Enter / Shift+Enter / Esc)..."
-          />
-          <Button size="sm" onClick={() => searchTerm && searchRef.current?.findPrevious(searchTerm)}>
-            Назад
-          </Button>
-          <Button size="sm" onClick={() => searchTerm && searchRef.current?.findNext(searchTerm)}>
-            Далее
-          </Button>
-          <Button
-            size="sm"
-            onClick={() => {
-              setSearchOpen(false);
-              termRef.current?.focus();
-            }}
-          >
-            Закрыть
-          </Button>
-        </div>
+          onToggleRegex={() => {
+            const next = !searchRegex;
+            setSearchRegex(next);
+            if (searchTerm) executeSearch(searchTerm, "next", { regex: next });
+          }}
+          onFindPrev={() => executeSearch(searchTerm, "prev")}
+          onFindNext={() => executeSearch(searchTerm, "next")}
+          onClose={() => {
+            setSearchOpen(false);
+            searchRef.current?.clearDecorations();
+            setSearchMatch(null);
+            termRef.current?.focus();
+          }}
+        />
       )}
 
-      {/* Interactive Auth Prompt if host had no saved password/key */}
       {session.status === "awaiting-credentials" && session.pendingAuthHost && (
-        <div
-          style={{
-            position: "absolute",
-            inset: isMobileViewport ? 12 : 40,
-            zIndex: 20,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            background: "var(--tvx-overlay)",
-            padding: isMobileViewport ? 10 : 16,
-            overflowY: "auto",
+        <InteractiveAuthOverlay
+          session={session}
+          keys={activeKeys}
+          promptKeyId={promptKeyId}
+          promptPassword={promptPassword}
+          saveCredentials={saveCredentials}
+          authError={authError}
+          authBusy={authBusy}
+          isMobileViewport={isMobileViewport}
+          onChangeKeyId={setPromptKeyId}
+          onChangePassword={setPromptPassword}
+          onChangeSaveCredentials={setSaveCredentials}
+          onCancel={() => void closePane(paneId)}
+          onSubmit={async () => {
+            setAuthBusy(true);
+            setAuthError(null);
+            try {
+              await submitPendingCredentials(paneId, {
+                password: promptPassword || undefined,
+                keyId: promptKeyId || undefined,
+                saveToHost: Boolean(session.hostId) && saveCredentials,
+              });
+              setPromptPassword("");
+            } catch (err) {
+              setAuthError(err instanceof Error ? err.message : String(err));
+            } finally {
+              setAuthBusy(false);
+            }
           }}
-        >
-          <Glass variant="regular" style={{ width: 400, maxWidth: "100%", borderRadius: 18, padding: 20, display: "flex", flexDirection: "column", gap: 12 }}>
-            <div>
-              <h3 style={{ fontSize: 16, fontWeight: 600 }}>Аутентификация: {session.title}</h3>
-              <p style={{ fontSize: 12.5, color: "var(--tvx-muted)", marginTop: 4 }}>
-                Для этого сервера не заданы учётные данные. Введите пароль или выберите SSH-ключ из Keychain.
-              </p>
-            </div>
-            {keys.filter((k) => !k.deleted).length > 0 && (
-              <Select
-                aria-label="SSH-ключ"
-                size="sm"
-                value={promptKeyId}
-                onValueChange={setPromptKeyId}
-                items={[
-                  { value: "", label: "Использовать пароль ниже" },
-                  ...keys.filter((k) => !k.deleted).map((k) => ({ value: k.id, label: k.label })),
-                ]}
-              />
-            )}
-            <Input
-              aria-label="Пароль SSH"
-              type="password"
-              size="sm"
-              value={promptPassword}
-              onValueChange={setPromptPassword}
-              placeholder="Пароль или passphrase..."
-            />
-            {session.hostId && (
-              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--tvx-text-secondary)", cursor: "pointer" }}>
-                <Checkbox checked={saveCredentials} onCheckedChange={setSaveCredentials} />
-                <span>Сохранить в зашифрованном сейфе для этого хоста</span>
-              </label>
-            )}
-            {authError && <div style={{ fontSize: 12, color: "var(--tvx-danger)" }}>{authError}</div>}
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <Button size="sm" onClick={() => void closePane(paneId)}>
-                Отмена
-              </Button>
-              <Button
-                size="sm"
-                variant="filled"
-                loading={authBusy}
-                onClick={async () => {
-                  setAuthBusy(true);
-                  setAuthError(null);
-                  try {
-                    await submitPendingCredentials(paneId, {
-                      password: promptPassword || undefined,
-                      keyId: promptKeyId || undefined,
-                      saveToHost: Boolean(session.hostId) && saveCredentials,
-                    });
-                    setPromptPassword("");
-                  } catch (err) {
-                    setAuthError(err instanceof Error ? err.message : String(err));
-                  } finally {
-                    setAuthBusy(false);
-                  }
-                }}
-              >
-                Войти
-              </Button>
-            </div>
-          </Glass>
-        </div>
+        />
       )}
 
       {/* Real xterm.js Canvas */}
@@ -1315,473 +823,122 @@ const TerminalPane = memo(function TerminalPane({
         style={{ flex: 1, minHeight: 0, width: "100%", overflow: "hidden", contain: "layout style" }}
       />
 
-      {/* Live Command History & Autosuggestions Popover */}
-      {showSuggestionPopup && (
-        <div
-          role="listbox"
-          aria-label="Подсказки команд"
-          data-placement={suggestionAnchor.placement}
-          style={{
-            position: "absolute",
-            ...(suggestionAnchor.top !== undefined ? { top: suggestionAnchor.top } : {}),
-            ...(suggestionAnchor.bottom !== undefined ? { bottom: suggestionAnchor.bottom } : {}),
-            ...(suggestionAnchor.left !== undefined ? { left: suggestionAnchor.left } : {}),
-            ...(suggestionAnchor.right !== undefined ? { right: suggestionAnchor.right } : {}),
-            width: "max-content",
-            minWidth: Math.min(260, suggestionAnchor.maxWidth),
-            maxWidth: suggestionAnchor.maxWidth,
-            maxHeight: suggestionAnchor.maxHeight,
-            overflowY: "auto",
-            zIndex: 22,
-            background: "var(--tvx-surface)",
-            border: "1px solid var(--tvx-border)",
-            borderRadius: 10,
-            padding: 5,
-            boxShadow: "0 12px 32px rgba(0, 0, 0, 0.35)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 2,
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              gap: 10,
-              padding: "2px 6px 4px",
-              fontSize: 11,
-              color: "var(--tvx-muted)",
-            }}
-          >
-            <span>
-              {historyOpen && typedLine.trim().length === 0
-                ? `Недавние команды (${suggestions.length})`
-                : "Подсказки · Tab / → дополнить · ↑↓ выбор · Esc"}
-            </span>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-              {historyOpen && commandHistory.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    clearCommandHistory();
-                    setHistoryOpen(false);
-                  }}
-                  style={{
-                    border: "none",
-                    background: "transparent",
-                    color: "var(--tvx-danger)",
-                    fontSize: 11,
-                    cursor: "pointer",
-                  }}
-                >
-                  Очистить
-                </button>
-              )}
-              <button
-                type="button"
-                aria-label="Скрыть подсказки"
-                title="Скрыть подсказки (Esc)"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  setDismissedPrefix(currentLineRef.current);
-                  setHistoryOpen(false);
-                  termRef.current?.focus();
-                }}
-                style={{
-                  border: "none",
-                  background: "transparent",
-                  color: "var(--tvx-muted)",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  padding: 2,
-                  borderRadius: 4,
-                  cursor: "pointer",
-                }}
-              >
-                <X size={12} strokeWidth={1.8} />
-              </button>
-            </div>
-          </div>
-          {suggestions.map((item, idx) => {
-            const active = idx === Math.min(selectedSuggestionIdx, suggestions.length - 1);
-            return (
-              <div
-                key={`${item.source}-${item.cmd}`}
-                role="option"
-                aria-selected={active}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                  padding: "5px 8px",
-                  borderRadius: 8,
-                  background: active ? "var(--tvx-accent-soft)" : "transparent",
-                  border: active ? "1px solid var(--tvx-accent-border)" : "1px solid transparent",
-                }}
-              >
-                <button
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    applySuggestion(item.cmd, false);
-                  }}
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    border: "none",
-                    background: "transparent",
-                    textAlign: "left",
-                    cursor: "pointer",
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 8,
-                    color: "var(--tvx-text)",
-                    fontFamily: "var(--tvx-mono)",
-                    fontSize: 12,
-                  }}
-                >
-                  <span
-                    style={{
-                      fontFamily: "var(--tvx-sans)",
-                      fontSize: 10.5,
-                      fontWeight: 600,
-                      padding: "1px 6px",
-                      borderRadius: 5,
-                      background: "var(--tvx-subtle)",
-                      color: item.source === "history" ? "var(--tvx-accent)" : "var(--tvx-muted)",
-                      flexShrink: 0,
-                    }}
-                  >
-                    {item.source === "history" ? "История" : item.source === "snippet" ? item.label || "Сниппет" : "Шаблон"}
-                  </span>
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{item.cmd}</span>
-                </button>
-                <button
-                  type="button"
-                  title="Выполнить сразу"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    applySuggestion(item.cmd, true);
-                  }}
-                  style={{
-                    border: "1px solid var(--tvx-border)",
-                    background: "var(--tvx-elevated)",
-                    color: "var(--tvx-text-secondary)",
-                    borderRadius: 6,
-                    padding: "2px 7px",
-                    fontSize: 11,
-                    cursor: "pointer",
-                    flexShrink: 0,
-                  }}
-                >
-                  ↵
-                </button>
-              </div>
-            );
-          })}
-        </div>
-      )}
+      <CommandSuggestionContainer
+        controllerRef={suggestionCtrlRef}
+        sessionId={session.id}
+        paneRef={paneRef}
+        containerRef={containerRef}
+        termRef={termRef}
+        isFocused={isFocused}
+        isVisible={isVisible}
+        blockedByOverlay={aiOpen || searchOpen}
+        historyOpen={historyOpen}
+        isMobileViewport={isMobileViewport}
+        touchBarForced={touchBarForced}
+        terminalFontSize={terminalFontSize}
+        sendTerminalInput={sendTerminalInput}
+        onCloseHistory={handleCloseHistory}
+      />
 
-      {/* Touch Accessory Bar on mobile or forced */}
       {(isMobileViewport || touchBarForced) && isFocused && <TouchTerminalBar sessionId={session.id} />}
 
-      {/* Ctrl+I VoxAI Popover */}
       {aiOpen && (
-        <div style={{ position: "absolute", bottom: 18, left: 18, right: 18, zIndex: 25 }}>
-          <Glass variant="regular" style={{ borderRadius: 16, padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-              <div style={{ flex: 1 }}>
-                <Input
-                  aria-label="Запрос к VoxAI"
-                  size="sm"
-                  value={aiPrompt}
-                  onValueChange={setAiPrompt}
-                  placeholder="Опишите задачу (например: найди процессы на порту 8080)..."
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void handleAskAi();
-                  }}
-                />
-              </div>
-              <Button size="sm" variant="filled" loading={aiBusy} onClick={() => void handleAskAi()}>
-                Сгенерировать
-              </Button>
-              <Button size="sm" onClick={() => setAiOpen(false)}>
-                Скрыть
-              </Button>
-            </div>
-            {aiError && <div style={{ fontSize: 12, color: "var(--tvx-danger)" }}>{aiError}</div>}
-            {aiResult && (
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  padding: "8px 12px",
-                  borderRadius: 10,
-                  background: "var(--tvx-surface)",
-                  border: "1px solid var(--tvx-border)",
-                  gap: 12,
-                }}
-              >
-                <div>
-                  <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 12.5, color: "var(--tvx-emerald)" }}>
-                    {aiResult.command}
-                  </div>
-                  <div style={{ fontSize: 12, color: "var(--tvx-muted)", marginTop: 2 }}>{aiResult.explanation}</div>
-                </div>
-                <Button
-                  size="sm"
-                  variant="filled"
-                  onClick={() => {
-                    sendTerminalInput(session.id, aiResult.command);
-                    setAiOpen(false);
-                  }}
-                >
-                  Вставить
-                </Button>
-              </div>
-            )}
-          </Glass>
-        </div>
-      )}
-
-      {/* On-Demand VoxPulse Telemetry Slide-over */}
-      {pulseOpen && (
-        <div style={{ position: "absolute", top: 48, right: 14, width: 300, zIndex: 25 }}>
-          <Glass variant="regular" style={{ borderRadius: 16, padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ fontWeight: 600, fontSize: 13.5 }}>VoxPulse Телеметрия</span>
-              <Button size="sm" onClick={() => void loadPulse()}>
-                Обновить
-              </Button>
-            </div>
-            {pulseError && <div style={{ fontSize: 12, color: "var(--tvx-danger)" }}>{pulseError}</div>}
-            {pulseData && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: 12.5 }}>
-                <div style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span style={{ color: "var(--tvx-muted)" }}>Загрузка CPU</span>
-                  <span style={{ fontFamily: "var(--tvx-mono)" }}>{pulseData.cpuPercent}%</span>
-                </div>
-                <div style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span style={{ color: "var(--tvx-muted)" }}>ОЗУ (RAM)</span>
-                  <span style={{ fontFamily: "var(--tvx-mono)" }}>
-                    {pulseData.memUsedMb} / {pulseData.memTotalMb} МБ
-                  </span>
-                </div>
-                <div style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span style={{ color: "var(--tvx-muted)" }}>Диск ({pulseData.diskMount})</span>
-                  <span style={{ fontFamily: "var(--tvx-mono)" }}>{pulseData.diskUsedPercent}%</span>
-                </div>
-                <div style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Uptime: {pulseData.uptimeText}</div>
-                {pulseData.containers.length > 0 && (
-                  <div style={{ borderTop: "1px solid var(--tvx-border)", paddingTop: 8 }}>
-                    <div style={{ fontWeight: 600, marginBottom: 4 }}>Docker ({pulseData.containers.length})</div>
-                    {pulseData.containers.map((c) => (
-                      <div key={c.name} style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-text-secondary)" }}>
-                        {c.name} — {c.status}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </Glass>
-        </div>
-      )}
-
-      {/* MitM / Unknown Host Key Verification Dialog */}
-      {session.pendingMitmCheck && (
-        <Dialog
-          open
-          dismissible={false}
-          title={
-            session.pendingMitmCheck.isMismatch
-              ? "Внимание: ключ удалённого сервера изменился (MitM)"
-              : "Подтвердите отпечаток нового SSH-сервера"
-          }
-          description={`Сервер ${session.pendingMitmCheck.host.address} предъявил отпечаток ${session.pendingMitmCheck.fingerprintSha256}. Доверять этому ключу и сохранить в Known Hosts?`}
-          actions={
-            <>
-              <Button onClick={() => void closePane(paneId)}>Отключиться</Button>
-              <Button
-                variant="filled"
-                destructive={session.pendingMitmCheck.isMismatch}
-                onClick={() => {
-                  const host = session.pendingMitmCheck!.host;
-                  void openHostSession(host, { trustCurrentKey: true, targetPaneId: paneId });
-                }}
-              >
-                Доверять и подключиться
-              </Button>
-            </>
-          }
-        />
-      )}
-
-      {/* Dangerous Multiline Paste Safety Dialog */}
-      {dangerousPaste && (
-        <Dialog
-          open
-          onOpenChange={(o) => {
-            if (!o) setDangerousPaste(null);
+        <VoxAiDrawer
+          aiPrompt={aiPrompt}
+          aiBusy={aiBusy}
+          aiError={aiError}
+          aiResult={aiResult}
+          osHint={session.osHint}
+          onChangePrompt={setAiPrompt}
+          onSubmitPrompt={() => void runAiRequest(aiPrompt)}
+          onExplainError={() => {
+            const p = "Проанализируй последнюю ошибку в выводе терминала и предложи исправляющую команду";
+            setAiPrompt(p);
+            void runAiRequest(p);
           }}
-          title="Внимание: потенциально опасная многострочная вставка"
-          description={`Буфер содержит команды удаления/перезагрузки в несколько строк:\n${dangerousPaste.slice(0, 140)}`}
-          actions={
-            <>
-              <Button onClick={() => setDangerousPaste(null)}>Отменить вставку</Button>
-              <Button
-                variant="filled"
-                destructive
-                onClick={() => {
-                  sendTerminalInput(session.id, dangerousPaste);
-                  setDangerousPaste(null);
-                }}
-              >
-                Всё равно вставить
-              </Button>
-            </>
-          }
+          onInsertCommand={(cmd) => {
+            sendTerminalInput(session.id, cmd);
+            setAiOpen(false);
+            termRef.current?.focus();
+          }}
+          onClose={() => {
+            setAiOpen(false);
+            termRef.current?.focus();
+          }}
         />
       )}
 
-      {/* Multiplayer E2EE Share Modal */}
-      <Modal
+      {pulseOpen && (
+        <VoxPulsePanel
+          pulseData={pulseData}
+          pulseError={pulseError}
+          onRefresh={() => void loadPulse()}
+          onClose={() => setPulseOpen(false)}
+        />
+      )}
+
+      {session.pendingMitmCheck && (
+        <MitmVerificationDialog
+          check={session.pendingMitmCheck}
+          onReject={() => void closePane(paneId)}
+          onTrust={() => {
+            const host = session.pendingMitmCheck!.host;
+            void openHostSession(host, { trustCurrentKey: true, targetPaneId: paneId });
+          }}
+        />
+      )}
+
+      {dangerousPaste && (
+        <DangerousPasteDialog
+          text={dangerousPaste}
+          onCancel={() => setDangerousPaste(null)}
+          onConfirm={() => {
+            sendTerminalInput(session.id, dangerousPaste);
+            setDangerousPaste(null);
+          }}
+        />
+      )}
+
+      <ShareSessionModal
         open={shareOpen}
+        shareLink={shareLink}
+        shareError={shareError}
         onOpenChange={setShareOpen}
-        title="Совместная сессия (Multiplayer)"
-        size="sm"
-        footer={<Button onClick={() => setShareOpen(false)}>Закрыть</Button>}
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <p style={{ fontSize: 13, color: "var(--tvx-muted)" }}>
-            Поделитесь живым потоком терминала с коллегой в реальном времени.
-          </p>
-          <div style={{ display: "flex", gap: 8 }}>
-            <Button onClick={() => void handleCreateShare("read-only")}>Ссылка (Только чтение)</Button>
-            <Button variant="filled" onClick={() => void handleCreateShare("read-write")}>
-              Ссылка (Co-Pilot ввод)
-            </Button>
-          </div>
-          {shareError && <div style={{ fontSize: 12, color: "var(--tvx-danger)" }}>{shareError}</div>}
-          {shareLink && <Input aria-label="Ссылка на комнату" value={shareLink} readOnly />}
-        </div>
-      </Modal>
+        onCreateShare={(mode) => void handleCreateShare(mode)}
+      />
     </section>
   );
 });
 
-function SplitLeafRenderer({
+function SplitLeafPane({
   tabId,
   paneId,
   activePaneId,
   sessionId,
   isVisible,
+  isZoomed,
+  onToggleZoom,
 }: {
   tabId: string;
   paneId: string;
   activePaneId: string;
   sessionId: string;
   isVisible: boolean;
+  isZoomed: boolean;
+  onToggleZoom: () => void;
 }) {
   const session = useTerminvoxStore((s) => s.sessions[sessionId]);
   if (!session) return null;
-  return <TerminalPane tabId={tabId} paneId={paneId} activePaneId={activePaneId} session={session} isVisible={isVisible} />;
-}
-
-function SplitTreeRenderer({
-  tabId,
-  activePaneId,
-  node,
-  isVisible,
-}: {
-  tabId: string;
-  activePaneId: string;
-  node: SplitNode;
-  isVisible: boolean;
-}) {
-  const updateSplitRatio = useTerminvoxStore((s) => s.updateSplitRatio);
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const dragCleanupRef = useRef<(() => void) | null>(null);
-
-  useEffect(() => {
-    return () => {
-      dragCleanupRef.current?.();
-      dragCleanupRef.current = null;
-    };
-  }, []);
-
-  if (node.kind === "leaf") {
-    return (
-      <SplitLeafRenderer
-        tabId={tabId}
-        paneId={node.paneId}
-        activePaneId={activePaneId}
-        sessionId={node.sessionId}
-        isVisible={isVisible}
-      />
-    );
-  }
-
-  const startResize = (e: React.MouseEvent) => {
-    e.preventDefault();
-    dragCleanupRef.current?.();
-    const box = containerRef.current;
-    if (!box) return;
-    const rect = box.getBoundingClientRect();
-    const onMove = (mv: MouseEvent) => {
-      const ratio =
-        node.direction === "vertical"
-          ? (mv.clientX - rect.left) / Math.max(rect.width, 1)
-          : (mv.clientY - rect.top) / Math.max(rect.height, 1);
-      updateSplitRatio(tabId, node.id, ratio);
-    };
-    const cleanup = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", cleanup);
-      dragCleanupRef.current = null;
-    };
-    dragCleanupRef.current = cleanup;
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", cleanup);
-  };
-
-  const isVertical = node.direction === "vertical";
-
   return (
-    <div
-      ref={containerRef}
-      style={{
-        flex: 1,
-        display: "flex",
-        flexDirection: isVertical ? "row" : "column",
-        minWidth: 0,
-        minHeight: 0,
-        height: "100%",
-      }}
-    >
-      <div style={{ flex: node.ratio, display: "flex", minWidth: 0, minHeight: 0 }}>
-        <SplitTreeRenderer tabId={tabId} activePaneId={activePaneId} node={node.first} isVisible={isVisible} />
-      </div>
-      <div
-        role="separator"
-        aria-orientation={isVertical ? "vertical" : "horizontal"}
-        onMouseDown={startResize}
-        style={{
-          width: isVertical ? 4 : "100%",
-          height: isVertical ? "100%" : 4,
-          background: "var(--tvx-border)",
-          cursor: isVertical ? "col-resize" : "row-resize",
-          flexShrink: 0,
-        }}
-      />
-      <div style={{ flex: 1 - node.ratio, display: "flex", minWidth: 0, minHeight: 0 }}>
-        <SplitTreeRenderer tabId={tabId} activePaneId={activePaneId} node={node.second} isVisible={isVisible} />
-      </div>
-    </div>
+    <TerminalPane
+      tabId={tabId}
+      paneId={paneId}
+      activePaneId={activePaneId}
+      session={session}
+      isVisible={isVisible}
+      isZoomed={isZoomed}
+      onToggleZoom={onToggleZoom}
+    />
   );
 }
 
@@ -1798,6 +955,22 @@ export function TerminalWorkspace() {
   const saveWorkspacePreset = useTerminvoxStore((s) => s.saveWorkspacePreset);
 
   const [newShellChoice, setNewShellChoice] = useState<"auto" | "pwsh" | "cmd" | "wsl" | "bash" | "zsh">("auto");
+  const [zoomedByTab, setZoomedByTab] = useState<Record<string, string | null>>({});
+
+  // Ctrl+Tab / Ctrl+Shift+Tab switches workspace tabs when shell view is active
+  useEffect(() => {
+    if (section !== "shell" || tabs.length < 2) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!e.ctrlKey || e.key !== "Tab") return;
+      e.preventDefault();
+      const idx = Math.max(0, tabs.findIndex((t) => t.id === activeTabId));
+      const nextIdx = e.shiftKey ? (idx - 1 + tabs.length) % tabs.length : (idx + 1) % tabs.length;
+      setActiveTab(tabs[nextIdx].id);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [activeTabId, section, setActiveTab, tabs]);
+
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
 
   if (tabs.length === 0 || !activeTab) {
@@ -1857,7 +1030,6 @@ export function TerminalWorkspace() {
         flexDirection: "column",
       }}
     >
-      {/* Workspace Tab Strip */}
       <div
         style={{
           minHeight: 36,
@@ -1928,22 +1100,24 @@ export function TerminalWorkspace() {
           </Button>
         </div>
 
-        {leafCount > 1 && (
-          <Button
-            size="sm"
-            onClick={() => {
-              void saveWorkspacePreset(activeTab.title);
-            }}
-          >
+        {leafCount > 1 && !isMobile && (
+          <Button size="sm" style={{ whiteSpace: "nowrap", flexShrink: 0 }} onClick={() => void saveWorkspacePreset(activeTab.title)}>
             Сохранить Workspace
           </Button>
         )}
       </div>
 
-      {/* Keep-Alive Tab Canvases (switching tabs preserves live xterm buffers & state) */}
+      {/* Keep-Alive Tab Canvases */}
       <div style={{ flex: 1, minHeight: 0, position: "relative" }}>
         {tabs.map((tab) => {
           const isTabActive = tab.id === activeTab.id;
+          const tabLeaves = collectLeafPanes(tab.root);
+          const candidateZoomId = zoomedByTab[tab.id] ?? null;
+          const zoomedPaneId =
+            candidateZoomId && tabLeaves.length > 1 && tabLeaves.some((l) => l.paneId === candidateZoomId)
+              ? candidateZoomId
+              : null;
+
           return (
             <div
               key={tab.id}
@@ -1960,6 +1134,23 @@ export function TerminalWorkspace() {
                 activePaneId={tab.activePaneId}
                 node={tab.root}
                 isVisible={section === "shell" && isTabActive}
+                zoomedPaneId={zoomedPaneId}
+                renderPane={({ tabId: tId, paneId: pId, activePaneId: actId, sessionId, isVisible: vis, isZoomed }) => (
+                  <SplitLeafPane
+                    tabId={tId}
+                    paneId={pId}
+                    activePaneId={actId}
+                    sessionId={sessionId}
+                    isVisible={vis}
+                    isZoomed={isZoomed}
+                    onToggleZoom={() =>
+                      setZoomedByTab((prev) => ({
+                        ...prev,
+                        [tId]: prev[tId] === pId ? null : pId,
+                      }))
+                    }
+                  />
+                )}
               />
             </div>
           );

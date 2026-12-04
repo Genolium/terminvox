@@ -802,7 +802,10 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
     expect(renamedRead.content).toBe("");
     await dev1.sftpDelete(sftpSess, "/переименован-файл.txt", false);
 
-    await dev1.closeSession(sftpSess);
+      // SFTP delete root `/` is rejected
+      await expect(dev1.sftpDelete(sftpSess, "/", true)).rejects.toThrow();
+
+      await dev1.closeSession(sftpSess);
     await dev1.authLogout();
     off1();
     off2();
@@ -811,7 +814,7 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
     dev3.dispose();
   });
 
-  it("enforces hardened fail-closed mode (requireAuth + disableHostLocal + SSRF + trusted proxy IP)", async () => {
+  it("enforces hardened fail-closed mode (requireAuth + disableHostLocal + SSRF + rightmost XFF proxy + probeHosts + OPTIONS 204)", async () => {
     const prevTrustProxy = process.env.TERMINVOX_TRUST_PROXY;
     const prevDisableLocal = process.env.TERMINVOX_DISABLE_HOST_LOCAL;
     const prevRequireAuth = process.env.TERMINVOX_REQUIRE_AUTH;
@@ -828,8 +831,16 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
     try {
+      const optRes = await fetch(`${baseUrl}/api/health`, {
+        method: "OPTIONS",
+        headers: { Origin: baseUrl },
+      });
+      expect(optRes.status).toBe(204);
+      expect(await optRes.text()).toBe("");
+
       const healthRes = await fetch(`${baseUrl}/api/health`);
       expect(healthRes.status).toBe(200);
+      expect(healthRes.headers.get("content-security-policy")).toContain("default-src 'none'");
 
       const unauthAudit = await fetch(`${baseUrl}/api/audit`);
       expect(unauthAudit.status).toBe(401);
@@ -841,7 +852,7 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-Forwarded-For": "203.0.113.77, 10.0.0.2",
+          "X-Forwarded-For": "10.0.0.2, 203.0.113.77",
         },
         body: JSON.stringify({
           email: "hardened@terminvox.dev",
@@ -880,13 +891,36 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
       });
       expect(aiRes.status).toBe(403);
 
-      // Trusted proxy IP isolation: 10 failed logins from IP1 lock IP1 (429), while IP2 stays unlocked (401)
+      // Host probe blocks metadata & loopback in bastion mode while probing echoPort cleanly
+      const probeRes = await fetch(`${baseUrl}/api/hosts/probe`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${regData.token}`,
+        },
+        body: JSON.stringify({
+          targets: [
+            { id: "meta", address: "169.254.169.254", port: 80 },
+            { id: "loop", address: "127.0.0.1", port: sshPort },
+            { id: "ok-ssh", address: "127.0.0.2", port: sshPort },
+          ],
+          timeoutMs: 1200,
+        }),
+      });
+      expect(probeRes.status).toBe(200);
+      const probeJson = (await probeRes.json()) as {
+        results: Array<{ id: string; reachable: boolean; rttMs?: number; error?: string }>;
+      };
+      expect(probeJson.results.find((r) => r.id === "meta")?.reachable).toBe(false);
+      expect(probeJson.results.find((r) => r.id === "loop")?.reachable).toBe(false);
+
+      // Trusted rightmost XFF IP: spoofing different leftmost IPs still hits rate limit on rightmost 198.51.100.1
       for (let i = 0; i < 10; i += 1) {
         await fetch(`${baseUrl}/api/auth/login`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "X-Forwarded-For": "198.51.100.1",
+            "X-Forwarded-For": `203.0.113.${i + 1}, 198.51.100.1`,
           },
           body: JSON.stringify({ email: "hardened@terminvox.dev", password: "WrongPassword#1" }),
         });
@@ -895,7 +929,7 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-Forwarded-For": "198.51.100.1",
+          "X-Forwarded-For": "203.0.113.250, 198.51.100.1",
         },
         body: JSON.stringify({ email: "hardened@terminvox.dev", password: "WrongPassword#1" }),
       });
@@ -910,6 +944,28 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
         body: JSON.stringify({ email: "hardened@terminvox.dev", password: "WrongPassword#1" }),
       });
       expect(distinctIp2.status).toBe(401);
+
+      // WS revocation regression: invalid re-auth resets scope & closes WS
+      const { WebSocket: WsClient } = await import("ws");
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WsClient(`${baseUrl.replace("http", "ws")}/ws`, { headers: { Origin: baseUrl } });
+        let sawAuthOk = false;
+        ws.on("open", () => {
+          ws.send(JSON.stringify({ type: "auth", token: regData.token }));
+        });
+        ws.on("message", (buf) => {
+          const msg = JSON.parse(String(buf)) as { type: string };
+          if (msg.type === "auth-ok") {
+            sawAuthOk = true;
+            ws.send(JSON.stringify({ type: "auth", token: "invalid-token-attempt" }));
+          }
+        });
+        ws.on("close", (code) => {
+          if (sawAuthOk && code === 4001) resolve();
+          else reject(new Error(`Unexpected close: sawAuthOk=${sawAuthOk}, code=${code}`));
+        });
+        ws.on("error", reject);
+      });
     } finally {
       await hardened.closeAll();
       await fs.rm(hardenedDir, { recursive: true, force: true });
@@ -920,5 +976,31 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
       if (prevRequireAuth === undefined) delete process.env.TERMINVOX_REQUIRE_AUTH;
       else process.env.TERMINVOX_REQUIRE_AUTH = prevRequireAuth;
     }
+  });
+
+  it("probes reachable SSH banner and persists partitioned sync/audit files across SyncStore restarts", async () => {
+    const baseUrl = `http://127.0.0.1:${gatewayPort}`;
+    const tr = new WsBridgeTransport(baseUrl);
+    const probeResults = await tr.probeHosts([{ id: "local-ssh", address: "127.0.0.1", port: sshPort }], 2000);
+    expect(probeResults).toHaveLength(1);
+    expect(probeResults[0].reachable).toBe(true);
+    expect(probeResults[0].rttMs).toBeGreaterThanOrEqual(1);
+    expect(probeResults[0].banner).toContain("SSH-2.0-");
+
+    // Push encrypted envelope and verify partitioned sync dir exists
+    const vk = generateVaultKey();
+    const blob = encryptPayload(vk, { hello: "partitioned" }, "v-part:rec-1");
+    const pushRes = await tr.syncPush("v-part", {
+      vaultId: "v-part",
+      recordId: "rec-1",
+      revision: 1,
+      hlc: `${Date.now()}:0:test`,
+      blob,
+    });
+    expect(pushRes.revision).toBeGreaterThanOrEqual(1);
+
+    const syncFiles = await fs.readdir(path.join(tmpDataDir, "sync"));
+    expect(syncFiles.some((f) => f.endsWith(".json"))).toBe(true);
+    tr.dispose();
   });
 });

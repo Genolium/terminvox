@@ -8,8 +8,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
-import { parseSafeJson, type SyncEnvelope } from "@terminvox/core";
+import { parseSafeJson, SyncEnvelopeSchema, type SyncEnvelope } from "@terminvox/core";
 import type {
+  HostProbeResult,
+  HostProbeTarget,
   LocalShellRequest,
   SshConnectRequest,
   StoredVaultPayload,
@@ -126,20 +128,27 @@ function stripAuditControls(raw: unknown): string {
 
 function resolveClientIp(req: http.IncomingMessage): string {
   const peer = req.socket.remoteAddress || "local";
-  const fromLocalProxy = peer === "127.0.0.1" || peer === "::1" || peer === "::ffff:127.0.0.1";
-  const trustProxy = fromLocalProxy || process.env.TERMINVOX_TRUST_PROXY === "1";
+  const trustProxy = process.env.TERMINVOX_TRUST_PROXY === "1";
   if (trustProxy) {
     const realIp = req.headers["x-real-ip"];
     if (typeof realIp === "string" && realIp.trim()) return realIp.trim();
     const xff = req.headers["x-forwarded-for"];
     if (typeof xff === "string" && xff.trim()) {
-      return xff.split(",")[0].trim() || peer;
+      // Rightmost non-empty entry is appended by the trusted proxy; leftmost is client-spoofable
+      const parts = xff.split(",").map((p) => p.trim()).filter(Boolean);
+      if (parts.length > 0) return parts[parts.length - 1];
     }
   }
   return peer;
 }
 
-function securityHeaders(req: http.IncomingMessage, origin?: string, requestHost?: string): Record<string, string> {
+function securityHeaders(
+  req: http.IncomingMessage,
+  origin?: string,
+  requestHost?: string,
+  isApiResponse = false
+): Record<string, string> {
+  const trustProxy = process.env.TERMINVOX_TRUST_PROXY === "1";
   const h: Record<string, string> = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
@@ -149,7 +158,11 @@ function securityHeaders(req: http.IncomingMessage, origin?: string, requestHost
     "Access-Control-Allow-Headers": "Content-Type, Authorization",
     Vary: "Origin",
   };
-  if (req.headers["x-forwarded-proto"] === "https") {
+  if (isApiResponse) {
+    h["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'";
+    h["Cross-Origin-Resource-Policy"] = "same-site";
+  }
+  if (trustProxy && req.headers["x-forwarded-proto"] === "https") {
     h["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains";
   }
   if (origin && isAllowedOrigin(origin, requestHost)) {
@@ -163,7 +176,7 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown, or
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
-    ...securityHeaders(res.req, origin, reqHost),
+    ...securityHeaders(res.req, origin, reqHost, true),
   });
   if (res.req?.method === "HEAD") {
     res.end();
@@ -253,7 +266,9 @@ async function assertValidEndpointUrl(rawUrl: string, disableHostLocal = false):
       }
     } catch (err) {
       if (err instanceof HttpError) throw err;
-      // Ignore DNS failures when offline and let fetch fail cleanly if reached
+      if (blockPrivate) {
+        throw new HttpError(403, "Unable to verify resolved AI endpoint IP in hardened mode");
+      }
     }
   }
 
@@ -272,10 +287,42 @@ export async function createGatewayServer(dataDir?: string) {
   const clients = new Map<WebSocket, string>();
   const wsTokenHashes = new Map<WebSocket, string>();
   const wsAlive = new Map<WebSocket, boolean>();
+  const wsAuthFailures = new WeakMap<WebSocket, number>();
   const roomSubscribers = new Map<string, Set<WebSocket>>();
-  const sessionOwners = new Map<string, string>();
+  const sessionOwners = new Map<string, { scope: string; token: symbol }>();
   const tunnelOwners = new Map<string, string>();
   const routeRateBuckets = new Map<string, { count: number; resetAt: number }>();
+  const MAX_SESSIONS_PER_SCOPE = 32;
+  const MAX_TUNNELS_PER_SCOPE = 32;
+
+  const countOwnedSessions = (owner: string): number => {
+    let count = 0;
+    for (const entry of sessionOwners.values()) {
+      if (entry.scope === owner) count += 1;
+    }
+    return count;
+  };
+
+  const disconnectWebSocketsByHashes = (revokedHashes: Set<string>, reason: string): void => {
+    if (revokedHashes.size === 0) return;
+    for (const [ws, tHash] of wsTokenHashes.entries()) {
+      if (!revokedHashes.has(tHash)) continue;
+      wsTokenHashes.delete(ws);
+      clients.set(ws, requireAuth ? "__unauthenticated__" : "local");
+      for (const [rid, subs] of roomSubscribers.entries()) {
+        subs.delete(ws);
+        if (subs.size === 0) roomSubscribers.delete(rid);
+      }
+      try {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "auth-error", message: reason }));
+          ws.close(4001, reason);
+        }
+      } catch {
+        // Ignore
+      }
+    }
+  };
 
   const checkRouteRateLimit = (bucketKey: string, maxPerMinute = 30) => {
     const now = Date.now();
@@ -296,15 +343,16 @@ export async function createGatewayServer(dataDir?: string) {
   };
 
   const broadcastEvent = (ev: TerminalServerEvent, explicitScope?: string) => {
-    const raw = JSON.stringify(ev);
     const ownerScope =
-      explicitScope ?? ("sessionId" in ev && ev.sessionId ? sessionOwners.get(ev.sessionId) : undefined);
+      explicitScope ?? ("sessionId" in ev && ev.sessionId ? sessionOwners.get(ev.sessionId)?.scope : undefined);
+    let raw: string | null = null;
 
     if (ownerScope) {
       for (const [ws, wsScope] of clients.entries()) {
         if (ws.readyState !== WebSocket.OPEN) continue;
         if (wsScope !== ownerScope) continue;
         if (ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) continue;
+        if (raw === null) raw = JSON.stringify(ev);
         try {
           ws.send(raw);
         } catch {
@@ -344,9 +392,12 @@ export async function createGatewayServer(dataDir?: string) {
   const sftpManager = new SftpManager(sshManager, broadcastEvent);
   const tunnelManager = new TunnelManager({ bastionMode: disableHostLocal });
 
-  const assertSessionAccess = (sessionId: string, scopeKey: string) => {
+  const assertSessionAccess = (sessionId: string, scopeKey: string, requireExisting = false) => {
     const owner = sessionOwners.get(sessionId);
-    if (owner && owner !== scopeKey) {
+    if (requireExisting && !owner) {
+      throw new HttpError(404, "Активная сессия не найдена");
+    }
+    if (owner && owner.scope !== scopeKey) {
       throw new HttpError(403, "Доступ к чужой сессии запрещён");
     }
   };
@@ -367,7 +418,8 @@ export async function createGatewayServer(dataDir?: string) {
     }
 
     if (req.method === "OPTIONS") {
-      sendJson(res, 204, {}, origin);
+      res.writeHead(204, securityHeaders(req, origin, reqHost, true));
+      res.end();
       return;
     }
 
@@ -406,21 +458,28 @@ export async function createGatewayServer(dataDir?: string) {
           isHtml = true;
         }
         try {
-          const data = await fs.readFile(targetFile);
+          const st = await fs.stat(targetFile);
           const ext = path.extname(targetFile);
           const headers: Record<string, string> = {
             "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
+            "Content-Length": String(st.size),
             "Cache-Control": targetFile.includes(`${path.sep}assets${path.sep}`)
               ? "public, max-age=31536000, immutable"
               : "no-cache",
-            ...securityHeaders(req, origin, reqHost),
+            ...securityHeaders(req, origin, reqHost, false),
           };
           if (isHtml) {
             headers["Content-Security-Policy"] =
               "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' http: https: ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
           }
+          if (req.method === "HEAD") {
+            res.writeHead(200, headers);
+            res.end();
+            return;
+          }
+          const data = await fs.readFile(targetFile);
           res.writeHead(200, headers);
-          res.end(req.method === "HEAD" ? undefined : data);
+          res.end(data);
           return;
         } catch {
           sendJson(res, 404, { error: "Static file not found" }, origin);
@@ -434,7 +493,7 @@ export async function createGatewayServer(dataDir?: string) {
           200,
           {
             ok: true,
-            version: "2.5.0",
+            version: "2.6.0",
             platform: process.platform,
             cwd: disableHostLocal ? "/" : os.homedir(),
             hostLocalDisabled: disableHostLocal,
@@ -485,38 +544,6 @@ export async function createGatewayServer(dataDir?: string) {
         );
         return;
       }
-
-      const MAX_SESSIONS_PER_SCOPE = 32;
-      const MAX_TUNNELS_PER_SCOPE = 32;
-
-      const countOwnedSessions = (owner: string): number => {
-        let count = 0;
-        for (const sOwner of sessionOwners.values()) {
-          if (sOwner === owner) count += 1;
-        }
-        return count;
-      };
-
-      const disconnectWebSocketsByHashes = (revokedHashes: Set<string>, reason: string): void => {
-        if (revokedHashes.size === 0) return;
-        for (const [ws, tHash] of wsTokenHashes.entries()) {
-          if (!revokedHashes.has(tHash)) continue;
-          wsTokenHashes.delete(ws);
-          clients.delete(ws);
-          for (const [rid, subs] of roomSubscribers.entries()) {
-            subs.delete(ws);
-            if (subs.size === 0) roomSubscribers.delete(rid);
-          }
-          try {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: "auth-error", message: reason }));
-              ws.close(4001, reason);
-            }
-          } catch {
-            // Ignore
-          }
-        }
-      };
 
       if (req.method === "POST" && pathname === "/api/auth/logout") {
         if (authCtx) {
@@ -606,12 +633,13 @@ export async function createGatewayServer(dataDir?: string) {
         if (!sessionOwners.has(body.sessionId) && countOwnedSessions(scopeKey) >= MAX_SESSIONS_PER_SCOPE) {
           throw new HttpError(429, `Превышен лимит одновременных терминальных сессий (${MAX_SESSIONS_PER_SCOPE})`);
         }
-        sessionOwners.set(body.sessionId, scopeKey);
+        const ownerToken = Symbol(body.sessionId);
+        sessionOwners.set(body.sessionId, { scope: scopeKey, token: ownerToken });
         try {
           const info = await sshManager.openSession(body);
           sendJson(res, 200, info, origin);
         } catch (err) {
-          if (!sshManager.getSession(body.sessionId)) {
+          if (!sshManager.getSession(body.sessionId) && sessionOwners.get(body.sessionId)?.token === ownerToken) {
             sessionOwners.delete(body.sessionId);
           }
           throw err;
@@ -631,12 +659,15 @@ export async function createGatewayServer(dataDir?: string) {
         if (!sessionOwners.has(body.sessionId) && countOwnedSessions(scopeKey) >= MAX_SESSIONS_PER_SCOPE) {
           throw new HttpError(429, `Превышен лимит одновременных терминальных сессий (${MAX_SESSIONS_PER_SCOPE})`);
         }
-        sessionOwners.set(body.sessionId, scopeKey);
+        const ownerToken = Symbol(body.sessionId);
+        sessionOwners.set(body.sessionId, { scope: scopeKey, token: ownerToken });
         try {
           const info = localManager.openSession(body);
           sendJson(res, 200, info, origin);
         } catch (err) {
-          sessionOwners.delete(body.sessionId);
+          if (sessionOwners.get(body.sessionId)?.token === ownerToken) {
+            sessionOwners.delete(body.sessionId);
+          }
           throw err;
         }
         return;
@@ -645,13 +676,18 @@ export async function createGatewayServer(dataDir?: string) {
       if (req.method === "DELETE" && pathname.startsWith("/api/sessions/")) {
         const id = safeDecodeParam(pathname.slice("/api/sessions/".length));
         assertSessionAccess(id, scopeKey);
+        const closingEntry = sessionOwners.get(id);
         const hadSsh = sshManager.close(id);
         localManager.close(id);
         sftpManager.invalidateSession(id);
-        if (hadSsh) {
-          // Allow asynchronous finalize() trailing flush/exit event to target the owner before deleting ownership
-          setTimeout(() => sessionOwners.delete(id), 1500).unref();
-        } else {
+        if (hadSsh && closingEntry) {
+          // Only remove ownership if a new session with the same ID hasn't been created since
+          setTimeout(() => {
+            if (sessionOwners.get(id)?.token === closingEntry.token) {
+              sessionOwners.delete(id);
+            }
+          }, 1500).unref();
+        } else if (closingEntry) {
           sessionOwners.delete(id);
         }
         sendJson(res, 200, { closed: true }, origin);
@@ -677,7 +713,7 @@ export async function createGatewayServer(dataDir?: string) {
           content: string;
           useSudo?: boolean;
           encoding?: "utf8" | "base64";
-        }>(req, 10 * 1024 * 1024);
+        }>(req, 24 * 1024 * 1024);
         assertSessionAccess(b.sessionId, scopeKey);
         await sftpManager.writeRemoteFile(b.sessionId, b.path, b.content, Boolean(b.useSudo), b.encoding ?? "utf8");
         sendJson(res, 200, { ok: true }, origin);
@@ -862,11 +898,12 @@ export async function createGatewayServer(dataDir?: string) {
 
       if (req.method === "POST" && /^\/api\/sync\/([^/]+)\/push$/.test(pathname)) {
         const vaultId = safeDecodeParam(pathname.split("/")[3]);
-        const env = await readJsonBody<SyncEnvelope>(req, 10 * 1024 * 1024);
-        if (!env || typeof env.recordId !== "string" || !env.blob || typeof env.blob !== "object") {
+        const rawEnv = await readJsonBody<SyncEnvelope>(req, 10 * 1024 * 1024);
+        const validated = SyncEnvelopeSchema.safeParse(rawEnv);
+        if (!validated.success) {
           throw new HttpError(400, "Некорректный конверт синхронизации");
         }
-        const revision = await syncStore.pushEnvelope(vaultId, env, scopeKey);
+        const revision = await syncStore.pushEnvelope(vaultId, validated.data, scopeKey);
         broadcastEvent({ type: "sync-update", vaultId, revision }, scopeKey);
         sendJson(res, 200, { revision }, origin);
         return;
@@ -905,6 +942,21 @@ export async function createGatewayServer(dataDir?: string) {
         }
         const result = await resolveVoxAi(b, disableHostLocal);
         sendJson(res, 200, result, origin);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/hosts/probe") {
+        checkRouteRateLimit(`probe:${scopeKey}:${clientIp}`, 30);
+        const b = await readJsonBody<{ targets: HostProbeTarget[]; timeoutMs?: number }>(req);
+        if (!b || !Array.isArray(b.targets) || b.targets.length === 0) {
+          throw new HttpError(400, "Укажите список целей для проверки");
+        }
+        const safeTimeout = Math.max(500, Math.min(5000, Math.round(Number(b.timeoutMs) || 3000)));
+        const slice = b.targets.slice(0, 25);
+        const results = await Promise.all(
+          slice.map((t) => probeSingleHost(t, safeTimeout, disableHostLocal))
+        );
+        sendJson(res, 200, { results }, origin);
         return;
       }
 
@@ -1008,11 +1060,20 @@ export async function createGatewayServer(dataDir?: string) {
           const verified = authManager.authenticate(msg.token);
           if (!verified) {
             wsTokenHashes.delete(ws);
+            clients.set(ws, requireAuth ? "__unauthenticated__" : "local");
+            for (const [rid, subs] of roomSubscribers.entries()) {
+              subs.delete(ws);
+              if (subs.size === 0) roomSubscribers.delete(rid);
+            }
+            const fails = (wsAuthFailures.get(ws) ?? 0) + 1;
+            wsAuthFailures.set(ws, fails);
             if (ws.readyState === WebSocket.OPEN) {
               ws.send(JSON.stringify({ type: "auth-error", message: "Invalid or expired session token" }));
+              ws.close(fails >= 5 ? 4008 : 4001, fails >= 5 ? "Too many auth failures" : "Invalid session token");
             }
             return;
           }
+          wsAuthFailures.set(ws, 0);
           clients.set(ws, verified.user.id);
           wsTokenHashes.set(ws, sha256Hex(verified.token));
           if (ws.readyState === WebSocket.OPEN) {
@@ -1021,18 +1082,20 @@ export async function createGatewayServer(dataDir?: string) {
         } else if (msg.type === "stdin") {
           const wsScope = clients.get(ws) ?? "__unauthenticated__";
           if (requireAuth && wsScope === "__unauthenticated__") return;
-          const owner = sessionOwners.get(msg.sessionId);
-          if (owner && owner !== wsScope) return;
+          const entry = sessionOwners.get(msg.sessionId);
+          if (!entry || entry.scope !== wsScope) return;
           if (!sshManager.write(msg.sessionId, msg.data)) {
             localManager.write(msg.sessionId, msg.data);
           }
         } else if (msg.type === "resize") {
           const wsScope = clients.get(ws) ?? "__unauthenticated__";
           if (requireAuth && wsScope === "__unauthenticated__") return;
-          const owner = sessionOwners.get(msg.sessionId);
-          if (owner && owner !== wsScope) return;
+          const entry = sessionOwners.get(msg.sessionId);
+          if (!entry || entry.scope !== wsScope) return;
           sshManager.resize(msg.sessionId, msg.cols, msg.rows);
         } else if (msg.type === "multiplayer-join") {
+          const wsScope = clients.get(ws) ?? "__unauthenticated__";
+          if (requireAuth && wsScope === "__unauthenticated__") return;
           const room = syncStore.getRoom(msg.roomId);
           if (!room) return;
           const set = roomSubscribers.get(msg.roomId) ?? new Set<WebSocket>();
@@ -1051,11 +1114,15 @@ export async function createGatewayServer(dataDir?: string) {
             }
           }
         } else if (msg.type === "multiplayer-stdin") {
+          const wsScope = clients.get(ws) ?? "__unauthenticated__";
+          if (requireAuth && wsScope === "__unauthenticated__") return;
           const subs = roomSubscribers.get(msg.roomId);
           if (!subs || !subs.has(ws)) return;
           const room = syncStore.getRoom(msg.roomId);
           if (room && room.mode === "read-write") {
-            sshManager.write(room.sessionId, msg.data);
+            if (!sshManager.write(room.sessionId, msg.data)) {
+              localManager.write(room.sessionId, msg.data);
+            }
           }
         }
       } catch {
@@ -1221,6 +1288,110 @@ async function resolveVoxAi(
     explanation: "Укажите API-ключ Gemini/OpenAI или локальный Ollama в настройках VoxAI для генерации произвольных команд.",
     risk: "safe",
   };
+}
+
+async function probeSingleHost(
+  target: HostProbeTarget,
+  timeoutMs: number,
+  disableHostLocal: boolean
+): Promise<HostProbeResult> {
+  const id = typeof target?.id === "string" ? target.id : "";
+  const address = typeof target?.address === "string" ? target.address.trim() : "";
+  const port = Number(target?.port);
+  if (!id || !address || !Number.isInteger(port) || port < 1 || port > 65535) {
+    return { id, reachable: false, error: "Invalid host/port" };
+  }
+
+  const hostClass = classifyIpOrHostname(address, false);
+  if (hostClass === "metadata") {
+    return { id, reachable: false, error: "Forbidden metadata/link-local target" };
+  }
+  if (disableHostLocal && (address.toLowerCase() === "localhost" || address === "127.0.0.1" || address === "::1")) {
+    return { id, reachable: false, error: "Loopback probe disabled on bastion" };
+  }
+
+  let connectHost = address.replace(/^\[|\]$/g, "");
+  if (!net.isIP(connectHost)) {
+    try {
+      const addrs = await dns.lookup(connectHost, { all: true });
+      for (const a of addrs) {
+        const cls = classifyIpOrHostname(a.address, false);
+        if (cls === "metadata") {
+          return { id, reachable: false, error: "Resolved to forbidden metadata IP" };
+        }
+        if (disableHostLocal && (a.address === "127.0.0.1" || a.address === "::1")) {
+          return { id, reachable: false, error: "Resolved to loopback in bastion mode" };
+        }
+      }
+      if (addrs[0]?.address) connectHost = addrs[0].address;
+    } catch (err) {
+      return { id, reachable: false, error: err instanceof Error ? err.message : "DNS resolution failed" };
+    }
+  }
+
+  return await new Promise<HostProbeResult>((resolve) => {
+    const started = performance.now();
+    let settled = false;
+    let banner = "";
+    const socket = net.createConnection({ host: connectHost, port });
+    socket.setTimeout(timeoutMs);
+
+    const finish = (res: HostProbeResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(bannerWaitTimer);
+      try {
+        socket.destroy();
+      } catch {
+        // Ignore
+      }
+      resolve(res);
+    };
+
+    let bannerWaitTimer: ReturnType<typeof setTimeout> | undefined;
+    let connectRttMs = 0;
+
+    socket.once("connect", () => {
+      connectRttMs = Math.max(1, Math.round(performance.now() - started));
+      // Briefly wait up to 250ms for optional SSH-2.0 banner without failing TCP reachability
+      bannerWaitTimer = setTimeout(() => {
+        finish({ id, reachable: true, rttMs: connectRttMs });
+      }, 250);
+    });
+
+    socket.on("data", (chunk: Buffer) => {
+      banner += chunk.toString("utf8");
+      const lineBreak = banner.indexOf("\n");
+      if (lineBreak !== -1 || banner.length >= 160) {
+        const cleanBanner = banner
+          .slice(0, lineBreak === -1 ? 160 : lineBreak)
+          .replace(/[\x00-\x1f\x7f]/g, "")
+          .trim();
+        finish({
+          id,
+          reachable: true,
+          rttMs: connectRttMs || Math.max(1, Math.round(performance.now() - started)),
+          banner: cleanBanner || undefined,
+        });
+      }
+    });
+
+    socket.once("timeout", () => {
+      if (connectRttMs > 0) {
+        finish({ id, reachable: true, rttMs: connectRttMs });
+      } else {
+        finish({ id, reachable: false, error: "Connection timed out" });
+      }
+    });
+
+    socket.once("error", (err) => {
+      if (connectRttMs > 0) {
+        finish({ id, reachable: true, rttMs: connectRttMs });
+      } else {
+        finish({ id, reachable: false, error: err.message });
+      }
+    });
+  });
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;

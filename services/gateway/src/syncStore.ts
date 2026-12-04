@@ -32,46 +32,113 @@ export class SyncStore {
     this.dataDir = dataDir;
   }
 
+  private get vaultsDir(): string {
+    return path.join(this.dataDir, "vaults");
+  }
+
+  private get syncDir(): string {
+    return path.join(this.dataDir, "sync");
+  }
+
+  private get auditsDir(): string {
+    return path.join(this.dataDir, "audits");
+  }
+
+  private safeFileSlug(raw: string): string {
+    const clean = raw.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48) || "default";
+    const digest = crypto.createHash("sha256").update(raw, "utf8").digest("hex").slice(0, 12);
+    return `${clean}_${digest}`;
+  }
+
   private vaultPath(scopeKey = "local"): string {
     const safeScope = scopeKey.replace(/[^a-zA-Z0-9_-]/g, "_");
-    return path.join(this.dataDir, "vaults", `${safeScope}.enc.json`);
+    return path.join(this.vaultsDir, `${safeScope}.enc.json`);
+  }
+
+  private syncLogFilePath(scopeKey: string, vaultId: string): string {
+    return path.join(this.syncDir, `${this.safeFileSlug(`${scopeKey}:${vaultId}`)}.json`);
+  }
+
+  private auditFilePath(scopeKey: string): string {
+    return path.join(this.auditsDir, `${this.safeFileSlug(scopeKey)}.json`);
   }
 
   private get legacyVaultPath(): string {
     return path.join(this.dataDir, "vault.enc.json");
   }
 
-  private get syncPath(): string {
+  private get legacySyncPath(): string {
     return path.join(this.dataDir, "sync-envelopes.json");
   }
 
-  private get auditPath(): string {
+  private get legacyAuditPath(): string {
     return path.join(this.dataDir, "audit-logs.json");
   }
 
   async init(): Promise<void> {
-    await fs.mkdir(path.join(this.dataDir, "vaults"), { recursive: true });
+    await fs.mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+    await Promise.all([
+      fs.mkdir(this.vaultsDir, { recursive: true, mode: 0o700 }),
+      fs.mkdir(this.syncDir, { recursive: true, mode: 0o700 }),
+      fs.mkdir(this.auditsDir, { recursive: true, mode: 0o700 }),
+    ]);
+
+    // Load partitioned per-scope/per-vault sync logs first
     try {
-      const raw = await fs.readFile(this.syncPath, "utf8");
-      const parsed = parseSafeJson<Record<string, SyncEnvelope[]>>(raw);
-      if (parsed && typeof parsed === "object") {
-        for (const [k, v] of Object.entries(parsed)) {
-          if (Array.isArray(v)) this.syncLogs.set(k, v);
+      const syncFiles = await fs.readdir(this.syncDir);
+      for (const file of syncFiles) {
+        if (!file.endsWith(".json")) continue;
+        const fullPath = path.join(this.syncDir, file);
+        const raw = await fs.readFile(fullPath, "utf8");
+        const parsed = parseSafeJson<{ key: string; envelopes: SyncEnvelope[] }>(raw, undefined, 32 * 1024 * 1024);
+        if (parsed && typeof parsed.key === "string" && Array.isArray(parsed.envelopes)) {
+          this.syncLogs.set(parsed.key, parsed.envelopes);
         }
       }
     } catch {
-      // No sync history yet
+      // Directory empty
     }
+
+    // Load legacy monolithic sync-envelopes.json for any un-migrated scopes
     try {
-      const rawAudit = await fs.readFile(this.auditPath, "utf8");
+      const raw = await fs.readFile(this.legacySyncPath, "utf8");
+      const parsed = parseSafeJson<Record<string, SyncEnvelope[]>>(raw, undefined, 32 * 1024 * 1024);
+      if (parsed && typeof parsed === "object") {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (Array.isArray(v) && !this.syncLogs.has(k)) this.syncLogs.set(k, v);
+        }
+      }
+    } catch {
+      // No legacy sync history
+    }
+
+    // Load partitioned per-scope audit logs
+    try {
+      const auditFiles = await fs.readdir(this.auditsDir);
+      for (const file of auditFiles) {
+        if (!file.endsWith(".json")) continue;
+        const fullPath = path.join(this.auditsDir, file);
+        const raw = await fs.readFile(fullPath, "utf8");
+        const parsed = parseSafeJson<{ scopeKey: string; entries: AuditLogEntry[] }>(raw);
+        if (parsed && typeof parsed.scopeKey === "string" && Array.isArray(parsed.entries)) {
+          this.auditLogs.set(parsed.scopeKey, parsed.entries);
+        }
+      }
+    } catch {
+      // Directory empty
+    }
+
+    // Load legacy audit-logs.json for any un-migrated scopes
+    try {
+      const rawAudit = await fs.readFile(this.legacyAuditPath, "utf8");
       const parsedAudit = parseSafeJson<Record<string, AuditLogEntry[]>>(rawAudit);
       if (parsedAudit && typeof parsedAudit === "object") {
         for (const [k, v] of Object.entries(parsedAudit)) {
-          if (Array.isArray(v)) this.auditLogs.set(k, v);
+          if (Array.isArray(v) && !this.auditLogs.has(k)) this.auditLogs.set(k, v);
         }
       }
     } catch {
-      // No audit history yet
+      // No legacy audit history
     }
   }
 
@@ -121,7 +188,7 @@ export class SyncStore {
       list.splice(0, list.length - 500);
     }
     this.syncLogs.set(compositeKey, list);
-    await writeJsonAtomic(this.syncPath, Object.fromEntries(this.syncLogs.entries()));
+    await writeJsonAtomic(this.syncLogFilePath(scopeKey, vaultId), { key: compositeKey, envelopes: list });
     return nextRev;
   }
 
@@ -149,7 +216,7 @@ export class SyncStore {
     };
     const list = [item, ...(this.auditLogs.get(scopeKey) ?? [])].slice(0, 200);
     this.auditLogs.set(scopeKey, list);
-    await writeJsonAtomic(this.auditPath, Object.fromEntries(this.auditLogs.entries()));
+    await writeJsonAtomic(this.auditFilePath(scopeKey), { scopeKey, entries: list });
     return item;
   }
 

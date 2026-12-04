@@ -6,6 +6,8 @@ import type {
   AuthUser,
   DeviceSessionInfo,
   GeneratedKeyPairResult,
+  HostProbeResult,
+  HostProbeTarget,
   LocalShellRequest,
   MultiExecItemResult,
   SftpEntry,
@@ -78,7 +80,7 @@ function isLoopbackHost(host: string): boolean {
   );
 }
 
-function isMixedContentUrl(url: string): boolean {
+export function isMixedContentUrl(url: string): boolean {
   if (isTauriRuntime()) return false;
   if (typeof window === "undefined" || window.location?.protocol !== "https:") return false;
   try {
@@ -288,13 +290,8 @@ export class WsBridgeTransport implements TerminvoxBackend {
         } else {
           this.wsAuthenticated = true;
           this.resolveAuthWaiters(true);
-        }
-        const now = Date.now();
-        while (this.pendingMessages.length > 0 && sock.readyState === WebSocket.OPEN) {
-          const item = this.pendingMessages.shift();
-          if (item && now - item.queuedAt <= PENDING_MSG_TTL_MS) {
-            sock.send(item.raw);
-          }
+          this.flushPendingMessages(sock);
+          this.emitLocalEvent({ type: "ws-status", status: "connected" });
         }
       } catch {
         if (this.ws === sock) this.teardownWs();
@@ -308,6 +305,8 @@ export class WsBridgeTransport implements TerminvoxBackend {
         if (parsed.type === "auth-ok") {
           this.wsAuthenticated = true;
           this.resolveAuthWaiters(true);
+          this.flushPendingMessages(sock);
+          this.emitLocalEvent({ type: "ws-status", status: "connected" });
           return;
         }
         if (parsed.type === "auth-error") {
@@ -315,13 +314,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
           this.resolveAuthWaiters(false);
           return;
         }
-        for (const cb of this.listeners) {
-          try {
-            cb(parsed);
-          } catch {
-            // Isolate failing UI listener from sibling subscribers
-          }
-        }
+        this.emitLocalEvent(parsed);
       } catch {
         // Ignore malformed frame
       }
@@ -329,9 +322,16 @@ export class WsBridgeTransport implements TerminvoxBackend {
 
     sock.addEventListener("error", () => {
       if (this.ws !== sock) return;
-      this.ws = null;
+      // Preserve this.ws until "close" fires so close handler can run scheduleReconnect()
       this.wsAuthenticated = false;
       this.resolveAuthWaiters(false);
+      if (sock.readyState === WebSocket.CLOSED) {
+        this.ws = null;
+        this.emitLocalEvent({ type: "ws-status", status: "disconnected" });
+        if (this.listeners.size > 0 && !this.disposed) {
+          this.scheduleReconnect();
+        }
+      }
     });
 
     sock.addEventListener("close", () => {
@@ -339,12 +339,33 @@ export class WsBridgeTransport implements TerminvoxBackend {
       this.ws = null;
       this.wsAuthenticated = false;
       this.resolveAuthWaiters(false);
+      this.emitLocalEvent({ type: "ws-status", status: "disconnected" });
       if (this.listeners.size > 0 && !this.disposed) {
         this.scheduleReconnect();
       }
     });
 
     return sock;
+  }
+
+  private emitLocalEvent(ev: TerminalServerEvent): void {
+    for (const cb of this.listeners) {
+      try {
+        cb(ev);
+      } catch {
+        // Isolate failing UI listener from sibling subscribers
+      }
+    }
+  }
+
+  private flushPendingMessages(sock: WebSocket): void {
+    const now = Date.now();
+    while (this.pendingMessages.length > 0 && sock.readyState === WebSocket.OPEN && this.wsAuthenticated) {
+      const item = this.pendingMessages.shift();
+      if (item && now - item.queuedAt <= PENDING_MSG_TTL_MS) {
+        sock.send(item.raw);
+      }
+    }
   }
 
   private async ensureConnected(timeoutMs = 2000): Promise<void> {
@@ -382,7 +403,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
     const raw = JSON.stringify(payload);
     const sock = this.ensureWs(false);
     if (!sock) return;
-    if (sock.readyState === WebSocket.OPEN) {
+    if (sock.readyState === WebSocket.OPEN && (this.wsAuthenticated || !this.authToken)) {
       try {
         sock.send(raw);
         return;
@@ -734,5 +755,15 @@ export class WsBridgeTransport implements TerminvoxBackend {
       params,
       HTTP_LONG_TIMEOUT_MS
     );
+  }
+
+  async probeHosts(targets: HostProbeTarget[], timeoutMs = 3000): Promise<HostProbeResult[]> {
+    const res = await this.request<{ results: HostProbeResult[] }>(
+      "/api/hosts/probe",
+      "POST",
+      { targets, timeoutMs },
+      HTTP_LONG_TIMEOUT_MS
+    );
+    return res.results;
   }
 }

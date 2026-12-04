@@ -1,4 +1,4 @@
-# Справочник модулей Terminvox (`v2.5.0`)
+# Справочник модулей Terminvox (`v2.6.0`)
 
 Документ описывает архитектуру, публичные интерфейсы, инварианты конкурентности и проверки каждого рабочего пространства (workspace) монорепозитория Terminvox.
 
@@ -63,27 +63,27 @@
   - Асинхронный `scrypt` с 16-байтной солью на пользователя и `timingSafeEqual`.
   - Множество `pendingRegistrations` блокирует TOCTOU-гонку при параллельной регистрации одинакового email.
   - Rate limiter по IP/email (`10` попыток / `60s` → `429`) с автоматической очисткой старых бакетов (`MAX_RATE_BUCKETS = 10_000`) и TTL сессий `30` дней.
-- **`syncStore.ts`**: хранение зашифрованных сейфов по `userId`/`"local"`, журналов конвертов (`<= 500` на сейф), аудита (`<= 200` на пользователя), эфемерных комнат Multiplayer (`MAX_ROOM_AGE_MS = 24ч`, криптослучайные `vox_<hex>`, каскадная очистка при выходе SSH-сессии).
+- **`syncStore.ts`**: партиционированное хранение зашифрованных сейфов по `userId`/`"local"`, журналов конвертов (`<= 500` на сейф, AAD `v2`), аудита (`<= 200` на пользователя), эфемерных комнат Multiplayer (`MAX_ROOM_AGE_MS = 24ч`, криптослучайные `vox_<hex>`, каскадная очистка при выходе SSH-сессии).
 - **`sshManager.ts`**: SSHv2 (`ssh2`), JumpHost-цепочка (глубина `<= 3` с сохранением fingerprint verification), TOFU / MitM проверка отпечатков `SHA256`, потоковое декодирование `StringDecoder("utf8")`, идемпотентный cleanup по `stream.close` + `client.close`, ограничение размеров `PTY` (`1..500 × 1..200`) и строгий whitelist публичных ключей OpenSSH для `ssh-copy-id`.
 - **`sftpManager.ts`**: SFTP-клиент с кэшем по сессии, принудительной инвалидацией при разрыве SSH, валидацией путей (`assertValidRemotePath`), поддержкой `readRemoteFile(..., "base64" | "utf8")` для бинарного скачивания, лимитом чтения `5 МБ`, защитой `lstat` и глубиной рекурсивного удаления `<= 64`, криптослучайным `/tmp/.tvx-<hex>` (`0o600`) для `sudo`-сохранения.
 - **`tunnelManager.ts`**: проброс `-L`, `-R` и RFC 1928 `-D SOCKS5`, сериализация `startingRules` по `rule.id`, трекинг активных сокетов для гарантированного закрытия при `stop()`, таймаут SOCKS5-рукопожатия `10s`.
 - **`localShellManager.ts`**: `ALLOWED_SHELLS`, буферизация строки Windows (`<= 65_536` символов), `proc.stdin.on("error")` против `EPIPE`, изоляция обработчиков `error`/`close` при переоткрытии `sessionId`, запрет в облачном режиме (`TERMINVOX_DISABLE_HOST_LOCAL=1`).
-- **`server.ts`**: маршрутизатор REST/WS, RBAC для сессий (`sessionOwners`) и туннелей (`tunnelOwners`), поддержка `GET`/`HEAD` статики с проверкой базового пути (`safeBase`), расширенная SSRF-фильтрация AI-эндпоинтов, `Cache-Control: no-store` на API и строгий `CSP`/`CORS`/security headers, graceful shutdown по `SIGINT`/`SIGTERM`.
+- **`server.ts`**: маршрутизатор REST/WS (`OPTIONS 204`, `HEAD` статики без тела, `POST /api/hosts/probe`, `24 MiB` JSON-лимит для `/api/sftp/write`), RBAC для сессий (`sessionOwners`) и туннелей (`tunnelOwners`), проверка базового пути статики (`safeBase`), расширенная SSRF-фильтрация AI-эндпоинтов, `Cache-Control: no-store` на API и строгий `CSP`/`CORS`/security headers, graceful shutdown по `SIGINT`/`SIGTERM`.
 
 ---
 
 ## 4. `@terminvox/cli` (`apps/cli/src/tvx.ts`)
 
-- Запись токена сессии `~/.terminvox/cli-token` с правами `0o600` (и `chmod 0o600` на POSIX).
+- Запись токена сессии `~/.terminvox/cli-token` с правами `0o600` (и `chmod 0o600` на POSIX), поддержка флагов `--json` и `--version`, безопасное форматирование дат в `audit`.
 - Валидация алгоритмов генерации ключей (`ed25519 | rsa | ecdsa`).
-- **Команды:** `health`, `doctor`, `register`, `login`, `whoami`, `logout`, `logout-all`, `audit`, `tunnels`, `keygen`, `import-ssh-config`, `parse`.
+- **Команды:** `health`, `doctor`, `register`, `login`, `whoami`, `logout`, `logout-all`, `audit`, `probe`, `tunnels`, `tunnel stop`, `themes`, `ai`, `keygen`, `import-ssh-config`, `parse`.
 
 ---
 
 ## 5. `@terminvox/desktop` (`apps/desktop/src/`)
 
-- **`store/useTerminvoxStore.ts`**: центральный Zustand-стор с жизненным циклом `booting -> onboarding | locked -> ready`, монотонным счётчиком изменений `localChangeSeq` / `lastSyncedChangeSeq`, сериализованной очередью `persistQueue`, чанковым кольцевым буфером вывода терминалов, отложенным сбросом паролей в `LiveSession` и автосинхронизацией/автоблокировкой.
-- **Интерфейс**: `React.lazy` разделение модулей + `WorkspaceErrorBoundary` (`App.tsx` с глобальными горячими клавишами `Alt+1..Alt+6`, стойким таймером автоблокировки и 3s-защитой от повторных синхронизаций после сна), мобильная адаптация (`useIsMobile.ts`, `TouchTerminalBar.tsx`), движок тем (`themeEngine.ts` с WCAG AA `4.5` и `--tvx-on-accent`), `TerminalWorkspace.tsx` (адаптивный wrapping тулбар, статус-индикатор, `.log` экспорт, очистка буфера, rAF ResizeObserver, кнопка `Синтаксис`, RTT-пилюля, `.cast`, VoxPulse, VoxAI), `HostsVaultView.tsx` (фильтр по `#тегам`, дублирование хоста, экспорт `~/.ssh/config`), `DualPaneSftpView.tsx` (сортировка колонок, модальное переименование, копирование пути, процентный прогресс, `CodeMirror 6`, визуальный `chmod` `rwx`), `SnippetsMultiExecView.tsx` (экспорт/импорт JSON, копирование вывода MultiExec), `TunnelStudioView.tsx`, `KeychainSecurityView.tsx` и `SettingsAccountModal.tsx` (отзыв отдельных устройств и `logout-all`).
+- **`store/useTerminvoxStore.ts`**: центральный Zustand-стор с жизненным циклом `booting -> onboarding | locked -> ready`, монотонным счётчиком изменений `localChangeSeq` / `lastSyncedChangeSeq`, облачной синхронизацией `v2` AAD, затиранием секретов в RAM, сериализованной очередью `persistQueue` с проверкой блокировки, чанковым кольцевым буфером вывода терминалов и автосинхронизацией/автоблокировкой (тестируется в `src/__tests__/themeAndStore.test.ts` через Vitest).
+- **Интерфейс**: `React.lazy` разделение модулей + `WorkspaceErrorBoundary` (`App.tsx` с глобальными горячими клавишами `Alt+1..Alt+6`, `?`/`Ctrl+/`, стойким таймером автоблокировки и 3s-защитой после сна), `KeyboardShortcutsModal.tsx`, `CommandPalette.tsx` (нечёткий поиск, вкладки, действия, образцы тем), мобильная адаптация (`useIsMobile.ts`, `TouchTerminalBar.tsx`), движок тем (`themeEngine.ts` с гарантией контраста WCAG AA на всех `63` темах), модульный `TerminalWorkspace.tsx` + `components/terminal/*` (управление WebGL при скрытии, поиск с `Aa`/RegExp и счётчиком, `copyOnSelect`, `rightClickPaste`, PointerCapture сплит-разделитель, `VoxPulse`, `VoxAI`), `HostsVaultView.tsx` & `HostEditorModal.tsx` (закрепление/недавние, TCP-пинг, Grid/List, наследование), `DualPaneSftpView.tsx` + ленивый `components/sftp/RemoteFileEditorModal.tsx` (`CodeMirror 6` через `Compartment`, мультивыделение, кросс-панельный D&D, предпросмотр изображений/файлов, `chmod` `rwx`), `SnippetsMultiExecView.tsx` (папки/теги, `{{host.*}}`, отчёты `.md`/`.json`), `TunnelStudioView.tsx` (трафик + live-поллинг), `KeychainSecurityView.tsx` и `SettingsAccountModal.tsx` (категории тем, экспорт/импорт зашифрованного `.tvx.json`, отзыв устройств).
 - **Desktop (Windows / macOS / Linux)**:
   - Системный `portable-pty` с вынесенным неблокирующим `Arc<Mutex<Box<dyn Write + Send>>>` писателем, корректным потоковым UTF-8 декодированием, поколенческим трекингом `AtomicU64`, `RunEvent::Exit` очисткой и строгим CSP.
   - Нативная локальная ФС для SFTP (`list_local_fs`, `read_local_file_base64`, `write_local_file_base64`): снятие префикса `\\?\` (`strip_windows_verbatim_prefix`), ограничение `5000` записей и `7 МБ`, чтение через `File::take`, строгий `base64_decode` и юнит-тесты `cargo test`.

@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import {
+  clampRemoteHlc,
   decryptPayload,
   deriveMasterKeyAsync,
   encryptPayload,
@@ -8,6 +9,7 @@ import {
   mergeVaultSnapshots,
   parseQuickConnect,
   parseSafeJson,
+  pruneTombstones,
   randomUuid,
   resolveEffectiveHostConfig,
   tickHlc,
@@ -27,12 +29,13 @@ import {
 } from "@terminvox/core";
 import {
   createTransportBackend,
-  isTauriEnvironment,
+  isMixedContentUrl,
   normalizeGatewayUrl,
   type ActiveTunnelInfo,
   type AuditLogEntry,
   type AuthUser,
   type DeviceSessionInfo,
+  type HostProbeResult,
   type SshConnectRequest,
   type StoredVaultPayload,
   type TerminalServerEvent,
@@ -99,7 +102,10 @@ const PLAIN_VAULT_KEY = "terminvox_plain_local_vault";
 const FONT_SIZE_KEY = "terminvox_font_size";
 const CURSOR_BLINK_KEY = "terminvox_cursor_blink";
 const SYNTAX_HIGHLIGHT_KEY = "terminvox_syntax_highlight";
+const COPY_ON_SELECT_KEY = "terminvox_copy_on_select";
+const RIGHT_CLICK_PASTE_KEY = "terminvox_right_click_paste";
 const AUTOLOCK_KEY = "terminvox_autolock_minutes";
+const GATEWAY_URL_KEY = "terminvox_gateway_url";
 const VOXAI_STORAGE_KEY = "terminvox_voxai_config";
 const CMD_HISTORY_KEY = "terminvox_cmd_history";
 const MAX_CMD_HISTORY = 300;
@@ -230,19 +236,9 @@ const MIXED_CONTENT_STATUS =
   "Блокировка Mixed Content: со страницы HTTPS браузер запрещает HTTP-шлюз. Откройте напрямую сам сервер или настройте HTTPS.";
 
 export function isMixedContentBlocked(url: string, err?: unknown): boolean {
-  if (isTauriEnvironment()) return false;
-  if (typeof window !== "undefined") {
-    const proto = window.location?.protocol ?? "";
-    const host = (window.location?.hostname ?? "").toLowerCase();
-    if (proto === "tauri:" || host === "tauri.localhost") return false;
-  }
   if ((err as { code?: string } | null)?.code === "MIXED_CONTENT") return true;
-  if (typeof window === "undefined" || window.location.protocol !== "https:") return false;
   try {
-    const parsed = new URL(normalizeGatewayUrl(url));
-    if (parsed.protocol !== "http:" && parsed.protocol !== "ws:") return false;
-    const host = parsed.hostname.toLowerCase();
-    return host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]";
+    return isMixedContentUrl(normalizeGatewayUrl(url));
   } catch {
     return false;
   }
@@ -257,6 +253,7 @@ function emitBufferedChunkToListeners(sessionId: string, chunk: string): void {
 }
 
 export function extractCwdFromTerminalData(chunk: string): string | null {
+  if (!chunk || !chunk.includes("\x1b]")) return null;
   let latest: string | null = null;
   const osc7 = /\x1b\]7;file:\/\/[^/\x07\x1b]*\/([^\x07\x1b]+)(?:\x07|\x1b\\)/g;
   for (const m of chunk.matchAll(osc7)) {
@@ -378,7 +375,7 @@ const DEFAULT_MODEL_VALUES = new Set(Object.values(DEFAULT_VOXAI_MODELS));
 
 function loadSavedAiConfig(): VoxAiConfig {
   try {
-    const raw = localStorage.getItem(VOXAI_STORAGE_KEY);
+    const raw = safeStorageGet(VOXAI_STORAGE_KEY);
     if (raw) {
       const parsed = parseSafeJson<Partial<VoxAiConfig>>(raw);
       const provider: VoxAiConfig["provider"] =
@@ -411,7 +408,7 @@ function loadSavedAiConfig(): VoxAiConfig {
 function loadSavedSyncRevision(userId: string | undefined): number {
   if (!userId) return 0;
   try {
-    const raw = localStorage.getItem(`terminvox_sync_rev_${userId}`);
+    const raw = safeStorageGet(`terminvox_sync_rev_${userId}`);
     const parsed = raw ? Number.parseInt(raw, 10) : 0;
     return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
   } catch {
@@ -421,11 +418,7 @@ function loadSavedSyncRevision(userId: string | undefined): number {
 
 function saveSyncRevision(userId: string | undefined, rev: number): void {
   if (!userId) return;
-  try {
-    localStorage.setItem(`terminvox_sync_rev_${userId}`, String(rev));
-  } catch {
-    // Ignore storage quota errors
-  }
+  safeStorageSet(`terminvox_sync_rev_${userId}`, String(rev));
 }
 
 let bootstrapInFlight: Promise<void> | null = null;
@@ -442,7 +435,9 @@ export interface TerminvoxState {
 
   section: AppSection;
   paletteOpen: boolean;
+  shortcutsOpen: boolean;
   hostModalOpen: boolean;
+  hostModalInitialTab: "host" | "import";
   editingHostId: string | null;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
@@ -471,15 +466,20 @@ export interface TerminvoxState {
   terminalFontSize: number;
   cursorBlink: boolean;
   terminalSyntaxHighlight: boolean;
+  copyOnSelect: boolean;
+  rightClickPaste: boolean;
   autoLockMinutes: number;
   touchBarForced: boolean;
   activeMultiplayerRoomId: string | null;
+  hostProbes: Record<string, HostProbeResult>;
+  probingHosts: boolean;
 
   bootstrap: () => Promise<void>;
   refreshGatewayHealth: () => Promise<void>;
   setSection: (sec: AppSection) => void;
   setPaletteOpen: (open: boolean) => void;
-  openHostModal: (hostId?: string | null) => void;
+  setShortcutsOpen: (open: boolean) => void;
+  openHostModal: (hostId?: string | null, initialTab?: "host" | "import") => void;
   closeHostModal: () => void;
   openSettings: (tab?: SettingsTab) => void;
   closeSettings: () => void;
@@ -507,6 +507,8 @@ export interface TerminvoxState {
   persistSnapshot: (next: VaultSnapshot, opts?: { skipAutoSync?: boolean }) => Promise<void>;
 
   upsertHost: (host: Partial<HostConfig> & { label: string; address: string }) => Promise<HostConfig>;
+  toggleHostPinned: (hostId: string) => Promise<void>;
+  probeHosts: (hostIds?: string[]) => Promise<void>;
   deleteHost: (hostId: string) => Promise<void>;
   upsertGroup: (grp: Partial<HostGroup> & { name: string }) => Promise<HostGroup>;
   deleteGroup: (groupId: string) => Promise<void>;
@@ -517,6 +519,7 @@ export interface TerminvoxState {
   addTunnelRule: (rule: Omit<PortForwardRule, "id" | "updatedAt" | "hlc">) => Promise<PortForwardRule>;
   deleteTunnelRule: (ruleId: string) => Promise<void>;
   addSnippet: (snip: Omit<SnippetRecord, "id" | "updatedAt" | "hlc">) => Promise<void>;
+  upsertSnippet: (snip: Partial<SnippetRecord> & { name: string; script: string }) => Promise<void>;
   deleteSnippet: (snippetId: string) => Promise<void>;
   saveWorkspacePreset: (name: string) => Promise<void>;
   deleteWorkspacePreset: (presetId: string) => Promise<void>;
@@ -568,6 +571,8 @@ export interface TerminvoxState {
   setTerminalFontSize: (size: number) => void;
   setCursorBlink: (blink: boolean) => void;
   setTerminalSyntaxHighlight: (enabled: boolean) => void;
+  setCopyOnSelect: (enabled: boolean) => void;
+  setRightClickPaste: (enabled: boolean) => void;
   setAutoLockMinutes: (mins: number) => void;
   setTouchBarForced: (forced: boolean) => void;
   leaveMultiplayerRoom: () => void;
@@ -676,6 +681,11 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           else next.unshift(item);
           return { transfers: next.slice(0, 6) };
         });
+      } else if (ev.type === "ws-status" && ev.status === "connected") {
+        const st = get();
+        if (st.lifecycle === "ready" && st.authUser && st.masterKey) {
+          scheduleAutoSync(400);
+        }
       }
     });
   };
@@ -806,7 +816,9 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
 
     section: "hosts",
     paletteOpen: false,
+    shortcutsOpen: false,
     hostModalOpen: false,
+    hostModalInitialTab: "host",
     editingHostId: null,
     settingsOpen: false,
     settingsTab: "account",
@@ -835,9 +847,13 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     terminalFontSize: Number.parseFloat(safeStorageGet(FONT_SIZE_KEY) || "13.5") || 13.5,
     cursorBlink: safeStorageGet(CURSOR_BLINK_KEY) !== "0",
     terminalSyntaxHighlight: safeStorageGet(SYNTAX_HIGHLIGHT_KEY) !== "0",
+    copyOnSelect: safeStorageGet(COPY_ON_SELECT_KEY) === "1",
+    rightClickPaste: safeStorageGet(RIGHT_CLICK_PASTE_KEY) !== "0",
     autoLockMinutes: parseAutoLockMinutes(),
     touchBarForced: false,
     activeMultiplayerRoomId: null,
+    hostProbes: {},
+    probingHosts: false,
 
     bootstrap: () => {
       if (bootstrapInFlight) return bootstrapInFlight;
@@ -864,7 +880,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
               const me = await backend.authMe();
               loggedUser = me.user;
               devices = me.devices;
-              localStorage.setItem(ACCOUNT_MODE_KEY, "cloud");
+              safeStorageSet(ACCOUNT_MODE_KEY, "cloud");
               set({
                 authUser: loggedUser,
                 authDevices: devices,
@@ -886,10 +902,10 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
               section: "hosts",
             });
           } else {
-            const done = localStorage.getItem(ONBOARDING_DONE_KEY) === "1";
+            const done = safeStorageGet(ONBOARDING_DONE_KEY) === "1";
             if (done) {
               let nextSnap = createEmptySnapshot();
-              const plainRaw = localStorage.getItem(PLAIN_VAULT_KEY);
+              const plainRaw = safeStorageGet(PLAIN_VAULT_KEY);
               if (plainRaw) {
                 try {
                   nextSnap = parseSafeJson(plainRaw, VaultSnapshotSchema);
@@ -918,9 +934,9 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           await get().refreshTunnels();
           await get().refreshAuditLogs();
         } catch (err) {
-          const done = localStorage.getItem(ONBOARDING_DONE_KEY) === "1";
+          const done = safeStorageGet(ONBOARDING_DONE_KEY) === "1";
           let nextSnap = createEmptySnapshot();
-          const plainRaw = localStorage.getItem(PLAIN_VAULT_KEY);
+          const plainRaw = safeStorageGet(PLAIN_VAULT_KEY);
           if (plainRaw) {
             try {
               nextSnap = parseSafeJson(plainRaw, VaultSnapshotSchema);
@@ -951,7 +967,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
             const normalized = normalizeGatewayUrl(trimmed);
             if (normalized !== backend.getBaseUrl()) {
               backend.setBaseUrl(normalized);
-              localStorage.setItem("terminvox_gateway_url", normalized);
+              safeStorageSet(GATEWAY_URL_KEY, normalized);
             }
           } catch {
             // Keep current backend URL if input is still incomplete
@@ -972,8 +988,10 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
 
     setSection: (section) => set({ section }),
     setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
-    openHostModal: (hostId = null) => set({ hostModalOpen: true, editingHostId: hostId }),
-    closeHostModal: () => set({ hostModalOpen: false, editingHostId: null }),
+    setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
+    openHostModal: (hostId = null, initialTab = "host") =>
+      set({ hostModalOpen: true, editingHostId: hostId, hostModalInitialTab: initialTab }),
+    closeHostModal: () => set({ hostModalOpen: false, editingHostId: null, hostModalInitialTab: "host" }),
     openSettings: (tab = "account") => set({ settingsOpen: true, settingsTab: tab }),
     closeSettings: () => set({ settingsOpen: false }),
 
@@ -998,11 +1016,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       if (targetUrl) {
         const normalized = normalizeGatewayUrl(targetUrl);
         backend.setBaseUrl(normalized);
-        try {
-          localStorage.setItem("terminvox_gateway_url", normalized);
-        } catch {
-          // Ignore storage quota errors
-        }
+        safeStorageSet(GATEWAY_URL_KEY, normalized);
       }
       const res = await backend.authRegister({
         email,
@@ -1010,7 +1024,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         displayName,
         deviceName: `${get().gatewayPlatform} client`,
       });
-      localStorage.setItem(ACCOUNT_MODE_KEY, "cloud");
+      safeStorageSet(ACCOUNT_MODE_KEY, "cloud");
       set({
         authUser: res.user,
         accountMode: "cloud",
@@ -1042,18 +1056,14 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       if (targetUrl) {
         const normalized = normalizeGatewayUrl(targetUrl);
         backend.setBaseUrl(normalized);
-        try {
-          localStorage.setItem("terminvox_gateway_url", normalized);
-        } catch {
-          // Ignore storage quota errors
-        }
+        safeStorageSet(GATEWAY_URL_KEY, normalized);
       }
       const res = await backend.authLogin({
         email,
         password,
         deviceName: `${get().gatewayPlatform} client`,
       });
-      localStorage.setItem(ACCOUNT_MODE_KEY, "cloud");
+      safeStorageSet(ACCOUNT_MODE_KEY, "cloud");
       set({
         authUser: res.user,
         accountMode: "cloud",
@@ -1079,10 +1089,15 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
             // Account vault uses another master password -> lock cleanly for unlock
           }
         }
+        zeroizeBytes(get().masterKey);
+        clearCommandPersistTimer();
+        clearAutoSyncTimer();
         set({
           hasEncryptedVaultOnDisk: true,
           vaultSaltB64: stored.saltB64,
           masterKey: null,
+          snapshot: createEmptySnapshot(),
+          commandHistory: [],
           lifecycle: "locked",
         });
       } else if (get().masterKey) {
@@ -1092,7 +1107,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     chooseLocalMode: () => {
-      localStorage.setItem(ACCOUNT_MODE_KEY, "local");
+      safeStorageSet(ACCOUNT_MODE_KEY, "local");
       set({
         accountMode: "local",
         authUser: null,
@@ -1153,7 +1168,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       } catch {
         backend.setAuthToken(null);
       }
-      localStorage.setItem(ACCOUNT_MODE_KEY, "local");
+      safeStorageSet(ACCOUNT_MODE_KEY, "local");
       set({
         authUser: null,
         authDevices: [],
@@ -1259,6 +1274,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
             ...sess,
             hostConfig: sess.hostConfig ? { ...sess.hostConfig, password: undefined } : undefined,
             pendingAuthHost: undefined,
+            pendingMitmCheck: undefined,
           };
         }
         return {
@@ -1331,11 +1347,12 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const runSave = persistQueue
         .catch(() => {})
         .then(async () => {
-          const { masterKey, vaultSaltB64, authUser, gatewayOnline } = get();
+          const { masterKey, vaultSaltB64, authUser, gatewayOnline, hasEncryptedVaultOnDisk, lifecycle } = get();
+          if (lifecycle !== "ready") return;
           if (masterKey && vaultSaltB64) {
             const blob = encryptPayload(masterKey, next, "terminvox-vault:v1");
             await backend.saveEncryptedVault({ saltB64: vaultSaltB64, blob, updatedAt: Date.now() });
-          } else {
+          } else if (!hasEncryptedVaultOnDisk) {
             safeStorageSet(PLAIN_VAULT_KEY, JSON.stringify(next));
           }
           if (!opts?.skipAutoSync) {
@@ -1371,6 +1388,8 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         keyId: partial.keyId !== undefined ? partial.keyId : existing?.keyId,
         jumpHostId: partial.jumpHostId !== undefined ? partial.jumpHostId : existing?.jumpHostId,
         themeId: partial.themeId !== undefined ? partial.themeId : existing?.themeId,
+        startupSnippetId: partial.startupSnippetId !== undefined ? partial.startupSnippetId : existing?.startupSnippetId,
+        pinned: partial.pinned ?? existing?.pinned,
         legacyKex: partial.legacyKex ?? existing?.legacyKex ?? false,
         agentForwarding: partial.agentForwarding ?? existing?.agentForwarding ?? false,
         keepAliveSec: partial.keepAliveSec ?? existing?.keepAliveSec ?? 15,
@@ -1382,6 +1401,43 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const hosts = existing ? snap.hosts.map((h) => (h.id === host.id ? host : h)) : [host, ...snap.hosts];
       await get().persistSnapshot({ ...snap, hosts });
       return host;
+    },
+
+    toggleHostPinned: async (hostId) => {
+      const now = Date.now();
+      const snap = get().snapshot;
+      const hosts = snap.hosts.map((h) =>
+        h.id === hostId
+          ? { ...h, pinned: !h.pinned, updatedAt: now, hlc: tickHlc(h.hlc, now, "desktop") }
+          : h
+      );
+      await get().persistSnapshot({ ...snap, hosts });
+    },
+
+    probeHosts: async (hostIds) => {
+      const snap = get().snapshot;
+      const activeHosts = snap.hosts.filter((h) => !h.deleted && h.protocol !== "serial");
+      const targets = hostIds?.length
+        ? activeHosts.filter((h) => hostIds.includes(h.id))
+        : activeHosts;
+      if (targets.length === 0) return;
+      set({ probingHosts: true });
+      try {
+        const results = await backend.probeHosts(
+          targets.map((h) => ({ id: h.id, address: h.address, port: h.port }))
+        );
+        set((s) => {
+          const next = { ...s.hostProbes };
+          for (const r of results) {
+            next[r.id] = r;
+          }
+          return { hostProbes: next };
+        });
+      } catch {
+        // Ignore probe failures (e.g. gateway offline)
+      } finally {
+        set({ probingHosts: false });
+      }
     },
 
     deleteHost: async (hostId) => {
@@ -1420,7 +1476,11 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const groups = snap.groups.map((g) =>
         g.id === groupId ? { ...g, deleted: true, updatedAt: now, hlc: tickHlc(g.hlc, now, "desktop") } : g
       );
-      const hosts = snap.hosts.map((h) => (h.groupId === groupId ? { ...h, groupId: null, updatedAt: now } : h));
+      const hosts = snap.hosts.map((h) =>
+        h.groupId === groupId
+          ? { ...h, groupId: null, updatedAt: now, hlc: tickHlc(h.hlc, now, "desktop") }
+          : h
+      );
       await get().persistSnapshot({ ...snap, groups, hosts });
     },
 
@@ -1489,6 +1549,24 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         hlc: `${now}:0:desktop`,
       };
       await get().persistSnapshot({ ...snap, snippets: [snip, ...snap.snippets] });
+    },
+
+    upsertSnippet: async (partial) => {
+      const now = Date.now();
+      const snap = get().snapshot;
+      const existing = partial.id ? snap.snippets.find((s) => s.id === partial.id) : undefined;
+      const snip: SnippetRecord = {
+        id: existing?.id ?? `snip_${randomUuid().slice(0, 8)}`,
+        vaultId: partial.vaultId ?? existing?.vaultId ?? snap.vaults[0]?.id ?? "vault_personal",
+        name: partial.name,
+        script: partial.script,
+        packageName: partial.packageName ?? existing?.packageName ?? "General",
+        tags: partial.tags ?? existing?.tags ?? [],
+        updatedAt: now,
+        hlc: tickHlc(existing?.hlc ?? `${now}:0:desktop`, now, "desktop"),
+      };
+      const snippets = existing ? snap.snippets.map((s) => (s.id === snip.id ? snip : s)) : [snip, ...snap.snippets];
+      await get().persistSnapshot({ ...snap, snippets });
     },
 
     deleteSnippet: async (snippetId) => {
@@ -1562,13 +1640,14 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       if (!get().masterKey) {
         safeStorageSet(CMD_HISTORY_KEY, JSON.stringify(next));
       }
-      const nextSnap = { ...get().snapshot, commandHistory: next };
-      set({ commandHistory: next, snapshot: nextSnap });
+      set({ commandHistory: next });
       clearCommandPersistTimer();
       commandPersistTimer = setTimeout(() => {
         commandPersistTimer = null;
-        if (get().lifecycle === "ready") {
-          void get().persistSnapshot(get().snapshot).catch(() => {});
+        const cur = get();
+        if (cur.lifecycle === "ready") {
+          const nextSnap = { ...cur.snapshot, commandHistory: cur.commandHistory };
+          void cur.persistSnapshot(nextSnap).catch(() => {});
         }
       }, 5000);
     },
@@ -1712,8 +1791,16 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         // Update lastConnectedAt on saved hosts
         const currentSnap = get().snapshot;
         if (currentSnap.hosts.some((h) => h.id === host.id)) {
+          const connectedNow = Date.now();
           const updatedHosts = currentSnap.hosts.map((h) =>
-            h.id === host.id ? { ...h, lastConnectedAt: Date.now() } : h
+            h.id === host.id
+              ? {
+                  ...h,
+                  lastConnectedAt: connectedNow,
+                  updatedAt: connectedNow,
+                  hlc: tickHlc(h.hlc, connectedNow, "desktop"),
+                }
+              : h
           );
           void get().persistSnapshot({ ...currentSnap, hosts: updatedHosts }).catch(() => {});
         }
@@ -1898,7 +1985,6 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         clearSessionBuffer(target.sessionId);
       }
 
-      let closedEntireTab = false;
       set((s) => {
         const curTab = s.tabs.find((t) => collectLeafPanes(t.root).some((p) => p.paneId === paneId));
         if (!curTab) return s;
@@ -1910,7 +1996,6 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           : s.broadcastSessionIds;
 
         if (!nextRoot) {
-          closedEntireTab = true;
           const nextTabs = s.tabs.filter((t) => t.id !== curTab.id);
           return {
             tabs: nextTabs,
@@ -1940,7 +2025,6 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           broadcastEnabled: nextBroadcastIds.length > 0 ? s.broadcastEnabled : false,
         };
       });
-      void closedEntireTab;
     },
 
     setActivePane: (paneId) =>
@@ -1984,7 +2068,6 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           sessions: { ...s.sessions, [sessionId]: { ...cur, themeId } },
         };
       });
-      void get().setDefaultTheme(themeId);
     },
 
     toggleTunnel: async (rule) => {
@@ -2017,7 +2100,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       try {
         const normalized = normalizeGatewayUrl(trimmed);
         backend.setBaseUrl(normalized);
-        localStorage.setItem("terminvox_gateway_url", normalized);
+        safeStorageSet(GATEWAY_URL_KEY, normalized);
         if (healthCheckTimer) clearTimeout(healthCheckTimer);
         healthCheckTimer = setTimeout(() => {
           healthCheckTimer = null;
@@ -2082,21 +2165,57 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           let merged = get().snapshot;
           let pulledAny = false;
           let latestRemoteSnap: VaultSnapshot | null = null;
+          const nowMs = Date.now();
           for (const env of pulled.envelopes) {
             try {
-              const decrypted = decryptPayload<VaultSnapshot>(
-                currentKey,
-                env.blob,
-                `${vaultId}:${env.recordId}:${env.revision}`
-              );
-              const remoteSnap = VaultSnapshotSchema.parse(decrypted);
-              merged = mergeVaultSnapshots(merged, remoteSnap);
-              latestRemoteSnap = remoteSnap;
+              let decrypted: VaultSnapshot;
+              try {
+                decrypted = decryptPayload<VaultSnapshot>(
+                  currentKey,
+                  env.blob,
+                  `${vaultId}:${env.recordId}:v2`
+                );
+              } catch {
+                decrypted = decryptPayload<VaultSnapshot>(
+                  currentKey,
+                  env.blob,
+                  `${vaultId}:${env.recordId}:${env.revision}`
+                );
+              }
+              const parsedSnap = VaultSnapshotSchema.parse(decrypted);
+              const clampList = <T extends { hlc?: string }>(items: T[]): T[] =>
+                items.map((item) => (item.hlc ? { ...item, hlc: clampRemoteHlc(item.hlc, nowMs) } : item));
+              const clampedSnap: VaultSnapshot = {
+                ...parsedSnap,
+                hosts: clampList(parsedSnap.hosts),
+                groups: clampList(parsedSnap.groups),
+                keys: clampList(parsedSnap.keys),
+                identities: clampList(parsedSnap.identities),
+                knownHosts: clampList(parsedSnap.knownHosts),
+                tunnels: clampList(parsedSnap.tunnels),
+                snippets: clampList(parsedSnap.snippets),
+                workspaces: clampList(parsedSnap.workspaces),
+                customThemes: parsedSnap.customThemes,
+              };
+              merged = mergeVaultSnapshots(merged, clampedSnap);
+              latestRemoteSnap = clampedSnap;
               pulledAny = true;
             } catch {
               // Skip envelopes from other key epochs or invalid schemas
             }
           }
+
+          merged = {
+            ...merged,
+            hosts: pruneTombstones(merged.hosts),
+            groups: pruneTombstones(merged.groups),
+            keys: pruneTombstones(merged.keys),
+            identities: pruneTombstones(merged.identities),
+            knownHosts: pruneTombstones(merged.knownHosts),
+            tunnels: pruneTombstones(merged.tunnels),
+            snippets: pruneTombstones(merged.snippets),
+            workspaces: pruneTombstones(merged.workspaces),
+          };
 
           let nextRev = Math.max(sinceRev, pulled.latestRevision);
           const mergedChangedFromRemote =
@@ -2110,10 +2229,11 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           if (shouldPush) {
             if (get().lifecycle !== "ready" || get().masterKey !== currentKey) return;
             const pushRev = nextRev + 1;
-            const blob = encryptPayload(currentKey, merged, `${vaultId}:snapshot:${pushRev}`);
+            const recordId = `snap_${randomUuid().slice(0, 12)}`;
+            const blob = encryptPayload(currentKey, merged, `${vaultId}:${recordId}:v2`);
             const push = await backend.syncPush(vaultId, {
               vaultId,
-              recordId: "snapshot",
+              recordId,
               revision: pushRev,
               hlc: `${Date.now()}:0:desktop`,
               blob,
@@ -2177,28 +2297,38 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           provider: nextProvider,
           model: nextModel,
         };
-        localStorage.setItem(VOXAI_STORAGE_KEY, JSON.stringify(next));
+        safeStorageSet(VOXAI_STORAGE_KEY, JSON.stringify(next));
         return { voxAiConfig: next };
       }),
 
     setTerminalFontSize: (terminalFontSize) => {
       const clamped = Math.max(11, Math.min(22, terminalFontSize));
-      localStorage.setItem(FONT_SIZE_KEY, String(clamped));
+      safeStorageSet(FONT_SIZE_KEY, String(clamped));
       set({ terminalFontSize: clamped });
     },
 
     setCursorBlink: (cursorBlink) => {
-      localStorage.setItem(CURSOR_BLINK_KEY, cursorBlink ? "1" : "0");
+      safeStorageSet(CURSOR_BLINK_KEY, cursorBlink ? "1" : "0");
       set({ cursorBlink });
     },
 
     setTerminalSyntaxHighlight: (terminalSyntaxHighlight) => {
-      localStorage.setItem(SYNTAX_HIGHLIGHT_KEY, terminalSyntaxHighlight ? "1" : "0");
+      safeStorageSet(SYNTAX_HIGHLIGHT_KEY, terminalSyntaxHighlight ? "1" : "0");
       set({ terminalSyntaxHighlight });
     },
 
+    setCopyOnSelect: (copyOnSelect) => {
+      safeStorageSet(COPY_ON_SELECT_KEY, copyOnSelect ? "1" : "0");
+      set({ copyOnSelect });
+    },
+
+    setRightClickPaste: (rightClickPaste) => {
+      safeStorageSet(RIGHT_CLICK_PASTE_KEY, rightClickPaste ? "1" : "0");
+      set({ rightClickPaste });
+    },
+
     setAutoLockMinutes: (autoLockMinutes) => {
-      localStorage.setItem(AUTOLOCK_KEY, String(autoLockMinutes));
+      safeStorageSet(AUTOLOCK_KEY, String(autoLockMinutes));
       set({ autoLockMinutes });
     },
 

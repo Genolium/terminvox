@@ -64,12 +64,16 @@ export function buildSshClientConfig(
   host: SshConnectRequest["host"],
   onHostKeySeen: (fp: string, keyType: string) => void
 ): ConnectConfig {
+  const rawKeepAlive = Number(host.keepAliveSec);
+  const clampedKeepAlive = Number.isFinite(rawKeepAlive)
+    ? Math.max(0, Math.min(300, Math.round(rawKeepAlive)))
+    : 15;
   const cfg: ConnectConfig = {
     host: host.address,
     port: host.port || 22,
     username: host.username,
     readyTimeout: 15000,
-    keepaliveInterval: (host.keepAliveSec ?? 15) * 1000,
+    keepaliveInterval: clampedKeepAlive * 1000,
     keepaliveCountMax: 4,
     hostVerifier: (keyHashOrBuffer: unknown) => {
       const raw = Buffer.isBuffer(keyHashOrBuffer)
@@ -148,7 +152,11 @@ export async function connectSshClient(
     jumpClients.push(...jumpConn.jumpClients, jumpConn.client);
     try {
       sockStream = await new Promise<NodeJS.ReadWriteStream>((resolve, reject) => {
+        const jumpTimer = setTimeout(() => {
+          reject(new Error("JumpHost forwardOut timed out after 15s"));
+        }, 15_000);
         jumpConn.client.forwardOut("127.0.0.1", 0, host.address, host.port || 22, (err, stream) => {
+          clearTimeout(jumpTimer);
           if (err) reject(err);
           else resolve(stream);
         });
@@ -185,11 +193,21 @@ export async function connectSshClient(
       cfg.sock = sockStream as unknown as Readable;
     }
 
-    client.on("keyboard-interactive", (_name, _instr, _lang, prompts, finish) => {
-      finish(prompts.map(() => host.password ?? ""));
-    });
+    let kbPassword: string | undefined = host.password;
+    const onKeyboardInteractive = (
+      _name: string,
+      _instr: string,
+      _lang: string,
+      prompts: Array<{ prompt: string; echo: boolean }>,
+      finish: (responses: string[]) => void
+    ) => {
+      finish(prompts.map(() => kbPassword ?? ""));
+    };
+    (client as unknown as NodeJS.EventEmitter).on("keyboard-interactive", onKeyboardInteractive);
 
     client.on("ready", () => {
+      kbPassword = undefined;
+      (client as unknown as NodeJS.EventEmitter).removeListener("keyboard-interactive", onKeyboardInteractive);
       if (settled) return;
       settled = true;
       resolve({ client, jumpClients, fingerprintSha256: seenFp, keyType: seenType });
@@ -299,7 +317,7 @@ export function execSshCommand(
       stream.on("error", (streamErr: Error) => {
         finishError(streamErr);
       });
-      stream.on("close", (code: number | null) => {
+      stream.on("close", (code: number | null, signal?: string) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -308,7 +326,7 @@ export function execSshCommand(
         else outDecoder.end();
         if (errBytes < MAX_EXEC_OUTPUT_BYTES) stderr += errDecoder.end();
         else errDecoder.end();
-        resolve({ exitCode: code ?? 0, stdout, stderr });
+        resolve({ exitCode: code ?? (signal ? 128 : 0), stdout, stderr });
       });
     });
   });
@@ -460,14 +478,18 @@ export class SshManager {
     });
 
     let exitCode: number | null = 0;
-    stream.on("exit", (code: number | null) => {
+    stream.on("exit", (code: number | null, signal?: string) => {
       if (typeof code === "number") exitCode = code;
+      else if (signal) exitCode = 128;
     });
 
     let finalized = false;
     const finalize = () => {
       if (finalized) return;
       finalized = true;
+      if (this.latestGeneration.get(req.sessionId) === gen) {
+        this.latestGeneration.delete(req.sessionId);
+      }
       const remOut = outDecoder.end();
       const remErr = errDecoder.end();
       if (remOut) this.emit({ type: "data", sessionId: req.sessionId, data: remOut });

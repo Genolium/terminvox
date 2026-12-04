@@ -38,12 +38,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          DRAFT_IDS=$(gh api "/repos/${GITHUB_REPOSITORY}/releases?per_page=50" --jq '.[] | select(.draft == true) | .id' || true)
-          for id in $DRAFT_IDS; do
-            echo "Deleting stale draft release $id"
-            gh api --method DELETE "/repos/${GITHUB_REPOSITORY}/releases/${id}" || true
-          done
-
           VERSION=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG_NAME="${GITHUB_REF#refs/tags/}"
@@ -54,6 +48,12 @@ jobs:
           else
             TAG_NAME="v${VERSION}"
           fi
+
+          DRAFT_IDS=$(gh api "/repos/${GITHUB_REPOSITORY}/releases?per_page=50" --jq ".[] | select(.draft == true and .tag_name == \"${TAG_NAME}\") | .id" || true)
+          for id in $DRAFT_IDS; do
+            echo "Deleting stale draft release $id for ${TAG_NAME}"
+            gh api --method DELETE "/repos/${GITHUB_REPOSITORY}/releases/${id}" || true
+          done
 
           if ! gh release view "${TAG_NAME}" >/dev/null 2>&1; then
             gh release create "${TAG_NAME}" \
@@ -99,6 +99,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ startsWith(matrix.platform, 'macos-') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
       - name: Install Linux Tauri dependencies
         if: matrix.platform == 'ubuntu-22.04'
         run: |
@@ -151,6 +154,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
       - run: npm ci
       - run: npm run build
       - name: Initialize Android project & allow LAN cleartext gateways
@@ -231,9 +237,10 @@ jobs:
           fi
           ALIGNED_APK="${RUNNER_TEMP}/Terminvox_${VERSION}_android_aligned.apk"
           FINAL_APK="${RUNNER_TEMP}/Terminvox_${VERSION}_android_universal.apk"
+          export STOREPASS KEYPASS
           "${ZIPALIGN}" -p -f 4 "${RAW_APK}" "${ALIGNED_APK}"
           "${APKSIGNER}" sign --ks "${KEYSTORE}" --ks-key-alias "${ALIAS}" \
-            --ks-pass "pass:${STOREPASS}" --key-pass "pass:${KEYPASS}" \
+            --ks-pass env:STOREPASS --key-pass env:KEYPASS \
             --out "${FINAL_APK}" "${ALIGNED_APK}"
           "${APKSIGNER}" verify --verbose --print-certs "${FINAL_APK}"
 
@@ -245,7 +252,7 @@ jobs:
           FINAL_AAB="${RUNNER_TEMP}/Terminvox_${VERSION}_android.aab"
           cp "${RAW_AAB}" "${FINAL_AAB}"
           jarsigner -sigalg SHA256withRSA -digestalg SHA-256 \
-            -keystore "${KEYSTORE}" -storepass "${STOREPASS}" -keypass "${KEYPASS}" \
+            -keystore "${KEYSTORE}" -storepass:env STOREPASS -keypass:env KEYPASS \
             "${FINAL_AAB}" "${ALIAS}"
       - name: Upload Android APK & AAB to GitHub Release
         env:
@@ -259,7 +266,8 @@ jobs:
             --clobber
 
   build-ios:
-    needs: prepare-release
+    needs: [prepare-release, build-desktop-installers]
+    if: ${{ !cancelled() && needs.prepare-release.result == 'success' }}
     timeout-minutes: 30
     runs-on: macos-latest
     permissions:
@@ -273,6 +281,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
       - name: Ensure xcodegen is installed
         run: which xcodegen >/dev/null 2>&1 || brew install xcodegen
       - run: npm ci
@@ -306,7 +317,10 @@ jobs:
           cp "${RAW_IPA}" "${RUNNER_TEMP}/Terminvox_${VERSION}_ios_arm64_unsigned.ipa"
 
           npm run tauri -- ios build --ci --no-sign --target aarch64-sim
-          SIM_APP=$(find src-tauri/gen/apple/build -maxdepth 3 -type d -name "*.app" | head -n 1)
+          SIM_APP=$(find src-tauri/gen/apple/build -path "*iphonesimulator*" -type d -name "*.app" | head -n 1)
+          if [[ -z "${SIM_APP}" ]]; then
+            SIM_APP=$(find src-tauri/gen/apple/build -maxdepth 4 -type d -name "*.app" | grep -v "iphoneos" | head -n 1 || true)
+          fi
           if [[ -z "${SIM_APP}" ]]; then
             echo "No iOS Simulator .app produced" >&2
             exit 1

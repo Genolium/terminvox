@@ -43,7 +43,10 @@ export function KeychainSecurityView() {
   const [keyLabel, setKeyLabel] = useState("");
   const [algo, setAlgo] = useState<"ed25519" | "rsa" | "ecdsa">("ed25519");
   const [copyTargetHostId, setCopyTargetHostId] = useState(activeHosts[0]?.id ?? "");
-  const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedback, setFeedbackState] = useState<{ text: string; isError: boolean } | null>(null);
+  const setFeedback = (msg: string | null, isError = false) => {
+    setFeedbackState(msg ? { text: msg, isError } : null);
+  };
 
   useEffect(() => {
     if (activeHosts.length === 0) {
@@ -87,7 +90,7 @@ export function KeychainSecurityView() {
       setKeyLabel("");
       setFeedback(`Ключ ${label} создан (${res.fingerprintSha256})`);
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : String(err));
+      setFeedback(err instanceof Error ? err.message : String(err), true);
     }
   };
 
@@ -113,14 +116,14 @@ export function KeychainSecurityView() {
       setImportOpen(false);
       setFeedback("Приватный ключ сохранён в зашифрованном Keychain.");
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : String(err));
+      setFeedback(err instanceof Error ? err.message : String(err), true);
     }
   };
 
   const handleCopyId = async (publicKey: string) => {
     const host = activeHosts.find((h) => h.id === copyTargetHostId);
     if (!host) {
-      setFeedback("Сначала выберите целевой хост для ssh-copy-id.");
+      setFeedback("Сначала выберите целевой хост для ssh-copy-id.", true);
       return;
     }
     setFeedback(null);
@@ -146,7 +149,7 @@ export function KeychainSecurityView() {
       );
       setFeedback(`Публичный ключ установлен в ~/.ssh/authorized_keys на ${host.label}`);
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : String(err));
+      setFeedback(err instanceof Error ? err.message : String(err), true);
     }
   };
 
@@ -171,7 +174,7 @@ export function KeychainSecurityView() {
       setIdKeyId("");
       setFeedback("Личность добавлена в Keychain.");
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : String(err));
+      setFeedback(err instanceof Error ? err.message : String(err), true);
     }
   };
 
@@ -193,7 +196,14 @@ export function KeychainSecurityView() {
           </p>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          {feedback && <span style={{ fontSize: 12.5, color: "var(--tvx-emerald)" }}>{feedback}</span>}
+          {feedback && (
+            <span
+              role={feedback.isError ? "alert" : "status"}
+              style={{ fontSize: 12.5, color: feedback.isError ? "var(--tvx-danger)" : "var(--tvx-emerald)" }}
+            >
+              {feedback.text}
+            </span>
+          )}
           <Button size="sm" onClick={() => setImportOpen(true)}>
             Импорт .pem / ключа
           </Button>
@@ -303,7 +313,7 @@ export function KeychainSecurityView() {
                       ssh-copy-id
                     </Button>
                   )}
-                  <Button size="sm" destructive onClick={() => void deleteKeyRecord(k.id)}>
+                  <Button size="sm" destructive aria-label={`Удалить ключ ${k.label}`} onClick={() => void deleteKeyRecord(k.id)}>
                     ×
                   </Button>
                 </div>
@@ -344,7 +354,7 @@ export function KeychainSecurityView() {
                           ssh-copy-id
                         </Button>
                       )}
-                      <Button size="sm" destructive onClick={() => void deleteKeyRecord(k.id)}>
+                      <Button size="sm" destructive aria-label={`Удалить ключ ${k.label}`} onClick={() => void deleteKeyRecord(k.id)}>
                         ×
                       </Button>
                     </div>
@@ -466,7 +476,7 @@ export function KeychainSecurityView() {
                       });
                       setFeedback(`Отпечаток ${kh.host}:${kh.port} отозван.`);
                     } catch (err) {
-                      setFeedback(err instanceof Error ? err.message : String(err));
+                      setFeedback(err instanceof Error ? err.message : String(err), true);
                     }
                   }}
                 >

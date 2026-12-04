@@ -75,7 +75,7 @@ export class AuthManager {
   }
 
   async init(): Promise<void> {
-    await fs.mkdir(this.dataDir, { recursive: true });
+    await fs.mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     try {
       const rawUsers = await fs.readFile(this.usersPath, "utf8");
       const list = parseSafeJson<StoredUserRecord[]>(rawUsers);

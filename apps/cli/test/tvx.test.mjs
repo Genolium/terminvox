@@ -25,12 +25,16 @@ function runTvx(args, env = {}) {
   });
 }
 
-test("tvx --help displays usage and exit code 0", async () => {
-  const res = await runTvx(["--help"]);
-  assert.equal(res.code, 0);
-  assert.match(res.stdout, /Terminvox Companion CLI/);
-  assert.match(res.stdout, /logout-all/);
-  assert.match(res.stdout, /doctor/);
+test("tvx --help and --version display metadata and exit code 0", async () => {
+  const help = await runTvx(["--help"]);
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /Terminvox Companion CLI/);
+  assert.match(help.stdout, /probe/);
+  assert.match(help.stdout, /themes/);
+
+  const ver = await runTvx(["--version"]);
+  assert.equal(ver.code, 0);
+  assert.match(ver.stdout, /tvx v2\./);
 });
 
 test("tvx parse extracts SSH quick-connect arguments accurately", async () => {
@@ -43,18 +47,27 @@ test("tvx parse extracts SSH quick-connect arguments accurately", async () => {
   assert.equal(parsed.port, 2222);
 });
 
+test("tvx themes filters built-in themes and supports --json", async () => {
+  const res = await runTvx(["themes", "dracula", "--json"]);
+  assert.equal(res.code, 0);
+  const list = JSON.parse(res.stdout);
+  assert.ok(Array.isArray(list) && list.length >= 1);
+  assert.ok(list.some((t) => /dracula/i.test(t.name)));
+});
+
 test("tvx unknown command exits with non-zero code", async () => {
   const res = await runTvx(["definitely-invalid-cmd"]);
   assert.equal(res.code, 1);
   assert.match(res.stderr, /Unknown command/);
 });
 
-test("tvx health, doctor, and audit strip ANSI control codes against gateway", async () => {
+test("tvx health, doctor, probe, tunnel stop, ai, and audit strip ANSI/guard dates against gateway", async () => {
   const tmpHome = await fs.mkdtemp(path.join(os.tmpdir(), "tvx-cli-test-"));
+  const stoppedTunnels = [];
   const server = http.createServer((req, res) => {
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/api/health") {
-      res.end(JSON.stringify({ ok: true, version: "2.4.0", platform: "linux", cwd: "/" }));
+      res.end(JSON.stringify({ ok: true, version: "2.6.0", platform: "linux", cwd: "/" }));
       return;
     }
     if (req.url === "/api/audit") {
@@ -68,7 +81,38 @@ test("tvx health, doctor, and audit strip ANSI control codes against gateway", a
               action: "ssh.open\x1b[2J",
               target: "prod-1\x07",
             },
+            {
+              id: "a2",
+              timestamp: 9e18,
+              actorEmail: "ops@example.com",
+              action: "audit.bad_ts",
+              target: "overflow",
+            },
           ],
+        })
+      );
+      return;
+    }
+    if (req.url === "/api/hosts/probe" && req.method === "POST") {
+      res.end(
+        JSON.stringify({
+          results: [{ id: "cli_0", reachable: true, rttMs: 12, banner: "SSH-2.0-OpenSSH_9.6\x1b[31m" }],
+        })
+      );
+      return;
+    }
+    if (req.url?.startsWith("/api/tunnels/") && req.method === "DELETE") {
+      const ruleId = decodeURIComponent(req.url.slice("/api/tunnels/".length));
+      stoppedTunnels.push(ruleId);
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.url === "/api/ai/command" && req.method === "POST") {
+      res.end(
+        JSON.stringify({
+          command: "ss -tulpn",
+          explanation: "List listening sockets",
+          risk: "safe",
         })
       );
       return;
@@ -93,12 +137,27 @@ test("tvx health, doctor, and audit strip ANSI control codes against gateway", a
     assert.equal(d.code, 0);
     assert.match(d.stdout, /\[OK\] Gateway healthy/);
 
+    const p = await runTvx(["probe", "10.0.0.5:2222", "--json"], env);
+    assert.equal(p.code, 0);
+    const probeJson = JSON.parse(p.stdout);
+    assert.equal(probeJson[0].reachable, true);
+    assert.equal(probeJson[0].rttMs, 12);
+
+    const stopRes = await runTvx(["tunnel", "stop", "tun_demo"], env);
+    assert.equal(stopRes.code, 0);
+    assert.deepEqual(stoppedTunnels, ["tun_demo"]);
+
+    const aiRes = await runTvx(["ai", "check open ports"], env);
+    assert.equal(aiRes.code, 0);
+    assert.match(aiRes.stdout, /\[SAFE\] ss -tulpn/);
+
     const a = await runTvx(["audit"], env);
     assert.equal(a.code, 0);
     assert.ok(!a.stdout.includes("\x1b"), "ANSI escape codes must be stripped from audit output");
     assert.ok(!a.stdout.includes("\x07"), "BEL control character must be stripped from audit output");
     assert.match(a.stdout, /ops@example\.com/);
     assert.match(a.stdout, /ssh\.open -> prod-1/);
+    assert.match(a.stdout, /unknown-time .* audit\.bad_ts/);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await fs.rm(tmpHome, { recursive: true, force: true });

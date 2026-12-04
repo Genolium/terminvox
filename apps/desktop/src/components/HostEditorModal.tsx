@@ -1,10 +1,18 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Button, Input, Modal, Select, Switch } from "glisse";
-import { buildImportedEntities, parseOpenSshConfig, parsePuttyReg, TERMINVOX_THEMES, type EnvironmentKind } from "@terminvox/core";
+import {
+  buildImportedEntities,
+  getThemeById,
+  parseOpenSshConfig,
+  parsePuttyReg,
+  TERMINVOX_THEMES,
+  type EnvironmentKind,
+} from "@terminvox/core";
 import { useTerminvoxStore } from "../store/useTerminvoxStore";
 
 export function HostEditorModal() {
   const hostModalOpen = useTerminvoxStore((s) => s.hostModalOpen);
+  const hostModalInitialTab = useTerminvoxStore((s) => s.hostModalInitialTab);
   const editingHostId = useTerminvoxStore((s) => s.editingHostId);
   const closeHostModal = useTerminvoxStore((s) => s.closeHostModal);
   const snapshot = useTerminvoxStore((s) => s.snapshot);
@@ -26,6 +34,8 @@ export function HostEditorModal() {
   const [keyId, setKeyId] = useState<string>("");
   const [jumpHostId, setJumpHostId] = useState<string>("");
   const [themeId, setThemeId] = useState<string>("");
+  const [startupSnippetId, setStartupSnippetId] = useState<string>("");
+  const [keepAliveSec, setKeepAliveSec] = useState("15");
   const [tagsText, setTagsText] = useState("");
   const [notes, setNotes] = useState("");
   const [environment, setEnvironment] = useState<EnvironmentKind>("dev");
@@ -37,7 +47,7 @@ export function HostEditorModal() {
 
   useEffect(() => {
     if (!hostModalOpen) return;
-    setTab("host");
+    setTab(existing ? "host" : hostModalInitialTab);
     setImportResult(null);
     setSaveError(null);
     if (existing) {
@@ -51,6 +61,8 @@ export function HostEditorModal() {
       setKeyId(existing.keyId ?? "");
       setJumpHostId(existing.jumpHostId ?? "");
       setThemeId(existing.themeId ?? "");
+      setStartupSnippetId(existing.startupSnippetId ?? "");
+      setKeepAliveSec(String(existing.keepAliveSec ?? 15));
       setTagsText(existing.tags.join(", "));
       setNotes(existing.notes ?? "");
       setEnvironment(existing.environment);
@@ -67,13 +79,28 @@ export function HostEditorModal() {
       setKeyId("");
       setJumpHostId("");
       setThemeId("");
+      setStartupSnippetId("");
+      setKeepAliveSec("15");
       setTagsText("");
       setNotes("");
       setEnvironment("dev");
       setLegacyKex(false);
       setAgentForwarding(false);
     }
-  }, [hostModalOpen, existing?.id]);
+  }, [hostModalOpen, hostModalInitialTab, existing?.id]);
+
+  const selectedGroup = useMemo(
+    () => (groupId ? snapshot.groups.find((g) => g.id === groupId && !g.deleted) : undefined),
+    [groupId, snapshot.groups]
+  );
+  const selectedIdentity = useMemo(
+    () => (identityId ? snapshot.identities.find((i) => i.id === identityId && !i.deleted) : undefined),
+    [identityId, snapshot.identities]
+  );
+  const resolvedThemePreview = useMemo(
+    () => getThemeById(themeId || selectedGroup?.themeId || snapshot.defaultThemeId, snapshot.customThemes),
+    [themeId, selectedGroup?.themeId, snapshot.defaultThemeId, snapshot.customThemes]
+  );
 
   const handleSave = async () => {
     if (!label.trim() || !address.trim()) {
@@ -82,6 +109,8 @@ export function HostEditorModal() {
     }
     const rawPort = Number.parseInt(port, 10);
     const clampedPort = Number.isFinite(rawPort) ? Math.min(65535, Math.max(1, rawPort)) : 22;
+    const rawKeepAlive = Number.parseInt(keepAliveSec, 10);
+    const clampedKeepAlive = Number.isFinite(rawKeepAlive) ? Math.min(300, Math.max(0, rawKeepAlive)) : 15;
     const tags = tagsText
       .split(",")
       .map((t) => t.trim())
@@ -101,6 +130,8 @@ export function HostEditorModal() {
         keyId: keyId || undefined,
         jumpHostId: jumpHostId || undefined,
         themeId: themeId || undefined,
+        startupSnippetId: startupSnippetId || undefined,
+        keepAliveSec: clampedKeepAlive,
         tags,
         notes: notes.trim(),
         environment,
@@ -205,8 +236,15 @@ export function HostEditorModal() {
             <Input id="h-port" value={port} onValueChange={setPort} placeholder="22" />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="h-user" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Пользователь (или наследуется)</label>
-            <Input id="h-user" value={username} onValueChange={setUsername} placeholder="deploy" />
+            <label htmlFor="h-user" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
+              Пользователь ({selectedIdentity?.username || selectedGroup?.username ? `наследует: ${selectedIdentity?.username || selectedGroup?.username}` : "или наследуется"})
+            </label>
+            <Input
+              id="h-user"
+              value={username}
+              onValueChange={setUsername}
+              placeholder={selectedIdentity?.username || selectedGroup?.username || "deploy"}
+            />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <label htmlFor="h-pass" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Пароль / Passphrase</label>
@@ -291,6 +329,45 @@ export function HostEditorModal() {
                 { value: "", label: "Наследовать / Глобальная" },
                 ...snapshot.customThemes.map((t) => ({ value: t.id, label: `${t.name} (iTerm)` })),
                 ...TERMINVOX_THEMES.map((t) => ({ value: t.id, label: t.name })),
+              ]}
+            />
+            <div style={{ display: "flex", alignItems: "center", gap: 4, marginTop: 2 }}>
+              <span style={{ fontSize: 10.5, color: "var(--tvx-muted)" }}>{resolvedThemePreview.name}:</span>
+              {[
+                resolvedThemePreview.background,
+                resolvedThemePreview.foreground,
+                resolvedThemePreview.red,
+                resolvedThemePreview.green,
+                resolvedThemePreview.blue,
+                resolvedThemePreview.cyan,
+              ].map((hex, i) => (
+                <span
+                  key={i}
+                  style={{
+                    width: 12,
+                    height: 6,
+                    borderRadius: 2,
+                    background: hex,
+                    border: "1px solid var(--tvx-border)",
+                  }}
+                />
+              ))}
+            </div>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <label htmlFor="h-keepalive" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>KeepAlive (сек, 0–300)</label>
+            <Input id="h-keepalive" value={keepAliveSec} onValueChange={setKeepAliveSec} placeholder="15" />
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <label htmlFor="h-startup-snip" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Стартовый сниппет при входе</label>
+            <Select
+              id="h-startup-snip"
+              aria-label="Стартовый сниппет"
+              value={startupSnippetId}
+              onValueChange={setStartupSnippetId}
+              items={[
+                { value: "", label: "Не запускать" },
+                ...snapshot.snippets.filter((s) => !s.deleted).map((s) => ({ value: s.id, label: s.name })),
               ]}
             />
           </div>

@@ -925,4 +925,118 @@ Host *
     expect(reApi?.username).toBe("deploy");
     expect(reApi?.proxyJump).toBe("bastion-eu");
   });
+
+  it("highlights ls -la regular files properly, merges commandHistory associatively, rejects unknown KEM version & hostile SSH tokens", () => {
+    const line = "-rw-r--r-- 1 deploy deploy 2048 Dec  4 12:00 config.yaml";
+    const highlighted = highlightTerminalLine(line);
+    expect(highlighted.startsWith("\x1b[31m-rw-r--r--")).toBe(false);
+    expect(highlighted).toContain("config.yaml");
+    expect(highlighted).toContain("2048");
+
+    const hlDisabled = new TerminalSyntaxHighlighter({ enabled: false });
+    expect(hlDisabled.processChunk(line + "\n")).toBe(line + "\n");
+
+    // 3-way commandHistory associativity
+    const baseSnap = (history: string[], hlc: string): VaultSnapshot => ({
+      version: 1,
+      vaults: [{ id: "v1", name: "Default", kind: "personal", role: "owner", updatedAt: 1, hlc }],
+      groups: [],
+      hosts: [],
+      identities: [],
+      keys: [],
+      knownHosts: [],
+      tunnels: [],
+      snippets: [],
+      workspaces: [],
+      customThemes: [],
+      defaultThemeId: "terminvox-aether",
+      commandHistory: history,
+    });
+    const sa = baseSnap(["docker ps", "ls -la", "git status"], "100:0:a");
+    const sb = baseSnap(["kubectl get pods", "docker ps", "uptime"], "200:0:b");
+    const sc = baseSnap(["htop", "ls -la", "df -h"], "300:0:c");
+    const leftAssoc = mergeVaultSnapshots(mergeVaultSnapshots(sa, sb), sc);
+    const rightAssoc = mergeVaultSnapshots(sa, mergeVaultSnapshots(sb, sc));
+    expect(leftAssoc.commandHistory).toEqual(rightAssoc.commandHistory);
+    expect(mergeVaultSnapshots(sa, sb).commandHistory).toEqual(mergeVaultSnapshots(sb, sa).commandHistory);
+
+    // Unknown KEM version rejected cleanly
+    const alice = generateTeamKeypair();
+    const bob = generateTeamKeypair();
+    const vk = generateVaultKey();
+    const wrapped = wrapVaultKeyForMember(vk, bob.x25519PublicB64, "v1");
+    expect(() =>
+      unwrapVaultKeyForMember({ ...wrapped, version: 99 as never }, bob.x25519PrivateB64, "v1")
+    ).toThrow(/Unsupported wrapped vault key version/i);
+    zeroizeBytes(vk);
+    void alice;
+
+    // Multi-stanza parse preserving Port 22 and omitting HostName fallback in first block
+    const multiStanza = parseOpenSshConfig(`
+Host edge
+  Port 22
+  User ops
+
+Host edge
+  HostName 203.0.113.55
+  Port 2222
+`);
+    expect(multiStanza[0].address).toBe("203.0.113.55");
+    expect(multiStanza[0].port).toBe(22);
+
+    // Export blocks option injection (leading `-`) and comments `#`
+    const now = Date.now();
+    const hostileExport = exportHostsToOpenSshConfig([
+      {
+        id: "bad-host",
+        vaultId: "v1",
+        groupId: null,
+        label: "-oProxyCommand=calc # comment",
+        address: "-badhost",
+        port: 22,
+        protocol: "ssh",
+        environment: "dev",
+        tags: [],
+        notes: "",
+        legacyKex: false,
+        agentForwarding: false,
+        keepAliveSec: 15,
+        updatedAt: now,
+        hlc: `${now}:0:a`,
+      },
+    ]);
+    expect(hostileExport.trim()).toBe("");
+
+    // Host explicit identityId username wins over group username
+    const grp = new Map<string, HostGroup>([
+      ["g1", { id: "g1", vaultId: "v1", parentId: null, name: "Grp", username: "grpuser", updatedAt: 1, hlc: "1:0:a" }],
+    ]);
+    const ids = new Map<string, IdentityRecord>([
+      ["id1", { id: "id1", vaultId: "v1", label: "Explicit", username: "iduser", updatedAt: 1, hlc: "1:0:a" }],
+    ]);
+    const eff = resolveEffectiveHostConfig(
+      {
+        id: "h-exp",
+        vaultId: "v1",
+        groupId: "g1",
+        identityId: "id1",
+        label: "exp",
+        address: "10.0.0.1",
+        port: 22,
+        protocol: "ssh",
+        environment: "dev",
+        tags: [],
+        notes: "",
+        legacyKex: false,
+        agentForwarding: false,
+        keepAliveSec: 15,
+        updatedAt: 1,
+        hlc: "1:0:a",
+      },
+      grp,
+      ids,
+      new Map()
+    );
+    expect(eff.username).toBe("iduser");
+  });
 });

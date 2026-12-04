@@ -21,6 +21,8 @@ use tauri::{AppHandle, State};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 static NEXT_PTY_GEN: AtomicU64 = AtomicU64::new(1);
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct PtyHandle {
@@ -228,11 +230,15 @@ async fn list_local_fs(path: Option<String>) -> Result<LocalFsListResult, String
             }
             let name = item.file_name().to_string_lossy().to_string();
             let full_path = item.path();
-            let sym_meta = std::fs::symlink_metadata(&full_path);
-            let is_symlink = sym_meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
-            let meta = match std::fs::metadata(&full_path).or(sym_meta) {
+            let sym_meta = match std::fs::symlink_metadata(&full_path) {
                 Ok(m) => m,
                 Err(_) => continue,
+            };
+            let is_symlink = sym_meta.file_type().is_symlink();
+            let meta = if is_symlink {
+                std::fs::metadata(&full_path).unwrap_or(sym_meta)
+            } else {
+                sym_meta
             };
             let is_directory = meta.is_dir();
             let size = if is_directory { 0 } else { meta.len() };
@@ -343,20 +349,42 @@ fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.tvx-{}-{}.tmp",
+        ".{}.tvx-{}-{}-{}.tmp",
         target.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
         std::process::id(),
-        stamp
+        stamp,
+        seq
     );
     let tmp_path = target.with_file_name(tmp_name);
-    if let Err(e) = std::fs::write(&tmp_path, bytes) {
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.flush()
+    })();
+    if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("Не удалось записать временный файл: {e}"));
     }
-    if let Err(e) = std::fs::rename(&tmp_path, target) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("Не удалось сохранить локальный файл: {e}"));
+    for attempt in 0..5u64 {
+        match std::fs::rename(&tmp_path, target) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 4 && (e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32)) => {
+                std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("Не удалось сохранить локальный файл: {e}"));
+            }
+        }
     }
     Ok(())
 }
@@ -499,7 +527,13 @@ fn open_native_pty(
         })
         .map_err(|e| e.to_string())?;
 
-    let cmd = CommandBuilder::new(resolved_shell);
+    let mut cmd = CommandBuilder::new(resolved_shell);
+    cmd.env("TERM", "xterm-256color");
+    for (k, _) in std::env::vars() {
+        if k.starts_with("TERMINVOX_") {
+            cmd.env_remove(&k);
+        }
+    }
     let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
     let killer = child.clone_killer();
 
@@ -844,6 +878,41 @@ mod tests {
         write_bytes_atomic(&target, br#"{"ok":true}"#).unwrap();
         let count = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_concurrent_has_unique_tempfiles() {
+        let dir = std::env::temp_dir().join(format!("tvx_conc_test_{}", std::process::id()));
+        let target = std::sync::Arc::new(dir.join("shared.bin"));
+        let mut handles = Vec::new();
+        for idx in 0..8u8 {
+            let p = std::sync::Arc::clone(&target);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..10u8 {
+                    let payload = vec![idx.wrapping_add(iter); 64];
+                    write_bytes_atomic(&p, &payload).expect("concurrent atomic write must succeed");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(target.as_ref()).unwrap().len(), 64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_file_base64_bounded_rejects_oversized_file() {
+        let dir = std::env::temp_dir().join(format!("tvx_oversize_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("too-big.bin");
+        let oversized = vec![0x42u8; (super::MAX_LOCAL_TRANSFER_BYTES as usize) + 16];
+        std::fs::write(&file, &oversized).unwrap();
+        let err = super::read_file_base64_bounded(file.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("велик"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

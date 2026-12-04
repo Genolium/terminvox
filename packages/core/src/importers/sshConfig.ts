@@ -230,34 +230,65 @@ export function parseOpenSshConfig(configText: string): ImportedHostDraft[] {
     }
   }
 
-  const byAlias = new Map<string, ImportedHostDraft>();
+  interface TrackedAliasDraft {
+    draft: ImportedHostDraft;
+    hasAddress: boolean;
+    hasPort: boolean;
+    hasUser: boolean;
+    hasIdentityFile: boolean;
+    hasProxyJump: boolean;
+  }
+
+  const byAlias = new Map<string, TrackedAliasDraft>();
   for (const s of stanzas) {
     if (s.isMatch) continue;
     for (const alias of s.aliases) {
       if (!alias || /[*?!]/.test(alias)) continue;
       const existing = byAlias.get(alias);
       if (existing) {
-        if (!existing.address && s.address) existing.address = s.address;
-        if (!existing.username && (s.username || defaultUser)) existing.username = s.username || defaultUser;
-        if (existing.port === 22 && s.port) existing.port = s.port;
-        if (!existing.identityFile && s.identityFile) existing.identityFile = s.identityFile;
-        if (!existing.proxyJump && s.proxyJump) existing.proxyJump = s.proxyJump;
-        existing.localForwards.push(...s.localForwards);
+        if (!existing.hasAddress && s.address) {
+          existing.draft.address = s.address;
+          existing.hasAddress = true;
+        }
+        if (!existing.hasUser && s.username) {
+          existing.draft.username = s.username;
+          existing.hasUser = true;
+        }
+        if (!existing.hasPort && s.port !== undefined) {
+          existing.draft.port = s.port;
+          existing.hasPort = true;
+        }
+        if (!existing.hasIdentityFile && s.identityFile) {
+          existing.draft.identityFile = s.identityFile;
+          existing.hasIdentityFile = true;
+        }
+        if (!existing.hasProxyJump && s.proxyJump) {
+          existing.draft.proxyJump = s.proxyJump;
+          existing.hasProxyJump = true;
+        }
+        existing.draft.localForwards.push(...s.localForwards);
       } else {
         byAlias.set(alias, {
-          label: alias,
-          address: s.address || alias,
-          port: s.port ?? defaultPort ?? 22,
-          username: s.username ?? defaultUser,
-          identityFile: s.identityFile ?? defaultIdentityFile,
-          proxyJump: s.proxyJump ?? defaultProxyJump,
-          localForwards: [...s.localForwards],
+          hasAddress: Boolean(s.address),
+          hasPort: s.port !== undefined,
+          hasUser: Boolean(s.username),
+          hasIdentityFile: Boolean(s.identityFile),
+          hasProxyJump: Boolean(s.proxyJump),
+          draft: {
+            label: alias,
+            address: s.address || alias,
+            port: s.port ?? defaultPort ?? 22,
+            username: s.username ?? defaultUser,
+            identityFile: s.identityFile ?? defaultIdentityFile,
+            proxyJump: s.proxyJump ?? defaultProxyJump,
+            localForwards: [...s.localForwards],
+          },
         });
       }
     }
   }
 
-  return Array.from(byAlias.values());
+  return Array.from(byAlias.values()).map((entry) => entry.draft);
 }
 
 function unescapeRegString(raw: string): string {
@@ -473,7 +504,12 @@ export function buildImportedEntities(
 }
 
 function sanitizeSshToken(raw: string): string {
-  return raw.replace(/[\r\n\0]/g, "").trim();
+  const cleaned = raw
+    .replace(/[\r\n\0#!*?]/g, "")
+    .trim()
+    .replace(/\s+/g, "-");
+  if (!cleaned || cleaned.startsWith("-")) return "";
+  return cleaned;
 }
 
 /**

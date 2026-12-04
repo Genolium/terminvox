@@ -1,6 +1,6 @@
-# Аудит надёжности и безопасности Terminvox (`v2.5.0`)
+# Аудит надёжности и безопасности Terminvox (`v2.6.0`)
 
-Документ фиксирует результаты помодульных аудитов (`v2.3.0` → `v2.4.0` → `v2.5.0`) всех 6 компонентов (`@terminvox/core`, `@terminvox/transport`, `@terminvox/gateway`, `@terminvox/cli`, `@terminvox/desktop`, `src-tauri`) на гонки состояний, утечки ресурсов, необработанные исключения, проблемы с кодировками/часовыми поясами, производительность и уязвимости OWASP Top 10.
+Документ фиксирует результаты помодульных аудитов (`v2.3.0` → `v2.4.0` → `v2.5.0` → `v2.6.0`) всех 6 компонентов (`@terminvox/core`, `@terminvox/transport`, `@terminvox/gateway`, `@terminvox/cli`, `@terminvox/desktop`, `src-tauri`) на гонки состояний, утечки ресурсов, необработанные исключения, проблемы с кодировками/часовыми поясами, производительность и уязвимости OWASP Top 10.
 
 ---
 
@@ -130,3 +130,18 @@
 - **CI и тестовое покрытие**:
   - В `.github/workflows/ci.yml` добавлены `cargo test` (`verify-rust-core`) и `npm audit --omit=dev --audit-level=high`.
   - Расширены тесты: 50-итерационный фаззинг коммутативности/ассоциативности CRDT, бенчмарк `10 000` строк + ReDoS-проверка `TerminalSyntaxHighlighter`, round-trip тест `exportHostsToOpenSshConfig` без утечки паролей, тест отзыва устройств/UTF-8 SFTP/rename и отдельный fail-closed тест `{ TERMINVOX_REQUIRE_AUTH=1, TERMINVOX_DISABLE_HOST_LOCAL=1, TERMINVOX_TRUST_PROXY=1 }`.
+
+---
+
+## 6. Усиления третьего раунда и верификация (`v2.6.0`)
+
+- **Криптография, CRDT и OpenSSH (`@terminvox/core`, `useTerminvoxStore`)**:
+  - В `unwrapVaultKeyForMember()` добавлена проверка `wrapped.version` и отклонение вырожденного (all-zero) X25519 публичного ключа; облачный `syncNow` использует неизменяемый `v2` AAD `${vaultId}:${recordId}:v2`.
+  - В `mergeVaultSnapshots` и HLC используется детерминированный `canonicalJson()` для стабильного разрешения конфликтов; добавлен guard блокировки/диска в `persistSnapshot()` и очистка секретов в памяти при `loginAccount` / `lockVault`.
+  - Исправлен импорт `sshConfig.ts` (многосекционный `Port 22` и защита от инъекции аргументов `#`/`!`/`-`).
+- **Шлюз и протокол (`@terminvox/gateway`, `@terminvox/transport`)**:
+  - Уточнён `resolveClientIp()` при `TERMINVOX_TRUST_PROXY=1` (чтение крайнего правого доверенного значения `X-Forwarded-For`), единый быстрый ответ `OPTIONS 204`, пропуск чтения тела на `HEAD` статики, проверка WS-авторизации, членства `multiplayer-stdin` и владения `sessionOwners`, лимит тела `24 MiB` на `/api/sftp/write` для base64 загрузок до 15 МБ и партиционированный `syncStore`.
+  - В `WsBridgeTransport` устранены гонки статуса соединения (`ws-status`) и переподключения.
+- **Rust Tauri Core (`src-tauri/src/lib.rs`) и доступность UI (`@terminvox/desktop`)**:
+  - Проверка `symlink_metadata` перед чтением/операциями, монотонный `NEXT_TEMP_SEQ` и зачистка `TERMINVOX_*` переменных окружения при запуске дочернего PTY-шелла (`12` тестов `cargo test`).
+  - Контрастность WCAG AA подтверждена автотестами (`themeAndStore.test.ts`) на всех `63` встроенных темах, а `npm run unslop` и `npm audit --omit=dev --audit-level=high` подтверждают отсутствие уязвимостей и визуальных антипаттернов.

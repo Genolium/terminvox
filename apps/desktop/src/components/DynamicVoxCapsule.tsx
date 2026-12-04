@@ -2,6 +2,7 @@ import { Button, Glass, SegmentedControl } from "glisse";
 import {
   Code2,
   FolderSync,
+  HelpCircle,
   KeyRound,
   Lock,
   Network,
@@ -21,6 +22,7 @@ export function DynamicVoxCapsule() {
   const section = useTerminvoxStore((s) => s.section);
   const setSection = useTerminvoxStore((s) => s.setSection);
   const setPaletteOpen = useTerminvoxStore((s) => s.setPaletteOpen);
+  const setShortcutsOpen = useTerminvoxStore((s) => s.setShortcutsOpen);
   const paletteOpen = useTerminvoxStore((s) => s.paletteOpen);
   const openSettings = useTerminvoxStore((s) => s.openSettings);
   const tabCount = useTerminvoxStore((s) => s.tabs.length);
@@ -324,7 +326,7 @@ export function DynamicVoxCapsule() {
           )}
         </div>
 
-        <div title="Переключение разделов: Alt+1..Alt+6">
+        <nav aria-label="Основная навигация" title="Переключение разделов: Alt+1..Alt+6">
           <SegmentedControl
             aria-label="Разделы Terminvox"
             size="sm"
@@ -342,9 +344,16 @@ export function DynamicVoxCapsule() {
               { value: "snippets", label: "Сниппеты" },
             ]}
           />
-        </div>
+        </nav>
 
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <Button
+            size="sm"
+            aria-label="Горячие клавиши"
+            title="Горячие клавиши (? или Ctrl+/)"
+            icon={<HelpCircle size={13} strokeWidth={1.65} />}
+            onClick={() => setShortcutsOpen(true)}
+          />
           <Button
             size="sm"
             aria-label="Темы оформления"

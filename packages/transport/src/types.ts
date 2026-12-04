@@ -141,6 +141,20 @@ export interface AuditLogEntry {
   target: string;
 }
 
+export interface HostProbeTarget {
+  id: string;
+  address: string;
+  port: number;
+}
+
+export interface HostProbeResult {
+  id: string;
+  reachable: boolean;
+  rttMs?: number;
+  banner?: string;
+  error?: string;
+}
+
 export type TerminalServerEvent =
   | { type: "data"; sessionId: string; data: string }
   | { type: "exit"; sessionId: string; code: number | null }
@@ -149,6 +163,7 @@ export type TerminalServerEvent =
   | { type: "sync-update"; vaultId: string; revision: number }
   | { type: "multiplayer-meta"; roomId: string; mode: "read-only" | "read-write" }
   | { type: "multiplayer-data"; roomId: string; data: string }
+  | { type: "ws-status"; status: "connected" | "disconnected" }
   | { type: "auth-ok" }
   | { type: "auth-error"; message: string };
 
@@ -246,6 +261,7 @@ export interface TerminvoxBackend {
     osHint?: string;
     terminalTail?: string;
   }): Promise<{ command: string; explanation: string; risk: "safe" | "modifies" | "destructive" }>;
+  probeHosts(targets: HostProbeTarget[], timeoutMs?: number): Promise<HostProbeResult[]>;
 }
 
 export type HostConnectionFields = Pick<HostConfig, "address" | "port" | "username" | "password">;

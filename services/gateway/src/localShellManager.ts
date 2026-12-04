@@ -111,16 +111,28 @@ export class LocalShellManager {
 
     const outDecoder = new StringDecoder("utf8");
     const errDecoder = new StringDecoder("utf8");
-    const normalizeCrLf = (text: string) => text.replace(/\r?\n/g, "\r\n");
+    let outTrailingCr = false;
+    let errTrailingCr = false;
+    const normalizeCrLf = (text: string, state: "out" | "err") => {
+      let chunk = text;
+      const hadCr = state === "out" ? outTrailingCr : errTrailingCr;
+      if (hadCr && chunk.startsWith("\n")) {
+        chunk = chunk.slice(1);
+      }
+      const nextHadCr = chunk.endsWith("\r");
+      if (state === "out") outTrailingCr = nextHadCr;
+      else errTrailingCr = nextHadCr;
+      return chunk.replace(/\r?\n/g, "\r\n");
+    };
 
     proc.stdout.on("data", (chunk: Buffer) => {
       const text = outDecoder.write(chunk);
-      if (text) this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(text) });
+      if (text) this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(text, "out") });
     });
 
     proc.stderr.on("data", (chunk: Buffer) => {
       const text = errDecoder.write(chunk);
-      if (text) this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(text) });
+      if (text) this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(text, "err") });
     });
 
     proc.on("error", (err) => {
@@ -134,8 +146,8 @@ export class LocalShellManager {
       const remOut = outDecoder.end();
       const remErr = errDecoder.end();
       if (this.sessions.get(req.sessionId) !== session) return;
-      if (remOut) this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(remOut) });
-      if (remErr) this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(remErr) });
+      if (remOut) this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(remOut, "out") });
+      if (remErr) this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(remErr, "err") });
       this.sessions.delete(req.sessionId);
       this.emit({ type: "exit", sessionId: req.sessionId, code });
     });

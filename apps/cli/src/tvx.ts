@@ -4,10 +4,14 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
-import { parseOpenSshConfig, parseQuickConnect } from "@terminvox/core";
+import { parseOpenSshConfig, parseQuickConnect, TERMINVOX_THEMES } from "@terminvox/core";
 import { WsBridgeTransport, normalizeGatewayUrl } from "@terminvox/transport";
 
-const args = process.argv.slice(2);
+const CLI_VERSION = "2.6.0";
+
+const rawArgs = process.argv.slice(2);
+const jsonMode = rawArgs.includes("--json");
+const args = rawArgs.filter((a) => a !== "--json");
 const cmd = args[0] || "--help";
 const gatewayUrl = normalizeGatewayUrl(process.env.TERMINVOX_GATEWAY_URL || "http://127.0.0.1:47821");
 const tokenDir = path.join(os.homedir(), ".terminvox");
@@ -15,6 +19,20 @@ const tokenFile = path.join(tokenDir, "cli-token");
 
 function stripAnsiControls(raw: string): string {
   return String(raw).replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|[\x00-\x1f\x7f]/g, "");
+}
+
+function formatSafeTimestamp(tsVal: unknown): string {
+  if (typeof tsVal !== "number" || !Number.isFinite(tsVal)) return "unknown-time";
+  const d = new Date(tsVal);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : "unknown-time";
+}
+
+function printOutput(data: unknown, humanText?: string): void {
+  if (jsonMode || humanText === undefined) {
+    console.log(JSON.stringify(data, null, 2));
+  } else {
+    console.log(humanText);
+  }
 }
 
 async function resolvePasswordArg(rawArg: string | undefined): Promise<string> {
@@ -72,23 +90,48 @@ function warnIfInsecureRemoteHttp(urlStr: string): void {
   }
 }
 
+function parseProbeTargets(rawTargets: string[]) {
+  if (rawTargets.length === 0) {
+    throw new Error("Usage: tvx probe <host[:port]> [host2[:port] ...] [--json]");
+  }
+  return rawTargets.map((item, idx) => {
+    const clean = item.trim();
+    const lastColon = clean.lastIndexOf(":");
+    let address = clean;
+    let port = 22;
+    if (lastColon > 0 && !clean.includes("]")) {
+      const p = Number.parseInt(clean.slice(lastColon + 1), 10);
+      if (Number.isInteger(p) && p >= 1 && p <= 65535) {
+        address = clean.slice(0, lastColon);
+        port = p;
+      }
+    }
+    return { id: `cli_${idx}`, address, port };
+  });
+}
+
 function printHelp() {
-  console.log(`Terminvox Companion CLI (tvx) v2.5.0
+  console.log(`Terminvox Companion CLI (tvx) v${CLI_VERSION}
 
 Usage:
-  tvx health                                  Check local/remote Terminvox gateway status
-  tvx doctor                                  Run diagnostics on gateway, token, and ~/.ssh/config
-  tvx register <email> [password|-]           Register a VoxSync account (supports TVX_PASSWORD or stdin)
-  tvx login <email> [password|-]              Sign in to VoxSync (supports TVX_PASSWORD or stdin)
-  tvx whoami                                  Show current authenticated user & active devices
-  tvx logout                                  Revoke saved CLI session token
-  tvx logout-all                              Revoke all other active device sessions
-  tvx audit                                   List recent connection & auth audit events
-  tvx tunnels                                 List active SSH port-forwarding tunnels
-  tvx keygen [ed25519|rsa|ecdsa] [--out PATH] Generate a new OpenSSH keypair via gateway
-  tvx import-ssh-config                       Parse ~/.ssh/config and list discovered hosts
-  tvx parse <quick-connect-cmd>               Parse an ssh quick-connect command string
-  tvx --help                                  Show this help message
+  tvx health [--json]                          Check local/remote Terminvox gateway status
+  tvx doctor [--json]                          Run diagnostics on gateway, token, and ~/.ssh/config
+  tvx probe <host[:port]> [...] [--json]       Test TCP reachability & SSH banners via gateway
+  tvx register <email> [password|-]            Register a VoxSync account (supports TVX_PASSWORD or stdin)
+  tvx login <email> [password|-]               Sign in to VoxSync (supports TVX_PASSWORD or stdin)
+  tvx whoami                                   Show current authenticated user & active devices
+  tvx logout                                   Revoke saved CLI session token
+  tvx logout-all                               Revoke all other active device sessions
+  tvx audit [--json]                           List recent connection & auth audit events
+  tvx tunnels [--json]                         List active SSH port-forwarding tunnels
+  tvx tunnel stop <ruleId>                     Stop an active SSH tunnel by rule ID
+  tvx themes [query] [--json]                  List built-in terminal color themes
+  tvx ai <prompt...> [--json]                  Ask VoxAI (uses TVX_AI_PROVIDER/TVX_AI_KEY/TVX_AI_MODEL)
+  tvx keygen [ed25519|rsa|ecdsa] [--out PATH]  Generate a new OpenSSH keypair via gateway
+  tvx import-ssh-config [--json]               Parse ~/.ssh/config and list discovered hosts
+  tvx parse <quick-connect-cmd>                Parse an ssh quick-connect command string
+  tvx --version                                Show CLI version
+  tvx --help                                   Show this help message
 `);
 }
 
@@ -103,9 +146,15 @@ async function main() {
       printHelp();
       return;
 
+    case "--version":
+    case "-v":
+    case "version":
+      printOutput({ name: "tvx", version: CLI_VERSION }, `tvx v${CLI_VERSION}`);
+      return;
+
     case "health": {
       const h = await transport.health();
-      console.log(JSON.stringify(h, null, 2));
+      printOutput(h);
       return;
     }
 
@@ -117,7 +166,7 @@ async function main() {
       warnIfInsecureRemoteHttp(gatewayUrl);
       const res = await transport.authRegister({ email, password, deviceName: "tvx-cli" });
       await saveToken(res.token);
-      console.log(`Registered and logged in as ${res.user.email} (${res.user.id})`);
+      printOutput(res.user, `Registered and logged in as ${res.user.email} (${res.user.id})`);
       return;
     }
 
@@ -129,13 +178,13 @@ async function main() {
       warnIfInsecureRemoteHttp(gatewayUrl);
       const res = await transport.authLogin({ email, password, deviceName: "tvx-cli" });
       await saveToken(res.token);
-      console.log(`Logged in as ${res.user.email}`);
+      printOutput(res.user, `Logged in as ${res.user.email}`);
       return;
     }
 
     case "whoami": {
       const me = await transport.authMe();
-      console.log(JSON.stringify(me, null, 2));
+      printOutput(me);
       return;
     }
 
@@ -145,67 +194,137 @@ async function main() {
       } finally {
         await saveToken(null);
       }
-      console.log("Logged out.");
+      printOutput({ ok: true }, "Logged out.");
       return;
     }
 
     case "logout-all": {
       const res = await transport.authLogoutAll();
-      console.log(`Revoked ${res.revoked} other active device session(s).`);
+      printOutput(res, `Revoked ${res.revoked} other active device session(s).`);
       return;
     }
 
     case "doctor": {
-      console.log(`Gateway URL: ${gatewayUrl}`);
+      const report: Record<string, unknown> = { gatewayUrl, ok: false, cliVersion: CLI_VERSION };
+      const lines: string[] = [`Gateway URL: ${gatewayUrl}`];
       try {
         const h = await transport.health();
-        console.log(`[OK] Gateway healthy (v${h.version}, platform=${h.platform})`);
+        report.ok = true;
+        report.gateway = h;
+        lines.push(`[OK] Gateway healthy (v${h.version}, platform=${h.platform})`);
       } catch (err) {
-        console.log(`[FAIL] Gateway unreachable: ${err instanceof Error ? err.message : String(err)}`);
+        const msg = err instanceof Error ? err.message : String(err);
+        report.gatewayError = msg;
+        lines.push(`[FAIL] Gateway unreachable: ${msg}`);
         process.exitCode = 1;
       }
       if (token) {
         try {
           const me = await transport.authMe();
-          console.log(`[OK] Token valid for ${me.user.email} (${me.devices.length} active device(s))`);
+          report.user = me.user.email;
+          report.devices = me.devices.length;
+          lines.push(`[OK] Token valid for ${me.user.email} (${me.devices.length} active device(s))`);
         } catch (err) {
-          console.log(`[WARN] Saved CLI token invalid/expired: ${err instanceof Error ? err.message : String(err)}`);
+          const msg = err instanceof Error ? err.message : String(err);
+          report.tokenError = msg;
+          lines.push(`[WARN] Saved CLI token invalid/expired: ${msg}`);
         }
       } else {
-        console.log(`[INFO] No saved CLI token at ${tokenFile}`);
+        lines.push(`[INFO] No saved CLI token at ${tokenFile}`);
       }
       const sshCfg = path.join(os.homedir(), ".ssh", "config");
       try {
         const raw = await fs.readFile(sshCfg, "utf8");
-        console.log(`[OK] Readable ${sshCfg} (${parseOpenSshConfig(raw).length} host block(s))`);
+        const count = parseOpenSshConfig(raw).length;
+        report.sshConfigHosts = count;
+        lines.push(`[OK] Readable ${sshCfg} (${count} host block(s))`);
       } catch {
-        console.log(`[INFO] No readable ${sshCfg}`);
+        lines.push(`[INFO] No readable ${sshCfg}`);
       }
+      printOutput(report, lines.join("\n"));
+      return;
+    }
+
+    case "probe": {
+      const targets = parseProbeTargets(args.slice(1));
+      const results = await transport.probeHosts(targets);
+      const lines = results.map((r, i) => {
+        const target = targets[i];
+        const status = r.reachable ? `OK (${r.rttMs ?? 0} ms)` : `UNREACHABLE (${stripAnsiControls(r.error || "failed")})`;
+        const banner = r.banner ? ` [${stripAnsiControls(r.banner)}]` : "";
+        return `${target.address}:${target.port} -> ${status}${banner}`;
+      });
+      printOutput(results, lines.join("\n"));
       return;
     }
 
     case "audit": {
       const { logs } = await transport.listAuditLogs();
       if (logs.length === 0) {
-        console.log("No audit events recorded.");
+        printOutput([], "No audit events recorded.");
         return;
       }
-      for (const l of logs.slice(0, 20)) {
-        const ts = Number.isFinite(l.timestamp) ? new Date(l.timestamp).toISOString() : "unknown-time";
-        console.log(`${ts} [${stripAnsiControls(l.actorEmail)}] ${stripAnsiControls(l.action)} -> ${stripAnsiControls(l.target)}`);
-      }
+      const lines = logs.slice(0, 20).map((l) => {
+        const ts = formatSafeTimestamp(l.timestamp);
+        return `${ts} [${stripAnsiControls(l.actorEmail)}] ${stripAnsiControls(l.action)} -> ${stripAnsiControls(l.target)}`;
+      });
+      printOutput(logs, lines.join("\n"));
       return;
     }
 
     case "tunnels": {
       const list = await transport.listTunnels();
       if (list.length === 0) {
-        console.log("No active tunnels.");
+        printOutput([], "No active tunnels.");
         return;
       }
-      for (const t of list) {
-        console.log(`${t.direction.toUpperCase()} ${t.bindAddress}:${t.localPort} -> ${t.targetHost}:${t.targetPort} [${t.status}]`);
+      const lines = list.map(
+        (t) => `${t.ruleId}: ${t.direction.toUpperCase()} ${t.bindAddress}:${t.localPort} -> ${t.targetHost}:${t.targetPort} [${t.status}]`
+      );
+      printOutput(list, lines.join("\n"));
+      return;
+    }
+
+    case "tunnel": {
+      const sub = args[1];
+      const ruleId = args[2];
+      if (sub !== "stop" || !ruleId) {
+        throw new Error("Usage: tvx tunnel stop <ruleId>");
       }
+      await transport.stopTunnel(ruleId);
+      printOutput({ stopped: ruleId }, `Stopped tunnel ${ruleId}`);
+      return;
+    }
+
+    case "themes": {
+      const q = args.slice(1).join(" ").trim().toLowerCase();
+      const matched = TERMINVOX_THEMES.filter(
+        (t) => !q || t.id.toLowerCase().includes(q) || t.name.toLowerCase().includes(q) || t.category.includes(q)
+      );
+      const lines = matched.map((t) => `${t.id.padEnd(24)} ${t.name.padEnd(26)} [${t.isDark ? "dark" : "light"} · ${t.category}]`);
+      printOutput(
+        matched.map((t) => ({ id: t.id, name: t.name, category: t.category, isDark: t.isDark })),
+        lines.join("\n")
+      );
+      return;
+    }
+
+    case "ai": {
+      const prompt = args.slice(1).join(" ").trim();
+      if (!prompt) throw new Error("Usage: tvx ai <prompt...>");
+      const rawProv = (process.env.TVX_AI_PROVIDER || "ollama").toLowerCase();
+      const provider = rawProv === "gemini" || rawProv === "openai" ? rawProv : "ollama";
+      const res = await transport.askVoxAi({
+        provider,
+        apiKey: process.env.TVX_AI_KEY || undefined,
+        endpoint: process.env.TVX_AI_ENDPOINT || undefined,
+        model: process.env.TVX_AI_MODEL || undefined,
+        prompt,
+      });
+      printOutput(
+        res,
+        `[${res.risk.toUpperCase()}] ${stripAnsiControls(res.command)}\n${stripAnsiControls(res.explanation)}`
+      );
       return;
     }
 
@@ -218,6 +337,10 @@ async function main() {
         throw new Error(`Unsupported algorithm "${rawAlgo}". Use ed25519, rsa, or ecdsa.`);
       }
       const kp = await transport.generateSshKey(rawAlgo, positional[1] || "tvx-cli");
+      if (jsonMode) {
+        printOutput(kp);
+        return;
+      }
       console.log(`Algorithm:   ${kp.algorithm}`);
       console.log(`Fingerprint: ${kp.fingerprintSha256}`);
       console.log(`Public Key:\n${kp.publicKey}`);
@@ -238,10 +361,11 @@ async function main() {
       const cfgPath = path.join(os.homedir(), ".ssh", "config");
       const raw = await fs.readFile(cfgPath, "utf8");
       const drafts = parseOpenSshConfig(raw);
-      console.log(`Parsed ${drafts.length} hosts from ${cfgPath}:`);
-      for (const d of drafts) {
-        console.log(`  - ${d.label}: ${d.username || "root"}@${d.address}:${d.port}`);
-      }
+      const lines = [
+        `Parsed ${drafts.length} hosts from ${cfgPath}:`,
+        ...drafts.map((d) => `  - ${d.label}: ${d.username || "root"}@${d.address}:${d.port}`),
+      ];
+      printOutput(drafts, lines.join("\n"));
       return;
     }
 

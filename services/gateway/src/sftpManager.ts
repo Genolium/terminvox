@@ -12,7 +12,21 @@ const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_WRITE_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_LOCAL_ENTRIES = 5_000;
 const STAT_CONCURRENCY = 32;
+const DELETE_CONCURRENCY = 8;
+const SFTP_STREAM_IDLE_MS = 60_000;
 const PROGRESS_THROTTLE_MS = 150;
+
+function sftpCall<T>(invoke: (cb: (err: Error | null | undefined, res: T) => void) => void): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    invoke((err, res) => (err ? reject(err) : resolve(res)));
+  });
+}
+
+function sftpVoidCall(invoke: (cb: (err?: Error | null) => void) => void): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    invoke((err) => (err ? reject(err) : resolve()));
+  });
+}
 
 function isRegularMode(mode: number): boolean {
   return (mode & 0o170000) === 0o100000;
@@ -61,18 +75,40 @@ export class SftpManager {
     }
 
     const promise: Promise<SFTPWrapper> = new Promise<SFTPWrapper>((resolve, reject) => {
+      let settled = false;
+      const evict = () => {
+        if (this.sftpCache.get(sessionId) === promise) {
+          this.sftpCache.delete(sessionId);
+        }
+      };
+      const onSshGone = () => {
+        evict();
+        if (!settled) {
+          settled = true;
+          reject(new Error(`SSH connection closed before SFTP ready: ${sessionId}`));
+        }
+      };
+      session.client.once("close", onSshGone);
+      session.client.once("error", onSshGone);
+
       session.client.sftp((err, sftp) => {
-        if (err) {
-          if (this.sftpCache.get(sessionId) === promise) {
-            this.sftpCache.delete(sessionId);
+        session.client.off("close", onSshGone);
+        session.client.off("error", onSshGone);
+        if (settled) {
+          if (sftp) {
+            try {
+              sftp.end();
+            } catch {
+              // Ignore
+            }
           }
+          return;
+        }
+        settled = true;
+        if (err) {
+          evict();
           reject(err);
         } else {
-          const evict = () => {
-            if (this.sftpCache.get(sessionId) === promise) {
-              this.sftpCache.delete(sessionId);
-            }
-          };
           sftp.on("close", evict);
           sftp.on("error", evict);
           resolve(sftp);
@@ -163,16 +199,28 @@ export class SftpManager {
       const chunks: Buffer[] = [];
       let total = 0;
       const rs = sftp.createReadStream(safePath);
+      const timer = setTimeout(() => {
+        rs.destroy(new Error("SFTP read stream timed out"));
+      }, SFTP_STREAM_IDLE_MS);
+      const bump = () => timer.refresh?.();
       rs.on("data", (c: Buffer) => {
+        bump();
         total += c.length;
         if (total > MAX_READ_FILE_BYTES) {
+          clearTimeout(timer);
           rs.destroy(new Error("File exceeded read limit"));
           return;
         }
         chunks.push(c);
       });
-      rs.on("error", reject);
-      rs.on("end", () => resolve(Buffer.concat(chunks).toString(encoding)));
+      rs.once("error", (err: Error) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      rs.once("end", () => {
+        clearTimeout(timer);
+        resolve(Buffer.concat(chunks).toString(encoding));
+      });
     });
     return { path: safePath, content, encoding };
   }
@@ -232,9 +280,7 @@ export class SftpManager {
   async mkdir(sessionId: string, remotePath: string): Promise<void> {
     const safePath = assertValidRemotePath(remotePath);
     const sftp = await this.getSftp(sessionId);
-    await new Promise<void>((resolve, reject) => {
-      sftp.mkdir(safePath, (err) => (err ? reject(err) : resolve()));
-    });
+    await sftpVoidCall((cb) => sftp.mkdir(safePath, cb));
   }
 
   async delete(sessionId: string, remotePath: string, isDir: boolean, depth = 0): Promise<void> {
@@ -242,34 +288,34 @@ export class SftpManager {
       throw new Error("Превышена максимальная глубина рекурсивного удаления (64)");
     }
     const safePath = assertValidRemotePath(remotePath);
+    const norm = path.posix.normalize(safePath.trim());
+    if (norm === "/" || norm === "." || norm === ".." || norm === "") {
+      throw new Error("Запрещено удаление корневой или относительной системной директории");
+    }
     const sftp = await this.getSftp(sessionId);
-    // Check lstat so we never recursively descend through symlinks
-    const lstatMode = await new Promise<number | null>((resolve) => {
-      sftp.lstat(safePath, (err, st) => resolve(err ? null : st.mode));
-    });
-    const isSymlink = lstatMode !== null && (lstatMode & 0o170000) === 0o120000;
-    if (!isDir || isSymlink) {
-      await new Promise<void>((resolve, reject) => {
-        sftp.unlink(safePath, (err) => (err ? reject(err) : resolve()));
-      });
+    // Fail closed if lstat fails so we never recursively descend into unresolved symlinks
+    const lstat = await sftpCall<{ mode: number }>((cb) => sftp.lstat(safePath, cb));
+    const isSymlink = (lstat.mode & 0o170000) === 0o120000;
+    const realIsDir = (lstat.mode & 0o170000) === 0o040000;
+    if (!isDir || isSymlink || !realIsDir) {
+      await sftpVoidCall((cb) => sftp.unlink(safePath, cb));
       return;
     }
     const listing = await this.listRemote(sessionId, safePath);
-    for (const child of listing.entries) {
-      await this.delete(sessionId, child.path, child.isDirectory && !child.isSymlink, depth + 1);
+    for (let i = 0; i < listing.entries.length; i += DELETE_CONCURRENCY) {
+      const batch = listing.entries.slice(i, i + DELETE_CONCURRENCY);
+      await Promise.all(
+        batch.map((child) => this.delete(sessionId, child.path, child.isDirectory && !child.isSymlink, depth + 1))
+      );
     }
-    await new Promise<void>((resolve, reject) => {
-      sftp.rmdir(safePath, (err) => (err ? reject(err) : resolve()));
-    });
+    await sftpVoidCall((cb) => sftp.rmdir(safePath, cb));
   }
 
   async rename(sessionId: string, oldPath: string, newPath: string): Promise<void> {
     const safeOld = assertValidRemotePath(oldPath, "oldPath");
     const safeNew = assertValidRemotePath(newPath, "newPath");
     const sftp = await this.getSftp(sessionId);
-    await new Promise<void>((resolve, reject) => {
-      sftp.rename(safeOld, safeNew, (err) => (err ? reject(err) : resolve()));
-    });
+    await sftpVoidCall((cb) => sftp.rename(safeOld, safeNew, cb));
   }
 
   async chmod(sessionId: string, remotePath: string, octalMode: string): Promise<void> {
@@ -279,9 +325,7 @@ export class SftpManager {
     }
     const sftp = await this.getSftp(sessionId);
     const numeric = Number.parseInt(octalMode, 8);
-    await new Promise<void>((resolve, reject) => {
-      sftp.chmod(safePath, numeric, (err) => (err ? reject(err) : resolve()));
-    });
+    await sftpVoidCall((cb) => sftp.chmod(safePath, numeric, cb));
   }
 
   private trackTransfer(
@@ -294,8 +338,14 @@ export class SftpManager {
     const transferId = `tx_${crypto.randomBytes(6).toString("hex")}`;
     let bytesSent = 0;
     let lastEmitAt = 0;
+    const idleTimer = setTimeout(() => {
+      if ("destroy" in rs && typeof rs.destroy === "function") {
+        rs.destroy(new Error("Transfer stream idle timeout"));
+      }
+    }, SFTP_STREAM_IDLE_MS);
 
     rs.on("data", (chunk: string | Buffer) => {
+      idleTimer.refresh?.();
       bytesSent += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
       const now = Date.now();
       if (now - lastEmitAt >= PROGRESS_THROTTLE_MS) {
@@ -306,10 +356,13 @@ export class SftpManager {
 
     return pipeline(rs, ws).then(
       () => {
-        this.emit({ type: "transfer", sessionId, transferId, fileName, bytesSent: totalBytes, totalBytes, status: "done" });
-        return { bytes: totalBytes };
+        clearTimeout(idleTimer);
+        const finalBytes = bytesSent > 0 ? bytesSent : totalBytes;
+        this.emit({ type: "transfer", sessionId, transferId, fileName, bytesSent: finalBytes, totalBytes: finalBytes, status: "done" });
+        return { bytes: finalBytes };
       },
       (err) => {
+        clearTimeout(idleTimer);
         this.emit({ type: "transfer", sessionId, transferId, fileName, bytesSent, totalBytes, status: "error" });
         throw err;
       }

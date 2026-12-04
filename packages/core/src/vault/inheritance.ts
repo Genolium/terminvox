@@ -159,7 +159,13 @@ export function resolveEffectiveHostConfig(
     rawIdentity && !rawIdentity.deleted && rawIdentity.vaultId === host.vaultId ? rawIdentity : undefined;
   const effectiveIdentityId = identity?.id;
 
-  const resolvedUsername = username || nonEmpty(identity?.username) || "root";
+  const explicitIdentitySelected = Boolean(hostIdRef && identity);
+  const resolvedUsername =
+    hostUser ||
+    (explicitIdentitySelected ? nonEmpty(identity?.username) : undefined) ||
+    username ||
+    nonEmpty(identity?.username) ||
+    "root";
   const resolvedPassword = nonEmpty(host.password) ?? nonEmpty(identity?.password);
   const candidateKeyId = keyId ?? nonEmpty(identity?.keyId);
   const rawKey = candidateKeyId ? keysById.get(candidateKeyId) : undefined;

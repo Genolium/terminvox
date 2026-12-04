@@ -1,0 +1,544 @@
+import { useState, type RefObject } from "react";
+import { Button, Checkbox, Dialog, Glass, Input, Modal, Progress, Select } from "glisse";
+import { X } from "lucide-react";
+import type { SshKeyRecord } from "@terminvox/core";
+import type { VoxPulseMetrics } from "@terminvox/transport";
+import type { LiveSession } from "../../store/useTerminvoxStore";
+import type { AiSuggestionResult, SearchMatchState } from "./xtermHelpers";
+
+export function TerminalSearchBar({
+  searchBoxRef,
+  searchTerm,
+  caseSensitive,
+  useRegex,
+  matchState,
+  onChangeTerm,
+  onToggleCaseSensitive,
+  onToggleRegex,
+  onFindPrev,
+  onFindNext,
+  onClose,
+}: {
+  searchBoxRef: RefObject<HTMLDivElement | null>;
+  searchTerm: string;
+  caseSensitive: boolean;
+  useRegex: boolean;
+  matchState: SearchMatchState | null;
+  onChangeTerm: (val: string) => void;
+  onToggleCaseSensitive: () => void;
+  onToggleRegex: () => void;
+  onFindPrev: () => void;
+  onFindNext: () => void;
+  onClose: () => void;
+}) {
+  const counterLabel =
+    !searchTerm.trim()
+      ? ""
+      : matchState && matchState.resultCount > 0
+        ? matchState.resultIndex >= 0
+          ? `${matchState.resultIndex + 1} / ${matchState.resultCount}`
+          : `${matchState.resultCount} совп.`
+        : "0 / 0";
+
+  return (
+    <div
+      ref={searchBoxRef}
+      role="search"
+      aria-label="Поиск в терминале"
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          onClose();
+        } else if (e.key === "Enter" && searchTerm) {
+          e.preventDefault();
+          if (e.shiftKey) onFindPrev();
+          else onFindNext();
+        }
+      }}
+      style={{
+        padding: "6px 14px",
+        background: "var(--tvx-surface)",
+        borderBottom: "1px solid var(--tvx-border)",
+        display: "flex",
+        gap: 6,
+        alignItems: "center",
+        flexWrap: "wrap",
+      }}
+    >
+      <div style={{ flex: "1 1 200px", minWidth: 160 }}>
+        <Input
+          aria-label="Поиск в терминале"
+          size="sm"
+          value={searchTerm}
+          onValueChange={onChangeTerm}
+          placeholder="Поиск по выводу (Enter / Shift+Enter / Esc)..."
+        />
+      </div>
+      {counterLabel && (
+        <span
+          aria-live="polite"
+          style={{
+            fontFamily: "var(--tvx-mono)",
+            fontSize: 11.5,
+            color: matchState && matchState.resultCount > 0 ? "var(--tvx-text-secondary)" : "var(--tvx-danger)",
+            padding: "0 4px",
+            whiteSpace: "nowrap",
+          }}
+        >
+          {counterLabel}
+        </span>
+      )}
+      <Button
+        size="sm"
+        variant={caseSensitive ? "filled" : "glass"}
+        aria-pressed={caseSensitive}
+        aria-label="Учитывать регистр"
+        title="Учитывать регистр"
+        onClick={onToggleCaseSensitive}
+      >
+        Aa
+      </Button>
+      <Button
+        size="sm"
+        variant={useRegex ? "filled" : "glass"}
+        aria-pressed={useRegex}
+        aria-label="Регулярное выражение"
+        title="Регулярное выражение"
+        onClick={onToggleRegex}
+      >
+        .*
+      </Button>
+      <Button size="sm" onClick={onFindPrev}>
+        Назад
+      </Button>
+      <Button size="sm" onClick={onFindNext}>
+        Далее
+      </Button>
+      <Button size="sm" aria-label="Закрыть поиск" onClick={onClose}>
+        Закрыть
+      </Button>
+    </div>
+  );
+}
+
+export function VoxAiDrawer({
+  aiPrompt,
+  aiBusy,
+  aiError,
+  aiResult,
+  osHint,
+  onChangePrompt,
+  onSubmitPrompt,
+  onExplainError,
+  onInsertCommand,
+  onClose,
+}: {
+  aiPrompt: string;
+  aiBusy: boolean;
+  aiError: string | null;
+  aiResult: AiSuggestionResult | null;
+  osHint?: string;
+  onChangePrompt: (val: string) => void;
+  onSubmitPrompt: () => void;
+  onExplainError: () => void;
+  onInsertCommand: (cmd: string) => void;
+  onClose: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  const riskColor =
+    aiResult?.risk === "destructive"
+      ? "var(--tvx-danger)"
+      : aiResult?.risk === "modifies"
+        ? "var(--tvx-warning)"
+        : "var(--tvx-emerald)";
+
+  const riskLabel =
+    aiResult?.risk === "destructive"
+      ? "ОПАСНАЯ"
+      : aiResult?.risk === "modifies"
+        ? "ИЗМЕНЯЕТ СИСТЕМУ"
+        : "БЕЗОПАСНАЯ";
+
+  return (
+    <div style={{ position: "absolute", bottom: 18, left: 18, right: 18, zIndex: 25 }}>
+      <Glass variant="regular" style={{ borderRadius: 16, padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <div style={{ flex: "1 1 220px", minWidth: 180 }}>
+            <Input
+              aria-label="Запрос к VoxAI"
+              size="sm"
+              value={aiPrompt}
+              onValueChange={onChangePrompt}
+              placeholder={`Опишите задачу (${osHint || "Linux/POSIX"})...`}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") onSubmitPrompt();
+                if (e.key === "Escape") onClose();
+              }}
+            />
+          </div>
+          <Button size="sm" variant="filled" loading={aiBusy} onClick={onSubmitPrompt}>
+            Сгенерировать
+          </Button>
+          <Button size="sm" disabled={aiBusy} onClick={onExplainError} title="Проанализировать последний вывод терминала">
+            Объяснить ошибку
+          </Button>
+          <Button size="sm" aria-label="Скрыть VoxAI" onClick={onClose}>
+            Скрыть
+          </Button>
+        </div>
+
+        {aiError && (
+          <div role="alert" style={{ fontSize: 12, color: "var(--tvx-danger)" }}>
+            {aiError}
+          </div>
+        )}
+
+        {aiResult && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              padding: "10px 12px",
+              borderRadius: 10,
+              background: "var(--tvx-surface)",
+              border: "1px solid var(--tvx-border)",
+              gap: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ flex: "1 1 240px", minWidth: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4, flexWrap: "wrap" }}>
+                <span
+                  style={{
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    padding: "1px 7px",
+                    borderRadius: 999,
+                    border: `1px solid ${riskColor}`,
+                    color: riskColor,
+                  }}
+                >
+                  {riskLabel}
+                </span>
+                <code
+                  style={{
+                    fontFamily: "var(--tvx-mono)",
+                    fontSize: 12.5,
+                    color: "var(--tvx-emerald)",
+                    wordBreak: "break-all",
+                  }}
+                >
+                  {aiResult.command}
+                </code>
+              </div>
+              <div style={{ fontSize: 12, color: "var(--tvx-text-secondary)" }}>{aiResult.explanation}</div>
+            </div>
+            <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+              <Button
+                size="sm"
+                onClick={async () => {
+                  await navigator.clipboard?.writeText(aiResult.command).catch(() => {});
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1400);
+                }}
+              >
+                {copied ? "Скопировано" : "Копировать"}
+              </Button>
+              <Button size="sm" variant="filled" onClick={() => onInsertCommand(aiResult.command)}>
+                Вставить
+              </Button>
+            </div>
+          </div>
+        )}
+      </Glass>
+    </div>
+  );
+}
+
+export function VoxPulsePanel({
+  pulseData,
+  pulseError,
+  onRefresh,
+  onClose,
+}: {
+  pulseData: VoxPulseMetrics | null;
+  pulseError: string | null;
+  onRefresh: () => void;
+  onClose: () => void;
+}) {
+  const memPercent =
+    pulseData && pulseData.memTotalMb > 0
+      ? Math.min(100, Math.round((pulseData.memUsedMb / pulseData.memTotalMb) * 100))
+      : 0;
+
+  return (
+    <div style={{ position: "absolute", top: 48, right: 14, width: 320, maxWidth: "calc(100vw - 28px)", zIndex: 25 }}>
+      <Glass variant="regular" style={{ borderRadius: 16, padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+          <div>
+            <div style={{ fontWeight: 600, fontSize: 13.5 }}>VoxPulse Телеметрия</div>
+            <div style={{ fontSize: 11, color: "var(--tvx-muted)" }}>Автообновление 5с</div>
+          </div>
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <Button size="sm" onClick={onRefresh}>
+              Обновить
+            </Button>
+            <Button
+              size="sm"
+              aria-label="Закрыть VoxPulse"
+              icon={<X size={13} strokeWidth={1.8} />}
+              onClick={onClose}
+            />
+          </div>
+        </div>
+
+        {pulseError && (
+          <div role="alert" style={{ fontSize: 12, color: "var(--tvx-danger)" }}>
+            {pulseError}
+          </div>
+        )}
+
+        {pulseData && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 9, fontSize: 12.5 }}>
+            <div>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+                <span style={{ color: "var(--tvx-muted)" }}>Загрузка CPU</span>
+                <span style={{ fontFamily: "var(--tvx-mono)" }}>{pulseData.cpuPercent}%</span>
+              </div>
+              <Progress aria-label="Загрузка CPU" value={pulseData.cpuPercent} max={100} />
+            </div>
+
+            <div>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+                <span style={{ color: "var(--tvx-muted)" }}>ОЗУ (RAM)</span>
+                <span style={{ fontFamily: "var(--tvx-mono)" }}>
+                  {pulseData.memUsedMb} / {pulseData.memTotalMb} МБ ({memPercent}%)
+                </span>
+              </div>
+              <Progress aria-label="Использование ОЗУ" value={memPercent} max={100} />
+            </div>
+
+            <div>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+                <span style={{ color: "var(--tvx-muted)" }}>Диск ({pulseData.diskMount})</span>
+                <span style={{ fontFamily: "var(--tvx-mono)" }}>{pulseData.diskUsedPercent}%</span>
+              </div>
+              <Progress aria-label="Использование диска" value={pulseData.diskUsedPercent} max={100} />
+            </div>
+
+            <div style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Uptime: {pulseData.uptimeText}</div>
+
+            {pulseData.containers.length > 0 && (
+              <div style={{ borderTop: "1px solid var(--tvx-border)", paddingTop: 8 }}>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>Docker ({pulseData.containers.length})</div>
+                {pulseData.containers.map((c) => (
+                  <div key={c.name} style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-text-secondary)" }}>
+                    {c.name} — {c.status}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </Glass>
+    </div>
+  );
+}
+
+export function InteractiveAuthOverlay({
+  session,
+  keys,
+  promptKeyId,
+  promptPassword,
+  saveCredentials,
+  authError,
+  authBusy,
+  isMobileViewport,
+  onChangeKeyId,
+  onChangePassword,
+  onChangeSaveCredentials,
+  onCancel,
+  onSubmit,
+}: {
+  session: LiveSession;
+  keys: SshKeyRecord[];
+  promptKeyId: string;
+  promptPassword: string;
+  saveCredentials: boolean;
+  authError: string | null;
+  authBusy: boolean;
+  isMobileViewport: boolean;
+  onChangeKeyId: (val: string) => void;
+  onChangePassword: (val: string) => void;
+  onChangeSaveCredentials: (val: boolean) => void;
+  onCancel: () => void;
+  onSubmit: () => void;
+}) {
+  return (
+    <div
+      style={{
+        position: "absolute",
+        inset: isMobileViewport ? 12 : 40,
+        zIndex: 20,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        background: "var(--tvx-overlay)",
+        padding: isMobileViewport ? 10 : 16,
+        overflowY: "auto",
+      }}
+    >
+      <Glass variant="regular" style={{ width: 400, maxWidth: "100%", borderRadius: 18, padding: 20, display: "flex", flexDirection: "column", gap: 12 }}>
+        <div>
+          <h3 style={{ fontSize: 16, fontWeight: 600 }}>Аутентификация: {session.title}</h3>
+          <p style={{ fontSize: 12.5, color: "var(--tvx-muted)", marginTop: 4 }}>
+            Для этого сервера не заданы учётные данные. Введите пароль или выберите SSH-ключ из Keychain.
+          </p>
+        </div>
+        {keys.length > 0 && (
+          <Select
+            aria-label="SSH-ключ"
+            size="sm"
+            value={promptKeyId}
+            onValueChange={onChangeKeyId}
+            items={[{ value: "", label: "Использовать пароль ниже" }, ...keys.map((k) => ({ value: k.id, label: k.label }))]}
+          />
+        )}
+        <Input
+          aria-label="Пароль SSH"
+          type="password"
+          size="sm"
+          value={promptPassword}
+          onValueChange={onChangePassword}
+          placeholder="Пароль или passphrase..."
+          onKeyDown={(e) => {
+            if (e.key === "Enter") onSubmit();
+          }}
+        />
+        {session.hostId && (
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--tvx-text-secondary)", cursor: "pointer" }}>
+            <Checkbox checked={saveCredentials} onCheckedChange={onChangeSaveCredentials} />
+            <span>Сохранить в зашифрованном сейфе для этого хоста</span>
+          </label>
+        )}
+        {authError && (
+          <div role="alert" style={{ fontSize: 12, color: "var(--tvx-danger)" }}>
+            {authError}
+          </div>
+        )}
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+          <Button size="sm" onClick={onCancel}>
+            Отмена
+          </Button>
+          <Button size="sm" variant="filled" loading={authBusy} onClick={onSubmit}>
+            Войти
+          </Button>
+        </div>
+      </Glass>
+    </div>
+  );
+}
+
+export function MitmVerificationDialog({
+  check,
+  onReject,
+  onTrust,
+}: {
+  check: NonNullable<LiveSession["pendingMitmCheck"]>;
+  onReject: () => void;
+  onTrust: () => void;
+}) {
+  return (
+    <Dialog
+      open
+      dismissible={false}
+      title={
+        check.isMismatch
+          ? "Внимание: ключ удалённого сервера изменился (MitM)"
+          : "Подтвердите отпечаток нового SSH-сервера"
+      }
+      description={`Сервер ${check.host.address} предъявил отпечаток ${check.fingerprintSha256}. Доверять этому ключу и сохранить в Known Hosts?`}
+      actions={
+        <>
+          <Button onClick={onReject}>Отключиться</Button>
+          <Button variant="filled" destructive={check.isMismatch} onClick={onTrust}>
+            Доверять и подключиться
+          </Button>
+        </>
+      }
+    />
+  );
+}
+
+export function DangerousPasteDialog({
+  text,
+  onCancel,
+  onConfirm,
+}: {
+  text: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <Dialog
+      open
+      onOpenChange={(o) => {
+        if (!o) onCancel();
+      }}
+      title="Внимание: потенциально опасная многострочная вставка"
+      description={`Буфер содержит команды удаления/перезагрузки в несколько строк:\n${text.slice(0, 140)}`}
+      actions={
+        <>
+          <Button onClick={onCancel}>Отменить вставку</Button>
+          <Button variant="filled" destructive onClick={onConfirm}>
+            Всё равно вставить
+          </Button>
+        </>
+      }
+    />
+  );
+}
+
+export function ShareSessionModal({
+  open,
+  shareLink,
+  shareError,
+  onOpenChange,
+  onCreateShare,
+}: {
+  open: boolean;
+  shareLink: string | null;
+  shareError: string | null;
+  onOpenChange: (open: boolean) => void;
+  onCreateShare: (mode: "read-only" | "read-write") => void;
+}) {
+  return (
+    <Modal
+      open={open}
+      onOpenChange={onOpenChange}
+      title="Совместная сессия (Multiplayer)"
+      size="sm"
+      footer={<Button onClick={() => onOpenChange(false)}>Закрыть</Button>}
+    >
+      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <p style={{ fontSize: 13, color: "var(--tvx-muted)" }}>
+          Поделитесь живым потоком терминала с коллегой в реальном времени.
+        </p>
+        <div style={{ display: "flex", gap: 8 }}>
+          <Button onClick={() => onCreateShare("read-only")}>Ссылка (Только чтение)</Button>
+          <Button variant="filled" onClick={() => onCreateShare("read-write")}>
+            Ссылка (Co-Pilot ввод)
+          </Button>
+        </div>
+        {shareError && (
+          <div role="alert" style={{ fontSize: 12, color: "var(--tvx-danger)" }}>
+            {shareError}
+          </div>
+        )}
+        {shareLink && <Input aria-label="Ссылка на комнату" value={shareLink} readOnly />}
+      </div>
+    </Modal>
+  );
+}

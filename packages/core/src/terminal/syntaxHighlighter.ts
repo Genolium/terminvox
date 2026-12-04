@@ -371,12 +371,26 @@ function highlightLsLongLine(m: RegExpExecArray, rst: string): string {
   const typeCode =
     ftype === "d" ? "1;94" : ftype === "l" ? "1;96" : ftype === "b" || ftype === "c" ? "1;93" : "90";
   let coloredPerms = "";
+  let runCode = "";
+  let runText = "";
   for (const ch of perms) {
-    if (ch === "r") coloredPerms += paint("33", ch, rst);
-    else if (ch === "w") coloredPerms += paint("31", ch, rst);
-    else if (ch === "x" || ch === "s" || ch === "S" || ch === "t" || ch === "T") coloredPerms += paint("32", ch, rst);
-    else coloredPerms += paint("90", ch, rst);
+    const code =
+      ch === "r"
+        ? "33"
+        : ch === "w"
+          ? "31"
+          : ch === "x" || ch === "s" || ch === "S" || ch === "t" || ch === "T"
+            ? "32"
+            : "90";
+    if (code === runCode) {
+      runText += ch;
+    } else {
+      if (runText) coloredPerms += paint(runCode, runText, rst);
+      runCode = code;
+      runText = ch;
+    }
   }
+  if (runText) coloredPerms += paint(runCode, runText, rst);
 
   const ownerCode = owner === "root" ? "31" : "35";
   const isDir = ftype === "d";
@@ -411,22 +425,24 @@ export function highlightTerminalLine(
   if (!line || line.length > MAX_HIGHLIGHT_LINE_CHARS) return line;
   const rst = buildResetSeq(Boolean(options?.preserveBold), Boolean(options?.preserveUnderline));
 
-  // Unified diff / git diff header & hunks (before general tokens so -line isn't parsed as CLI flag)
-  if (line.startsWith("diff --git ")) return paint("1;95", line, rst);
-  if (line.startsWith("--- ") || line.startsWith("+++ ") || /^index [0-9a-f]+\.\.[0-9a-f]+/.test(line)) {
-    return paint("90", line, rst);
-  }
-  const hunk = /^(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)(.*)$/.exec(line);
-  if (hunk) return paint("1;96", hunk[1], rst) + paint("90", hunk[2], rst);
-  if (line.startsWith("+") && !line.startsWith("+++")) return paint("32", line, rst);
-  if (line.startsWith("-") && !line.startsWith("---")) return paint("31", line, rst);
-
   const lsLong = LS_LONG_RE.exec(line);
   if (lsLong) return highlightLsLongLine(lsLong, rst);
 
   const totalMatch = TOTAL_LINE_RE.exec(line);
   if (totalMatch) {
     return paint("90", totalMatch[1], rst) + totalMatch[2] + paint("1;93", totalMatch[3], rst);
+  }
+
+  // Unified diff / git diff header & hunks (checked after ls -la so regular files `-rw-r--r--` are never miscolored)
+  if (line.startsWith("diff --git ")) return paint("1;95", line, rst);
+  if (line.startsWith("--- ") || line.startsWith("+++ ") || /^index [0-9a-f]+\.\.[0-9a-f]+/.test(line)) {
+    return paint("90", line, rst);
+  }
+  const hunk = /^(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)(.*)$/.exec(line);
+  if (hunk) return paint("1;96", hunk[1], rst) + paint("90", hunk[2], rst);
+  if (line.startsWith("+") && !line.startsWith("+++") && !line.startsWith("+ ")) return paint("32", line, rst);
+  if (line.startsWith("-") && !line.startsWith("---") && !/^-\s/.test(line) && !/^-{3,}$/.test(line)) {
+    return paint("31", line, rst);
   }
 
   const promptMatch = PROMPT_RE.exec(line);
@@ -606,6 +622,10 @@ export class TerminalSyntaxHighlighter {
 
   processChunk(chunk: string, isAltScreenHint = false): string {
     if (!chunk) return chunk;
+    if (!this.enabled) {
+      if (chunk.includes("\n")) this.lineHasCursorControl = false;
+      return chunk;
+    }
 
     let out = "";
     let plainStart = 0;
@@ -656,15 +676,17 @@ export class TerminalSyntaxHighlighter {
       const ch = chunk[i];
 
       if (this.vtState === "GROUND") {
-        if (code === 0x1b) {
-          flushPlain(i);
-          this.vtState = "ESC";
-          this.seqBuf = "\x1b";
-          this.escInString = false;
-          plainStart = i + 1;
-        } else if (code === 0x0a) {
-          // Track newline cleanly for lineHasCursorControl even when skipped
+        const escIdx = chunk.indexOf("\x1b", i);
+        if (escIdx === -1) {
+          i = chunk.length;
+          break;
         }
+        i = escIdx;
+        flushPlain(i);
+        this.vtState = "ESC";
+        this.seqBuf = "\x1b";
+        this.escInString = false;
+        plainStart = i + 1;
         continue;
       }
 

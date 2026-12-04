@@ -12,7 +12,7 @@ async function renameWithWindowsRetry(src: string, dst: string): Promise<void> {
       return;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
-      if (attempt + 1 < maxAttempts && (code === "EPERM" || code === "EACCES")) {
+      if (attempt + 1 < maxAttempts && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
         await new Promise((r) => setTimeout(r, 15 * (attempt + 1)));
         continue;
       }
@@ -22,12 +22,13 @@ async function renameWithWindowsRetry(src: string, dst: string): Promise<void> {
 }
 
 function enqueueFileOp(filePath: string, task: () => Promise<void>): Promise<void> {
-  const prev = writeQueues.get(filePath) ?? Promise.resolve();
+  const queueKey = path.resolve(filePath);
+  const prev = writeQueues.get(queueKey) ?? Promise.resolve();
   const next = prev.catch(() => {}).then(task);
-  writeQueues.set(filePath, next);
+  writeQueues.set(queueKey, next);
   return next.finally(() => {
-    if (writeQueues.get(filePath) === next) {
-      writeQueues.delete(filePath);
+    if (writeQueues.get(queueKey) === next) {
+      writeQueues.delete(queueKey);
     }
   });
 }

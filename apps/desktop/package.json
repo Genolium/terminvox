@@ -1,12 +1,13 @@
 {
   "name": "@terminvox/desktop",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5173",
     "build": "tsc -p tsconfig.json --noEmit && vite build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run src",
     "preview": "vite preview --host 127.0.0.1 --port 5173",
     "tauri": "tauri"
   },

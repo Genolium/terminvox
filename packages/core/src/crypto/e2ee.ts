@@ -302,6 +302,9 @@ export function unwrapVaultKeyForMember(
   let wrappingKey: Uint8Array | undefined;
   try {
     shared = x25519.getSharedSecret(privBytes, ephPub);
+    if (shared.every((b) => b === 0)) {
+      throw new Error("Invalid X25519 shared secret (small-order public key)");
+    }
     if (wrapped.version === 2) {
       const recipientPub = x25519.getPublicKey(privBytes);
       const kemContext = concatBytes(ephPub, recipientPub);
@@ -314,6 +317,10 @@ export function unwrapVaultKeyForMember(
         throw new Error("Unwrapped team vault key has invalid length");
       }
       return keyBytes;
+    }
+
+    if (wrapped.version !== undefined && wrapped.version !== 1) {
+      throw new Error(`Unsupported wrapped vault key version: ${String(wrapped.version)}`);
     }
 
     // Legacy v1 compatibility unwrap

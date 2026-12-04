@@ -95,6 +95,10 @@ export function TouchTerminalBar({ sessionId }: { sessionId: string }) {
     sendTerminalInput(sessionId, raw);
   };
 
+  const preventFocusSteal = (e: React.MouseEvent) => {
+    e.preventDefault();
+  };
+
   return (
     <div style={{ padding: "6px 10px", background: "var(--tvx-toolbar-bg)", borderTop: "1px solid var(--tvx-border)" }}>
       <Glass
@@ -109,66 +113,85 @@ export function TouchTerminalBar({ sessionId }: { sessionId: string }) {
           overflowX: "auto",
         }}
       >
-        <Button size="sm" onClick={() => sendKey("\x1b")}>
+        <Button size="sm" aria-label="Клавиша Escape" onMouseDown={preventFocusSteal} onClick={() => sendKey("\x1b")}>
           Esc
         </Button>
-        <Button size="sm" onClick={() => sendKey("\t")}>
+        <Button size="sm" aria-label="Клавиша Tab" onMouseDown={preventFocusSteal} onClick={() => sendKey("\t")}>
           Tab
         </Button>
         <Button
           size="sm"
+          aria-pressed={ctrlSticky}
+          aria-label="Модификатор Ctrl"
           variant={ctrlSticky ? "filled" : "glass"}
+          onMouseDown={preventFocusSteal}
           onClick={() => setStickyModifiers(sessionId, { ctrl: !ctrlSticky, alt: altSticky })}
         >
           Ctrl
         </Button>
         <Button
           size="sm"
+          aria-pressed={altSticky}
+          aria-label="Модификатор Alt"
           variant={altSticky ? "filled" : "glass"}
+          onMouseDown={preventFocusSteal}
           onClick={() => setStickyModifiers(sessionId, { ctrl: ctrlSticky, alt: !altSticky })}
         >
           Alt
         </Button>
-        <Button size="sm" onClick={() => sendKey("\x03", "c")}>
+        <Button size="sm" aria-label="Отправить Ctrl+C" onMouseDown={preventFocusSteal} onClick={() => sendKey("\x03", "c")}>
           ^C
         </Button>
-        <Button size="sm" onClick={() => sendKey("\x0c", "l")} title="Очистить экран (Ctrl+L)">
+        <Button size="sm" aria-label="Очистить экран Ctrl+L" title="Очистить экран (Ctrl+L)" onMouseDown={preventFocusSteal} onClick={() => sendKey("\x0c", "l")}>
           ^L
         </Button>
-        <Button size="sm" onClick={() => sendKey("\x12", "r")} title="Поиск по истории оболочки (Ctrl+R)">
+        <Button size="sm" aria-label="Поиск по истории Ctrl+R" title="Поиск по истории оболочки (Ctrl+R)" onMouseDown={preventFocusSteal} onClick={() => sendKey("\x12", "r")}>
           ^R
         </Button>
-        <Button size="sm" onClick={() => sendKey("|", "|")}>
+        <Button size="sm" aria-label="Вставить из буфера обмена" onMouseDown={preventFocusSteal} onClick={() => {
+          void navigator.clipboard?.readText().then((txt) => {
+            if (txt) sendTerminalInput(sessionId, txt);
+          }).catch(() => {});
+        }}>
+          Вставить
+        </Button>
+        <Button size="sm" aria-label="Символ вертикальной черты" onMouseDown={preventFocusSteal} onClick={() => sendKey("|", "|")}>
           |
         </Button>
-        <Button size="sm" onClick={() => sendKey("/", "/")}>
+        <Button size="sm" aria-label="Символ слеш" onMouseDown={preventFocusSteal} onClick={() => sendKey("/", "/")}>
           /
         </Button>
-        <Button size="sm" onClick={() => sendKey("~", "~")}>
+        <Button size="sm" aria-label="Символ тильда" onMouseDown={preventFocusSteal} onClick={() => sendKey("~", "~")}>
           ~
         </Button>
-        <Button size="sm" onClick={() => sendKey("\x1b[H")}>
+        <Button size="sm" aria-label="Клавиша Home" onMouseDown={preventFocusSteal} onClick={() => sendKey("\x1b[H")}>
           Home
         </Button>
-        <Button size="sm" onClick={() => sendKey("\x1b[F")}>
+        <Button size="sm" aria-label="Клавиша End" onMouseDown={preventFocusSteal} onClick={() => sendKey("\x1b[F")}>
           End
         </Button>
-        <Button size="sm" onClick={() => sendKey("\x1b[A")}>
+        <Button size="sm" aria-label="Страница вверх PgUp" onMouseDown={preventFocusSteal} onClick={() => sendKey("\x1b[5~")}>
+          PgUp
+        </Button>
+        <Button size="sm" aria-label="Страница вниз PgDn" onMouseDown={preventFocusSteal} onClick={() => sendKey("\x1b[6~")}>
+          PgDn
+        </Button>
+        <Button size="sm" aria-label="Стрелка вверх" onMouseDown={preventFocusSteal} onClick={() => sendKey("\x1b[A")}>
           ↑
         </Button>
-        <Button size="sm" onClick={() => sendKey("\x1b[B")}>
+        <Button size="sm" aria-label="Стрелка вниз" onMouseDown={preventFocusSteal} onClick={() => sendKey("\x1b[B")}>
           ↓
         </Button>
-        <Button size="sm" onClick={() => sendKey("\x1b[D")}>
+        <Button size="sm" aria-label="Стрелка влево" onMouseDown={preventFocusSteal} onClick={() => sendKey("\x1b[D")}>
           ←
         </Button>
-        <Button size="sm" onClick={() => sendKey("\x1b[C")}>
+        <Button size="sm" aria-label="Стрелка вправо" onMouseDown={preventFocusSteal} onClick={() => sendKey("\x1b[C")}>
           →
         </Button>
-        <Button size="sm" onClick={() => setTerminalFontSize(terminalFontSize - 1)}>
+        <Button size="sm" aria-label="Уменьшить размер шрифта" onMouseDown={preventFocusSteal} onClick={() => setTerminalFontSize(terminalFontSize - 1)}>
           A-
         </Button>
-        <Button size="sm" onClick={() => setTerminalFontSize(terminalFontSize + 1)}>
+        <Button size="sm" aria-label="Увеличить размер шрифта" onMouseDown={preventFocusSteal} onClick={() => setTerminalFontSize(terminalFontSize + 1)}>
           A+
         </Button>
       </Glass>

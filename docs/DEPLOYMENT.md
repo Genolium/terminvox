@@ -1,4 +1,4 @@
-# Руководство по развёртыванию (`v2.5.0`)
+# Руководство по развёртыванию (`v2.6.0`)
 
 Terminvox поддерживает три сценария запуска: **Web PWA (GitHub Pages)**, **Self-Hosted сервер / Bastion (Docker)** и **Нативные приложения (`Tauri v2` для 5 платформ)**.
 
@@ -37,7 +37,7 @@ curl -i http://127.0.0.1:47821/api/health
 
 Ключевые переменные в [docker-compose.yml](file:///d:/Projects/thereminvox-ssh/docker-compose.yml) и `.env`:
 - `TERMINVOX_BIND_HOST=127.0.0.1` — **рекомендуется за Nginx/Caddy**: публикует порт `47821` только на loopback-интерфейс сервера вместо `0.0.0.0`.
-- `TERMINVOX_TRUST_PROXY=1` — доверять заголовкам `X-Forwarded-For` / `X-Real-IP` от локального reverse proxy при подсчёте rate-limiting.
+- `TERMINVOX_TRUST_PROXY=1` — доверять крайнему правому IP в `X-Forwarded-For` / `X-Real-IP` от локального reverse proxy при подсчёте rate-limiting.
 - `HOST=0.0.0.0`, `PORT=47821` — внутренний bind процесса внутри Docker-сети.
 - `TERMINVOX_DATA_DIR=/data` — volume для зашифрованных сейфов, пользователей и аудита (`0o600`; контейнер работает с `read_only: true`, `tmpfs` `/tmp` `64m noexec` и `pids_limit: 256`).
 - `TERMINVOX_DISABLE_HOST_LOCAL=1` — **обязательно для публичного сервера**: отключает локальный шелл контейнера, ФС контейнера и приватные AI-эндпоинты (для разрешения локального Ollama добавьте `TERMINVOX_ALLOW_PRIVATE_AI=1`).
@@ -65,7 +65,7 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
-        client_max_body_size 12m;
+        client_max_body_size 25m;
     }
 }
 ```

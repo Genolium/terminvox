@@ -1,6 +1,8 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Button, Input, Modal, SearchField, SegmentedControl, Select, Switch } from "glisse";
 import {
+  decryptPayload,
+  encryptPayload,
   mergeVaultSnapshots,
   parseItermColorsXml,
   parseSafeJson,
@@ -12,6 +14,7 @@ import {
 } from "@terminvox/core";
 import { normalizeGatewayUrl } from "@terminvox/transport";
 import { DEFAULT_VOXAI_MODELS, formatLocalDateStamp, isMixedContentBlocked, useTerminvoxStore, type SettingsTab } from "../store/useTerminvoxStore";
+import { downloadTextFile } from "../utils/downloadBlob";
 
 function formatAuditTimestamp(ts: number): string {
   try {
@@ -54,6 +57,7 @@ export function SettingsAccountModal() {
   const refreshGatewayHealth = useTerminvoxStore((s) => s.refreshGatewayHealth);
 
   const masterKey = useTerminvoxStore((s) => s.masterKey);
+  const vaultSaltB64 = useTerminvoxStore((s) => s.vaultSaltB64);
   const initializeVaultWithPassword = useTerminvoxStore((s) => s.initializeVaultWithPassword);
   const resetLocalVault = useTerminvoxStore((s) => s.resetLocalVault);
   const autoLockMinutes = useTerminvoxStore((s) => s.autoLockMinutes);
@@ -69,6 +73,10 @@ export function SettingsAccountModal() {
   const setCursorBlink = useTerminvoxStore((s) => s.setCursorBlink);
   const terminalSyntaxHighlight = useTerminvoxStore((s) => s.terminalSyntaxHighlight);
   const setTerminalSyntaxHighlight = useTerminvoxStore((s) => s.setTerminalSyntaxHighlight);
+  const copyOnSelect = useTerminvoxStore((s) => s.copyOnSelect);
+  const setCopyOnSelect = useTerminvoxStore((s) => s.setCopyOnSelect);
+  const rightClickPaste = useTerminvoxStore((s) => s.rightClickPaste);
+  const setRightClickPaste = useTerminvoxStore((s) => s.setRightClickPaste);
 
   const voxAiConfig = useTerminvoxStore((s) => s.voxAiConfig);
   const setVoxAiConfig = useTerminvoxStore((s) => s.setVoxAiConfig);
@@ -77,23 +85,31 @@ export function SettingsAccountModal() {
   const [authMode, setAuthMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState("");
   const [pass, setPass] = useState("");
-  const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedback, setFeedbackState] = useState<{ text: string; isError: boolean } | null>(null);
+  const setFeedback = (msg: string | null, isError = false) => {
+    setFeedbackState(msg ? { text: msg, isError } : null);
+  };
   const [authError, setAuthError] = useState<string | null>(null);
   const [checkingServer, setCheckingServer] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  // Security password form
+  // Security password form & refs
   const [newMasterPw, setNewMasterPw] = useState("");
   const [confirmReset, setConfirmReset] = useState(false);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
+  const itermInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Theme search + iTerm2 import
+  // Theme search + category filter + iTerm2 import
   const [themeQuery, setThemeQuery] = useState("");
+  const [themeFilter, setThemeFilter] = useState<
+    "all" | "dark" | "light" | "custom" | "core" | "dev" | "modern" | "retro" | "specialty"
+  >("all");
   const [itermName, setItermName] = useState("");
   const [itermXml, setItermXml] = useState("");
 
   // Cloud JSON import
   const [cloudJson, setCloudJson] = useState("");
-  const [cloudMsg, setCloudMsg] = useState<string | null>(null);
+  const [cloudMsg, setCloudMsg] = useState<{ text: string; isError: boolean } | null>(null);
 
   const allThemes: TerminalTheme[] = useMemo(
     () => [...snapshot.customThemes, ...TERMINVOX_THEMES],
@@ -102,11 +118,21 @@ export function SettingsAccountModal() {
 
   const filteredThemes = useMemo(() => {
     const q = themeQuery.trim().toLowerCase();
-    if (!q) return allThemes;
-    return allThemes.filter(
-      (t) => t.name.toLowerCase().includes(q) || t.category.includes(q) || t.id.toLowerCase().includes(q)
-    );
-  }, [allThemes, themeQuery]);
+    return allThemes.filter((t) => {
+      if (themeFilter === "dark" && !t.isDark) return false;
+      if (themeFilter === "light" && t.isDark) return false;
+      if (
+        themeFilter !== "all" &&
+        themeFilter !== "dark" &&
+        themeFilter !== "light" &&
+        t.category !== themeFilter
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return t.name.toLowerCase().includes(q) || t.category.includes(q) || t.id.toLowerCase().includes(q);
+    });
+  }, [allThemes, themeFilter, themeQuery]);
 
   const handleAuth = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -145,15 +171,30 @@ export function SettingsAccountModal() {
     }
   };
 
-  const handleExportBackup = () => {
+  const handleExportPlainBackup = () => {
     const data = JSON.stringify(snapshot, null, 2);
-    const blob = new Blob([data], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `terminvox-backup-${formatLocalDateStamp()}.json`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadTextFile(`terminvox-plain-backup-${formatLocalDateStamp()}.json`, data, "application/json");
+    setFeedback("Незашифрованный JSON экспортирован. Храните файл в защищённом месте.");
+  };
+
+  const handleExportEncryptedBackup = () => {
+    if (!masterKey || !vaultSaltB64) {
+      setFeedback("Задайте мастер-пароль для создания зашифрованной резервной копии.", true);
+      return;
+    }
+    const blob = encryptPayload(masterKey, snapshot, "terminvox-backup:v1");
+    const payload = JSON.stringify(
+      {
+        format: "terminvox-encrypted-backup",
+        version: 1,
+        saltB64: vaultSaltB64,
+        blob,
+      },
+      null,
+      2
+    );
+    downloadTextFile(`terminvox-e2ee-backup-${formatLocalDateStamp()}.tvx.json`, payload, "application/json");
+    setFeedback("Зашифрованная резервная копия (.tvx.json) сохранена.");
   };
 
   const handleImportBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -161,12 +202,26 @@ export function SettingsAccountModal() {
     if (!file) return;
     try {
       const raw = await file.text();
-      const imported = parseSafeJson(raw, VaultSnapshotSchema);
+      const rawObj = parseSafeJson<Record<string, unknown>>(raw);
+      let imported;
+      if (rawObj && rawObj.format === "terminvox-encrypted-backup" && rawObj.blob) {
+        if (!masterKey) {
+          throw new Error("Для импорта зашифрованного бэкапа сначала задайте или разблокируйте тем же мастер-паролем.");
+        }
+        const dec = decryptPayload(
+          masterKey,
+          rawObj.blob as Parameters<typeof decryptPayload>[1],
+          "terminvox-backup:v1"
+        );
+        imported = VaultSnapshotSchema.parse(dec);
+      } else {
+        imported = VaultSnapshotSchema.parse(rawObj);
+      }
       const merged = mergeVaultSnapshots(snapshot, imported);
       await persistSnapshot(merged);
       setFeedback(`Резервная копия импортирована (хостов: ${merged.hosts.filter((h) => !h.deleted).length}).`);
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : "Неверный формат файла резервной копии.");
+      setFeedback(err instanceof Error ? err.message : "Неверный формат файла резервной копии.", true);
     } finally {
       e.target.value = "";
     }
@@ -256,15 +311,18 @@ export function SettingsAccountModal() {
       }
 
       if (imported.length === 0) {
-        setCloudMsg("Не найдено хостов в JSON (поддерживается Tailscale status --json, AWS EC2, Hetzner, DigitalOcean).");
+        setCloudMsg({
+          text: "Не найдено хостов в JSON (поддерживается Tailscale status --json, AWS EC2, Hetzner, DigitalOcean).",
+          isError: true,
+        });
         return;
       }
 
       await persistSnapshot({ ...snapshot, hosts: [...imported, ...snapshot.hosts] });
-      setCloudMsg(`Импортировано облачных хостов: ${imported.length}`);
+      setCloudMsg({ text: `Импортировано облачных хостов: ${imported.length}`, isError: false });
       setCloudJson("");
     } catch {
-      setCloudMsg("Некорректный JSON.");
+      setCloudMsg({ text: "Некорректный JSON.", isError: true });
     }
   };
 
@@ -298,7 +356,14 @@ export function SettingsAccountModal() {
           />
         </div>
 
-        {feedback && <div style={{ fontSize: 12.5, color: "var(--tvx-emerald)" }}>{feedback}</div>}
+        {feedback && (
+          <div
+            role={feedback.isError ? "alert" : "status"}
+            style={{ fontSize: 12.5, color: feedback.isError ? "var(--tvx-danger)" : "var(--tvx-emerald)" }}
+          >
+            {feedback.text}
+          </div>
+        )}
 
         {settingsTab === "account" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -425,7 +490,7 @@ export function SettingsAccountModal() {
                               const count = await logoutOtherDevices();
                               setFeedback(`Отозвано других устройств: ${count}`);
                             } catch (err) {
-                              setFeedback(err instanceof Error ? err.message : String(err));
+                              setFeedback(err instanceof Error ? err.message : String(err), true);
                             }
                           }}
                         >
@@ -454,12 +519,13 @@ export function SettingsAccountModal() {
                             <Button
                               size="sm"
                               destructive
+                              aria-label={`Отозвать устройство ${d.deviceName}`}
                               onClick={async () => {
                                 try {
                                   await revokeAuthSession(d.id!);
                                   setFeedback(`Сеанс "${d.deviceName}" отозван.`);
                                 } catch (err) {
-                                  setFeedback(err instanceof Error ? err.message : String(err));
+                                  setFeedback(err instanceof Error ? err.message : String(err), true);
                                 }
                               }}
                             >
@@ -581,7 +647,7 @@ export function SettingsAccountModal() {
                 variant="filled"
                 onClick={async () => {
                   if (newMasterPw.length < 6) {
-                    setFeedback("Мастер-пароль должен содержать минимум 6 символов.");
+                    setFeedback("Мастер-пароль должен содержать минимум 6 символов.", true);
                     return;
                   }
                   try {
@@ -589,7 +655,7 @@ export function SettingsAccountModal() {
                     setNewMasterPw("");
                     setFeedback("Сейф перешифрован новым мастер-паролем.");
                   } catch (err) {
-                    setFeedback(err instanceof Error ? err.message : "Не удалось обновить мастер-пароль.");
+                    setFeedback(err instanceof Error ? err.message : "Не удалось обновить мастер-пароль.", true);
                   }
                 }}
               >
@@ -614,29 +680,23 @@ export function SettingsAccountModal() {
             </div>
 
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", borderTop: "1px solid var(--tvx-border)", paddingTop: 12 }}>
-              <Button size="sm" onClick={handleExportBackup}>
-                Экспорт (.json)
+              <Button size="sm" variant="filled" disabled={!masterKey || !vaultSaltB64} onClick={handleExportEncryptedBackup}>
+                Экспорт E2EE (.tvx.json)
               </Button>
-              <label style={{ display: "inline-flex", alignItems: "center", cursor: "pointer" }}>
-                <input
-                  type="file"
-                  accept="application/json,.json"
-                  onChange={(e) => void handleImportBackupFile(e)}
-                  style={{ display: "none" }}
-                />
-                <span
-                  style={{
-                    fontSize: 12.5,
-                    padding: "6px 12px",
-                    borderRadius: 999,
-                    border: "1px solid var(--tvx-border)",
-                    background: "var(--tvx-subtle)",
-                    color: "var(--tvx-text)",
-                  }}
-                >
-                  Импорт (.json)
-                </span>
-              </label>
+              <Button size="sm" onClick={handleExportPlainBackup} title="Внимание: файл содержит пароли/ключи в открытом JSON">
+                Экспорт Plain (.json)
+              </Button>
+              <input
+                ref={backupInputRef}
+                type="file"
+                aria-label="Импорт файла резервной копии JSON"
+                accept="application/json,.json,.tvx.json"
+                className="tvx-sr-only"
+                onChange={(e) => void handleImportBackupFile(e)}
+              />
+              <Button size="sm" onClick={() => backupInputRef.current?.click()}>
+                Импорт (.json / .tvx.json)
+              </Button>
               {confirmReset ? (
                 <>
                   <Button size="sm" destructive onClick={() => void resetLocalVault()}>
@@ -679,9 +739,50 @@ export function SettingsAccountModal() {
                   onCheckedChange={setTerminalSyntaxHighlight}
                 />
               </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Копировать выделение</span>
+                <Switch
+                  aria-label="Копировать при выделении текста"
+                  checked={copyOnSelect}
+                  onCheckedChange={setCopyOnSelect}
+                />
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>ПКМ — вставка</span>
+                <Switch
+                  aria-label="Вставка правой кнопкой мыши"
+                  checked={rightClickPaste}
+                  onCheckedChange={setRightClickPaste}
+                />
+              </div>
               <div style={{ flex: "1 1 180px", maxWidth: "100%" }}>
                 <SearchField aria-label="Поиск темы" size="sm" value={themeQuery} onValueChange={setThemeQuery} placeholder="Dracula, Nord..." />
               </div>
+            </div>
+
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              {(
+                [
+                  ["all", "Все"],
+                  ["dark", "Тёмные"],
+                  ["light", "Светлые"],
+                  ["core", "Core"],
+                  ["dev", "Dev"],
+                  ["modern", "Modern"],
+                  ["retro", "Retro"],
+                  ["specialty", "Specialty"],
+                  ["custom", "Custom"],
+                ] as const
+              ).map(([cat, label]) => (
+                <Button
+                  key={cat}
+                  size="sm"
+                  variant={themeFilter === cat ? "filled" : "glass"}
+                  onClick={() => setThemeFilter(cat)}
+                >
+                  {label}
+                </Button>
+              ))}
             </div>
 
             <div
@@ -747,12 +848,38 @@ export function SettingsAccountModal() {
             </div>
 
             <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-              <div style={{ flex: "1 1 140px", minWidth: 0 }}>
+              <div style={{ flex: "1 1 130px", minWidth: 0 }}>
                 <Input aria-label="Имя .itermcolors темы" size="sm" value={itermName} onValueChange={setItermName} placeholder="Имя темы" />
               </div>
-              <div style={{ flex: "2 1 180px", minWidth: 0 }}>
+              <div style={{ flex: "2 1 170px", minWidth: 0 }}>
                 <Input aria-label="XML .itermcolors" size="sm" value={itermXml} onValueChange={setItermXml} placeholder="XML из .itermcolors..." />
               </div>
+              <input
+                ref={itermInputRef}
+                type="file"
+                aria-label="Выбрать файл .itermcolors"
+                accept=".itermcolors,application/xml,text/xml"
+                className="tvx-sr-only"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  try {
+                    const xmlText = await file.text();
+                    const inferredName = itermName.trim() || file.name.replace(/\.itermcolors$/i, "");
+                    const theme = parseItermColorsXml(xmlText, inferredName || "Custom iTerm2");
+                    await addCustomTheme(theme);
+                    await setDefaultTheme(theme.id);
+                    setFeedback(`Тема "${theme.name}" импортирована из файла.`);
+                  } catch (err) {
+                    setFeedback(err instanceof Error ? err.message : "Не удалось разобрать .itermcolors файл.", true);
+                  } finally {
+                    e.target.value = "";
+                  }
+                }}
+              />
+              <Button size="sm" onClick={() => itermInputRef.current?.click()}>
+                Файл .itermcolors
+              </Button>
               <Button
                 size="sm"
                 onClick={async () => {
@@ -764,11 +891,11 @@ export function SettingsAccountModal() {
                     setItermXml("");
                     setFeedback(`Тема "${theme.name}" добавлена.`);
                   } catch (err) {
-                    setFeedback(err instanceof Error ? err.message : "Не удалось разобрать XML .itermcolors.");
+                    setFeedback(err instanceof Error ? err.message : "Не удалось разобрать XML .itermcolors.", true);
                   }
                 }}
               >
-                Импорт
+                Импорт XML
               </Button>
             </div>
           </div>
@@ -853,7 +980,12 @@ export function SettingsAccountModal() {
                 }}
               />
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <span style={{ fontSize: 12, color: "var(--tvx-emerald)" }}>{cloudMsg || ""}</span>
+                <span
+                  role={cloudMsg?.isError ? "alert" : "status"}
+                  style={{ fontSize: 12, color: cloudMsg?.isError ? "var(--tvx-danger)" : "var(--tvx-emerald)" }}
+                >
+                  {cloudMsg?.text || ""}
+                </span>
                 <Button size="sm" variant="filled" onClick={() => void handleImportCloudInventory()}>
                   Импортировать серверы
                 </Button>

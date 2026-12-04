@@ -42,7 +42,7 @@ function relativeLuminance(hex: string): number {
   return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
 }
 
-function contrastRatio(hexA: string, hexB: string): number {
+export function contrastRatio(hexA: string, hexB: string): number {
   const l1 = relativeLuminance(hexA);
   const l2 = relativeLuminance(hexB);
   const hi = Math.max(l1, l2);
@@ -57,11 +57,75 @@ function colorChroma(hex: string): number {
 
 function ensureReadableColor(candidate: string, bg: string, fg: string, minRatio = 3.5): string {
   if (contrastRatio(candidate, bg) >= minRatio) return candidate;
-  for (let step = 0.25; step <= 0.9; step += 0.2) {
-    const adjusted = mixHex(candidate, fg, step);
+  const target =
+    contrastRatio(fg, bg) >= minRatio
+      ? fg
+      : contrastRatio("#000000", bg) >= contrastRatio("#FFFFFF", bg)
+        ? "#000000"
+        : "#FFFFFF";
+  for (let step = 0.15; step <= 0.99; step += 0.15) {
+    const adjusted = mixHex(candidate, target, step);
     if (contrastRatio(adjusted, bg) >= minRatio) return adjusted;
   }
-  return fg;
+  return target;
+}
+
+export interface ComputedThemeTokens {
+  isDark: boolean;
+  bg: string;
+  fg: string;
+  surface: string;
+  elevated: string;
+  secondaryText: string;
+  mutedText: string;
+  accent: string;
+  onAccent: string;
+  emerald: string;
+  danger: string;
+  warning: string;
+}
+
+/**
+ * Computes WCAG-hardened UI CSS tokens from any built-in or imported TerminalTheme.
+ */
+export function computeThemeTokens(theme: TerminalTheme): ComputedThemeTokens {
+  const isDark = theme.isDark;
+  const bg = theme.background;
+  const fg = ensureReadableColor(theme.foreground, bg, isDark ? "#F4F4F5" : "#111827", 4.5);
+
+  const isMidLuminanceDark = isDark && relativeLuminance(bg) > 0.08;
+  const isMidLuminanceLight = !isDark && relativeLuminance(bg) < 0.35;
+  const surface = isMidLuminanceDark
+    ? mixHex(bg, "#000000", 0.16)
+    : isMidLuminanceLight
+      ? mixHex(bg, "#FFFFFF", 0.22)
+      : mixHex(bg, fg, isDark ? 0.055 : 0.045);
+  const elevated = isMidLuminanceDark
+    ? mixHex(bg, "#000000", 0.24)
+    : isMidLuminanceLight
+      ? mixHex(bg, "#FFFFFF", 0.32)
+      : mixHex(bg, fg, isDark ? 0.095 : 0.085);
+
+  const secondaryCandidate = mixHex(fg, bg, 0.16);
+  const secondaryText = ensureReadableColor(secondaryCandidate, surface, fg, 5.5);
+
+  const mutedCandidate = mixHex(fg, bg, isDark ? 0.32 : 0.36);
+  let mutedText = ensureReadableColor(mutedCandidate, surface, fg, 4.5);
+  mutedText = ensureReadableColor(mutedText, bg, fg, 4.5);
+
+  const rawAccent =
+    theme.id !== "terminvox-aether" && colorChroma(theme.cursor) >= 48
+      ? theme.cursor
+      : theme.brightCyan || theme.cyan || theme.blue;
+  let accent = ensureReadableColor(rawAccent, surface, isDark ? "#38BDF8" : "#0369A1", 4.5);
+  accent = ensureReadableColor(accent, bg, isDark ? "#38BDF8" : "#0369A1", 4.5);
+  const onAccent = contrastRatio("#FFFFFF", accent) >= 4.5 ? "#FFFFFF" : "#111318";
+
+  const emerald = ensureReadableColor(theme.brightGreen || theme.green, surface, isDark ? "#34D399" : "#047857", 4.5);
+  const danger = ensureReadableColor(theme.brightRed || theme.red, surface, isDark ? "#FCA5A5" : "#B91C1C", 4.5);
+  const warning = ensureReadableColor(theme.brightYellow || theme.yellow, surface, isDark ? "#FBBF24" : "#92400E", 4.5);
+
+  return { isDark, bg, fg, surface, elevated, secondaryText, mutedText, accent, onAccent, emerald, danger, warning };
 }
 
 /**
@@ -71,27 +135,17 @@ function ensureReadableColor(candidate: string, bg: string, fg: string, minRatio
 export function applyAppTheme(theme: TerminalTheme): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
-  const isDark = theme.isDark;
-  const bg = theme.background;
-  const fg = ensureReadableColor(theme.foreground, bg, isDark ? "#F4F4F5" : "#111827", 4.5);
-
-  const surface = mixHex(bg, fg, isDark ? 0.055 : 0.045);
-  const elevated = mixHex(bg, fg, isDark ? 0.095 : 0.085);
-  const secondaryText = mixHex(fg, bg, 0.18);
-  const mutedText = mixHex(fg, bg, isDark ? 0.36 : 0.40);
-
-  const rawAccent =
-    theme.id !== "terminvox-aether" && colorChroma(theme.cursor) >= 48
-      ? theme.cursor
-      : theme.brightCyan || theme.cyan || theme.blue;
-  const accent = ensureReadableColor(rawAccent, bg, isDark ? "#38BDF8" : "#0284C7", 3.6);
-  const onAccent = contrastRatio("#FFFFFF", accent) >= 4.5 ? "#FFFFFF" : "#111318";
-  const emerald = ensureReadableColor(theme.brightGreen || theme.green, bg, isDark ? "#34D399" : "#059669", 3.4);
-  const danger = ensureReadableColor(theme.brightRed || theme.red, bg, isDark ? "#FCA5A5" : "#DC2626", 3.5);
-  const warning = ensureReadableColor(theme.brightYellow || theme.yellow, bg, isDark ? "#FBBF24" : "#B45309", 3.4);
+  const tokens = computeThemeTokens(theme);
+  const { isDark, bg, fg, surface, elevated, secondaryText, mutedText, accent, onAccent, emerald, danger, warning } =
+    tokens;
 
   root.dataset.theme = isDark ? "dark" : "light";
   root.style.colorScheme = isDark ? "dark" : "light";
+
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) {
+    metaTheme.setAttribute("content", bg);
+  }
 
   root.style.setProperty("--tvx-bg", bg);
   root.style.setProperty("--tvx-surface", surface);

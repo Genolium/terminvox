@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { WsBridgeTransport, normalizeGatewayUrl } from "../dist/index.js";
 
-function withGlobals(overrides, fn) {
+async function withGlobals(overrides, fn) {
   const prevWindow = globalThis.window;
   const prevWebSocket = globalThis.WebSocket;
   const prevFetch = globalThis.fetch;
@@ -19,7 +19,7 @@ function withGlobals(overrides, fn) {
       if (overrides.fetch === undefined) delete globalThis.fetch;
       else globalThis.fetch = overrides.fetch;
     }
-    return fn();
+    return await fn();
   } finally {
     if (prevWindow === undefined) delete globalThis.window;
     else globalThis.window = prevWindow;
@@ -253,10 +253,12 @@ test("WsBridgeTransport clears authToken when switching baseUrl origin and handl
 
       sockets[0].readyState = 1;
       sockets[0].emit("open", {});
+      // Must wait for auth-ok before flushing queued stdin
+      assert.equal(sentMessages.length, 1);
       assert.deepEqual(sentMessages[0], { type: "auth", token: "secret-token-a" });
-      assert.deepEqual(sentMessages[1], { type: "stdin", sessionId: "s1", data: "ls\r" });
 
       sockets[0].emit("message", { data: JSON.stringify({ type: "auth-ok" }) });
+      assert.deepEqual(sentMessages[1], { type: "stdin", sessionId: "s1", data: "ls\r" });
 
       // Switching baseUrl to another origin must wipe authToken & close the old socket
       transport.setBaseUrl("http://127.0.0.2:47821");
@@ -265,6 +267,58 @@ test("WsBridgeTransport clears authToken when switching baseUrl origin and handl
 
       off();
       transport.dispose();
+    }
+  );
+});
+
+test("WsBridgeTransport still schedules reconnect when error fires before close", async () => {
+  const sockets = [];
+  class ReconnectMockWebSocket {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    static CLOSED = 3;
+    readyState = 0;
+    listeners = new Map();
+    constructor(url) {
+      this.url = url;
+      sockets.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, payload) {
+      for (const fn of [...(this.listeners.get(type) ?? [])]) fn(payload);
+    }
+    send() {}
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  await withGlobals(
+    {
+      window: { location: { protocol: "http:" } },
+      WebSocket: ReconnectMockWebSocket,
+    },
+    async () => {
+      const transport = new WsBridgeTransport("http://127.0.0.1:47821", null);
+      const off = transport.onEvent(() => {});
+      try {
+        assert.equal(sockets.length, 1);
+
+        // Browser WebSockets emit "error" followed by "close" (with readyState still CLOSING/OPEN on error)
+        sockets[0].emit("error", new Error("ECONNREFUSED"));
+        sockets[0].readyState = 3;
+        sockets[0].emit("close", { code: 1006 });
+
+        // Wait for exponential backoff reconnect timer (~500-625ms) to construct a second WebSocket
+        await new Promise((r) => setTimeout(r, 900));
+        assert.equal(sockets.length, 2);
+      } finally {
+        off();
+        transport.dispose();
+      }
     }
   );
 });

@@ -6,6 +6,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { DynamicVoxCapsule } from "./components/DynamicVoxCapsule";
 import { HostEditorModal } from "./components/HostEditorModal";
 import { HostsVaultView } from "./components/HostsVaultView";
+import { KeyboardShortcutsModal } from "./components/KeyboardShortcutsModal";
 import { TerminvoxLogo } from "./components/TerminvoxLogo";
 import { VaultGate } from "./components/VaultGate";
 import { collectLeafPanes, useTerminvoxStore, type AppSection } from "./store/useTerminvoxStore";
@@ -113,6 +114,7 @@ export function App() {
   });
 
   const setSection = useTerminvoxStore((s) => s.setSection);
+  const setShortcutsOpen = useTerminvoxStore((s) => s.setShortcutsOpen);
   const lastActivityAtRef = useRef<number>(Date.now());
   const lastWakeSyncAtRef = useRef<number>(0);
 
@@ -122,30 +124,42 @@ export function App() {
     void bootstrap();
   }, [bootstrap]);
 
-  // Global Alt+1..Alt+6 section navigation shortcuts when focus is not inside inputs/modals
+  // Global Alt+1..Alt+6 section navigation & ? / Ctrl+/ shortcuts modal
   useEffect(() => {
     if (lifecycle !== "ready") return;
     const sectionsOrder: AppSection[] = ["hosts", "shell", "sftp", "tunnels", "keychain", "snippets"];
     const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inEditable = Boolean(
+        target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable)
+      );
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === "/") {
+        e.preventDefault();
+        setShortcutsOpen(!useTerminvoxStore.getState().shortcutsOpen);
+        return;
+      }
+
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === "?" && !inEditable && !target?.closest(".xterm")) {
+        e.preventDefault();
+        setShortcutsOpen(!useTerminvoxStore.getState().shortcutsOpen);
+        return;
+      }
+
       if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
       const num = Number.parseInt(e.key, 10);
       if (num < 1 || num > sectionsOrder.length) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
+      if (inEditable) return;
       e.preventDefault();
       setSection(sectionsOrder[num - 1]);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [lifecycle, setSection]);
+  }, [lifecycle, setSection, setShortcutsOpen]);
 
   // Keep previously opened sections & terminal workspace mounted across navigation switches
   useEffect(() => {
@@ -328,6 +342,7 @@ export function App() {
             </WorkspaceErrorBoundary>
           </main>
           <CommandPalette />
+          <KeyboardShortcutsModal />
           <HostEditorModal />
           <Suspense fallback={null}>
             <SettingsAccountModal />

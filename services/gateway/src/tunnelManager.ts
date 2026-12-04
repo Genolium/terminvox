@@ -31,6 +31,8 @@ function closeJumpList(clients: Client[]): void {
 
 function attachSafeBridge(a: Duplex, b: Duplex, onClose: () => void): void {
   let closed = false;
+  let aClosed = false;
+  let bClosed = false;
   const finish = () => {
     if (closed) return;
     closed = true;
@@ -48,13 +50,47 @@ function attachSafeBridge(a: Duplex, b: Duplex, onClose: () => void): void {
   };
   a.on("error", finish);
   b.on("error", finish);
-  a.on("close", finish);
-  b.on("close", finish);
+  a.on("close", () => {
+    aClosed = true;
+    if (bClosed) finish();
+    else {
+      try {
+        b.end();
+      } catch {
+        finish();
+      }
+    }
+  });
+  b.on("close", () => {
+    bClosed = true;
+    if (aClosed) finish();
+    else {
+      try {
+        a.end();
+      } catch {
+        finish();
+      }
+    }
+  });
   a.pipe(b).pipe(a);
+}
+
+function expandIpv6(ip: string): number[] | null {
+  const halves = ip.split("::");
+  if (halves.length > 2) return null;
+  const parsePart = (p: string) => (p ? p.split(":").map((g) => Number.parseInt(g, 16)) : []);
+  const left = parsePart(halves[0]);
+  const right = halves.length === 2 ? parsePart(halves[1]) : [];
+  if (left.some((n) => !Number.isFinite(n)) || right.some((n) => !Number.isFinite(n))) return null;
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
 }
 
 export function isRestrictedBastionIp(rawIp: string): boolean {
   let ip = rawIp.toLowerCase().replace(/^\[|\]$/g, "");
+  const zoneIdx = ip.indexOf("%");
+  if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx);
   if (ip.startsWith("::ffff:")) {
     const rest = ip.slice(7);
     const hexPair = rest.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
@@ -75,13 +111,19 @@ export function isRestrictedBastionIp(rawIp: string): boolean {
     if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
     if (a === 192 && b === 168) return true; // RFC1918
     if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10 + Alibaba metadata
+    if (a >= 224) return true; // multicast (224.0.0.0/4) + reserved (240.0.0.0/4)
     return false;
   }
   if (ipVer === 6) {
-    if (ip === "::" || ip === "::1") return true;
-    if (/^fe[89ab][0-9a-f]:/i.test(ip) || ip.startsWith("fe80")) return true; // fe80::/10 link-local
-    if (/^f[cd][0-9a-f]{2}:/i.test(ip)) return true; // fc00::/7 ULA
-    if (ip.startsWith("64:ff9b:")) return true; // NAT64
+    const segs = expandIpv6(ip);
+    if (!segs) return true;
+    const isZeroPrefix = segs.slice(0, 7).every((s) => s === 0);
+    if (isZeroPrefix && (segs[7] === 0 || segs[7] === 1)) return true; // :: and ::1 (any form)
+    if ((segs[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((segs[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+    if (segs[0] === 0xff00 || (segs[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    if (segs[0] === 0x0064 && segs[1] === 0xff9b) return true; // NAT64 64:ff9b:: & 64:ff9b:1::
+    if (segs[0] === 0x2001 && segs[1] === 0x0db8) return true; // Documentation
     return false;
   }
   return false;
@@ -179,15 +221,36 @@ export class TunnelManager {
         status: "active",
       };
 
+      const teardownRuntime = (errMsg?: string) => {
+        if (this.tunnels.get(normalizedRule.id) !== managed) return;
+        managed.status = "error";
+        if (errMsg) managed.error = errMsg;
+        else if (!managed.error) managed.error = "SSH connection closed";
+        for (const sock of managed.sockets) {
+          try {
+            sock.destroy();
+          } catch {
+            // Ignore
+          }
+        }
+        managed.sockets.clear();
+        if (managed.server) {
+          try {
+            managed.server.close();
+          } catch {
+            // Ignore
+          }
+          managed.server = undefined;
+        }
+        closeJumpList(managed.jumpClients);
+      };
+
       client.on("error", (err) => {
         managed.status = "error";
         managed.error = err.message;
       });
       client.on("close", () => {
-        if (this.tunnels.get(normalizedRule.id) === managed && managed.status === "active") {
-          managed.status = "error";
-          managed.error = managed.error || "SSH connection closed";
-        }
+        teardownRuntime();
       });
 
       if (normalizedRule.direction === "local") {
@@ -267,7 +330,15 @@ export class TunnelManager {
           const connectHost = resolvedRemoteTarget || normalizedRule.targetHost || "127.0.0.1";
           const localSock = net.connect(normalizedRule.targetPort, connectHost);
           managed.sockets.add(localSock);
+          const connectTimer = setTimeout(() => {
+            if (localSock.connecting) {
+              localSock.destroy(new Error("Reverse tunnel local connect timeout"));
+            }
+          }, 10_000);
+          localSock.once("connect", () => clearTimeout(connectTimer));
+          localSock.once("close", () => clearTimeout(connectTimer));
           const release = () => {
+            clearTimeout(connectTimer);
             managed.sockets.delete(localSock);
             if (decremented) return;
             decremented = true;
@@ -453,6 +524,13 @@ export class TunnelManager {
     t.sockets.clear();
     if (t.server) {
       await new Promise<void>((resolve) => t.server!.close(() => resolve()));
+    }
+    if (t.rule.direction === "remote") {
+      try {
+        t.client.unforwardIn(t.rule.bindAddress || "127.0.0.1", t.rule.localPort, () => {});
+      } catch {
+        // Ignore
+      }
     }
     t.client.end();
     closeJumpList(t.jumpClients);
