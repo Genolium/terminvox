@@ -447,4 +447,111 @@ describe("Store workspace, session lifecycle, and buffer invariants", () => {
     storeMod.useTerminvoxStore.getState().setActiveTab(firstTabId);
     expect(storeMod.useTerminvoxStore.getState().unreadTabIds).not.toContain(firstTabId);
   });
+
+  it("enforces Sprint 1 P0 clearable fields, lock/reset secret wiping, chooseLocalMode logout, and command secret filters", async () => {
+    // 1. upsertHost clears password/username/keyId when explicitly passed as undefined, preserves when omitted
+    const created = await storeMod.useTerminvoxStore.getState().upsertHost({
+      label: "Prod DB",
+      address: "10.0.0.5",
+      username: "admin",
+      password: "super-secret-password",
+      keyId: "key_1",
+      envVars: { APP_ENV: "prod" },
+    });
+    expect(created.password).toBe("super-secret-password");
+    expect(created.envVars).toEqual({ APP_ENV: "prod" });
+
+    // Omitting password preserves it
+    const renamed = await storeMod.useTerminvoxStore.getState().upsertHost({
+      id: created.id,
+      label: "Prod DB Renamed",
+      address: "10.0.0.5",
+    });
+    expect(renamed.password).toBe("super-secret-password");
+    expect(renamed.username).toBe("admin");
+
+    // Passing password: undefined explicitly clears it
+    const cleared = await storeMod.useTerminvoxStore.getState().upsertHost({
+      id: created.id,
+      label: "Prod DB Renamed",
+      address: "10.0.0.5",
+      password: undefined,
+      username: undefined,
+      keyId: undefined,
+    });
+    expect(cleared.password).toBeUndefined();
+    expect(cleared.username).toBeUndefined();
+    expect(cleared.keyId).toBeUndefined();
+
+    // Same for upsertGroup
+    const grp = await storeMod.useTerminvoxStore.getState().upsertGroup({
+      name: "Core",
+      username: "ops",
+      keyId: "key_grp",
+      identityId: "id_1",
+    });
+    const grpCleared = await storeMod.useTerminvoxStore.getState().upsertGroup({
+      id: grp.id,
+      name: "Core",
+      username: undefined,
+      keyId: undefined,
+    });
+    expect(grpCleared.username).toBeUndefined();
+    expect(grpCleared.keyId).toBeUndefined();
+    expect(grpCleared.identityId).toBe("id_1");
+
+    // 2. recordCommand ignores leading space and secret assignments/flags, skips localStorage when vault encrypted on disk
+    storeMod.useTerminvoxStore.setState({ hasEncryptedVaultOnDisk: true, masterKey: null, commandHistory: [] });
+    storeMod.useTerminvoxStore.getState().recordCommand(" secret-cmd");
+    storeMod.useTerminvoxStore.getState().recordCommand("export DB_PASSWORD=hunter2");
+    storeMod.useTerminvoxStore.getState().recordCommand("mysql -u root --password=abc");
+    storeMod.useTerminvoxStore.getState().recordCommand("ls -la /var/log");
+    expect(storeMod.useTerminvoxStore.getState().commandHistory).toEqual(["ls -la /var/log"]);
+    expect(memoryStorage.getItem("terminvox_cmd_history")).toBeNull();
+
+    // 3. persistSnapshot must NOT mutate snapshot while locked
+    storeMod.useTerminvoxStore.setState({
+      lifecycle: "locked",
+      snapshot: storeMod.createEmptySnapshot(),
+    });
+    await storeMod.useTerminvoxStore.getState().persistSnapshot({
+      ...storeMod.createEmptySnapshot(),
+      hosts: [created],
+    });
+    expect(storeMod.useTerminvoxStore.getState().snapshot.hosts).toHaveLength(0);
+
+    // 4. lockVault clears voxAiConfig.apiKey and closes all modals
+    storeMod.useTerminvoxStore.setState({
+      lifecycle: "ready",
+      masterKey: new Uint8Array(32).fill(7),
+      hasEncryptedVaultOnDisk: true,
+      hostModalOpen: true,
+      shortcutsOpen: true,
+      paletteOpen: true,
+      settingsOpen: true,
+      voxAiConfig: { provider: "openai", apiKey: "sk-live-secret", endpoint: "", model: "gpt-4o-mini" },
+    });
+    storeMod.useTerminvoxStore.getState().lockVault();
+    const afterLock = storeMod.useTerminvoxStore.getState();
+    expect(afterLock.voxAiConfig.apiKey).toBe("");
+    expect(afterLock.hostModalOpen).toBe(false);
+    expect(afterLock.shortcutsOpen).toBe(false);
+    expect(afterLock.paletteOpen).toBe(false);
+    expect(afterLock.settingsOpen).toBe(false);
+
+    // 5. chooseLocalMode clears active auth token
+    vi.spyOn(storeMod.backend, "getAuthToken").mockReturnValue("tok_live_123");
+    const logoutSpy = vi.spyOn(storeMod.backend, "authLogout").mockResolvedValue(undefined);
+    const setTokenSpy = vi.spyOn(storeMod.backend, "setAuthToken");
+    storeMod.useTerminvoxStore.getState().chooseLocalMode();
+    expect(logoutSpy).toHaveBeenCalled();
+    expect(setTokenSpy).toHaveBeenCalledWith(null);
+
+    // 6. resetLocalVault removes VOXAI_STORAGE_KEY and wipes voxAiConfig
+    memoryStorage.setItem("terminvox_voxai_config", JSON.stringify({ provider: "openai", apiKey: "sk-old", endpoint: "", model: "gpt-4o-mini" }));
+    vi.spyOn(storeMod.backend, "deleteEncryptedVault").mockResolvedValue(undefined);
+    await storeMod.useTerminvoxStore.getState().resetLocalVault();
+    expect(memoryStorage.getItem("terminvox_voxai_config")).toBeNull();
+    expect(storeMod.useTerminvoxStore.getState().voxAiConfig.apiKey).toBe("");
+  });
 });

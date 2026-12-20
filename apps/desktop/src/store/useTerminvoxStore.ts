@@ -234,7 +234,10 @@ export function buildSshHostConnectPayload(
     username: eff.username,
     password: overrides?.password ?? eff.password,
     privateKeyPem: eff.privateKeyPem,
+    certificate: eff.certificate,
     passphrase: overrides?.passphrase ?? eff.passphrase,
+    proxy: eff.proxy,
+    envVars: eff.envVars,
     legacyKex: host.legacyKex,
     agentForwarding: host.agentForwarding,
     keepAliveSec: host.keepAliveSec,
@@ -1195,10 +1198,15 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     chooseLocalMode: () => {
+      if (backend.getAuthToken()) {
+        void backend.authLogout().catch(() => {});
+        backend.setAuthToken(null);
+      }
       safeStorageSet(ACCOUNT_MODE_KEY, "local");
       set({
         accountMode: "local",
         authUser: null,
+        authDevices: [],
         syncStatus: "Локальное хранилище (без облака)",
       });
     },
@@ -1369,10 +1377,13 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           masterKey: null,
           snapshot: createEmptySnapshot(),
           commandHistory: [],
+          voxAiConfig: { ...s.voxAiConfig, apiKey: "" },
           sessions: sanitizedSessions,
           lifecycle: "locked",
           paletteOpen: false,
           settingsOpen: false,
+          hostModalOpen: false,
+          shortcutsOpen: false,
         };
       });
     },
@@ -1408,6 +1419,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       safeStorageRemove(ONBOARDING_DONE_KEY);
       safeStorageRemove(PLAIN_VAULT_KEY);
       safeStorageRemove(CMD_HISTORY_KEY);
+      safeStorageRemove(VOXAI_STORAGE_KEY);
       safeStorageSet(ACCOUNT_MODE_KEY, "unconfigured");
       set({
         lifecycle: "onboarding",
@@ -1419,6 +1431,12 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         vaultSaltB64: null,
         snapshot: createEmptySnapshot(),
         commandHistory: [],
+        voxAiConfig: {
+          provider: "ollama",
+          apiKey: "",
+          endpoint: "http://127.0.0.1:11434",
+          model: DEFAULT_VOXAI_MODELS.ollama,
+        },
         tabs: [],
         activeTabId: null,
         sessions: {},
@@ -1427,10 +1445,13 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         broadcastSessionIds: [],
         section: "hosts",
         settingsOpen: false,
+        hostModalOpen: false,
+        shortcutsOpen: false,
       });
     },
 
     persistSnapshot: async (next, opts) => {
+      if (get().lifecycle !== "ready") return;
       set({ snapshot: next });
       const runSave = persistQueue
         .catch(() => {})
@@ -1458,30 +1479,39 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const now = Date.now();
       const snap = get().snapshot;
       const existing = partial.id ? snap.hosts.find((h) => h.id === partial.id) : undefined;
+      const has = (k: string) => Object.prototype.hasOwnProperty.call(partial, k);
+      const optStr = (k: keyof typeof partial, prev: string | undefined): string | undefined => {
+        if (!has(k)) return prev;
+        const v = partial[k];
+        if (typeof v === "string" && v.length > 0) return v;
+        return undefined;
+      };
       const host: HostConfig = {
         id: existing?.id ?? `host_${randomUuid().slice(0, 8)}`,
         vaultId: partial.vaultId ?? existing?.vaultId ?? snap.vaults[0]?.id ?? "vault_personal",
-        groupId: partial.groupId !== undefined ? partial.groupId : existing?.groupId ?? null,
+        groupId: has("groupId") ? (partial.groupId ?? null) : existing?.groupId ?? null,
         label: partial.label,
         address: partial.address,
         port: partial.port ?? existing?.port ?? 22,
         protocol: partial.protocol ?? existing?.protocol ?? "ssh",
         environment: partial.environment ?? existing?.environment ?? "dev",
-        osHint: partial.osHint ?? existing?.osHint,
+        osHint: optStr("osHint", existing?.osHint),
         tags: partial.tags ?? existing?.tags ?? [],
         notes: partial.notes ?? existing?.notes ?? "",
-        username: partial.username !== undefined ? partial.username : existing?.username,
-        password: partial.password !== undefined ? partial.password : existing?.password,
-        identityId: partial.identityId !== undefined ? partial.identityId : existing?.identityId,
-        keyId: partial.keyId !== undefined ? partial.keyId : existing?.keyId,
-        jumpHostId: partial.jumpHostId !== undefined ? partial.jumpHostId : existing?.jumpHostId,
-        themeId: partial.themeId !== undefined ? partial.themeId : existing?.themeId,
-        startupSnippetId: partial.startupSnippetId !== undefined ? partial.startupSnippetId : existing?.startupSnippetId,
+        username: optStr("username", existing?.username),
+        password: optStr("password", existing?.password),
+        identityId: optStr("identityId", existing?.identityId),
+        keyId: optStr("keyId", existing?.keyId),
+        jumpHostId: optStr("jumpHostId", existing?.jumpHostId),
+        proxy: has("proxy") ? partial.proxy : existing?.proxy,
+        themeId: optStr("themeId", existing?.themeId),
+        envVars: has("envVars") ? partial.envVars : existing?.envVars,
+        startupSnippetId: optStr("startupSnippetId", existing?.startupSnippetId),
         pinned: partial.pinned ?? existing?.pinned,
         legacyKex: partial.legacyKex ?? existing?.legacyKex ?? false,
         agentForwarding: partial.agentForwarding ?? existing?.agentForwarding ?? false,
         keepAliveSec: partial.keepAliveSec ?? existing?.keepAliveSec ?? 15,
-        serial: partial.serial ?? existing?.serial,
+        serial: has("serial") ? partial.serial : existing?.serial,
         lastConnectedAt: partial.lastConnectedAt ?? existing?.lastConnectedAt,
         updatedAt: now,
         hlc: tickHlc(existing?.hlc ?? `${now}:0:desktop`, now, "desktop"),
@@ -1541,15 +1571,26 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const now = Date.now();
       const snap = get().snapshot;
       const existing = partial.id ? snap.groups.find((g) => g.id === partial.id) : undefined;
+      const has = (k: string) => Object.prototype.hasOwnProperty.call(partial, k);
+      const optStr = (k: keyof typeof partial, prev: string | undefined): string | undefined => {
+        if (!has(k)) return prev;
+        const v = partial[k];
+        if (typeof v === "string" && v.length > 0) return v;
+        return undefined;
+      };
       const grp: HostGroup = {
         id: existing?.id ?? `grp_${randomUuid().slice(0, 8)}`,
-        vaultId: partial.vaultId ?? snap.vaults[0]?.id ?? "vault_personal",
-        parentId: partial.parentId !== undefined ? partial.parentId : existing?.parentId ?? null,
+        vaultId: partial.vaultId ?? existing?.vaultId ?? snap.vaults[0]?.id ?? "vault_personal",
+        parentId: has("parentId") ? (partial.parentId ?? null) : existing?.parentId ?? null,
         name: partial.name,
-        username: partial.username ?? existing?.username,
-        keyId: partial.keyId ?? existing?.keyId,
-        jumpHostId: partial.jumpHostId ?? existing?.jumpHostId,
-        themeId: partial.themeId ?? existing?.themeId,
+        username: optStr("username", existing?.username),
+        identityId: optStr("identityId", existing?.identityId),
+        keyId: optStr("keyId", existing?.keyId),
+        jumpHostId: optStr("jumpHostId", existing?.jumpHostId),
+        proxy: has("proxy") ? partial.proxy : existing?.proxy,
+        themeId: optStr("themeId", existing?.themeId),
+        envVars: has("envVars") ? partial.envVars : existing?.envVars,
+        startupSnippetId: optStr("startupSnippetId", existing?.startupSnippetId),
         updatedAt: now,
         hlc: tickHlc(existing?.hlc ?? `${now}:0:desktop`, now, "desktop"),
       };
@@ -1729,11 +1770,20 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     recordCommand: (rawCmd) => {
+      if (rawCmd.startsWith(" ") || rawCmd.startsWith("\t")) return;
       const cmd = rawCmd.trim();
       if (cmd.length < 2 || cmd.includes("\n") || cmd.includes("\r")) return;
+      // Avoid capturing secret assignments or CLI password/token flags in command history
+      if (
+        /(?:^|\s)(?:export\s+)?[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY)\s*=|(?:^|\s)--?(?:password|passwd|pass|token|secret|api-?key)(?:=|\s)/i.test(
+          cmd
+        )
+      ) {
+        return;
+      }
       const prev = get().commandHistory;
       const next = [cmd, ...prev.filter((c) => c !== cmd)].slice(0, MAX_CMD_HISTORY);
-      if (!get().masterKey) {
+      if (!get().masterKey && !get().hasEncryptedVaultOnDisk) {
         safeStorageSet(CMD_HISTORY_KEY, JSON.stringify(next));
       }
       set({ commandHistory: next });
@@ -1886,7 +1936,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           passphrase: effectivePassphrase,
         });
         const info = await backend.openSsh({ sessionId, host: sshHost, cols: 120, rows: 34 });
-        if (!get().sessions[sessionId]) {
+        if (!get().sessions[sessionId] || get().lifecycle !== "ready") {
           void backend.closeSession(sessionId).catch(() => {});
           clearSessionBuffer(sessionId);
           return sessionId;
@@ -1988,7 +2038,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
                 pendingMitmCheck:
                   isMitm && e.fingerprintSha256
                     ? {
-                        host,
+                        host: sanitizedHostMeta,
                         fingerprintSha256: e.fingerprintSha256,
                         isMismatch: e.code === "HOST_KEY_MISMATCH",
                       }
@@ -2509,7 +2559,8 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           provider: nextProvider,
           model: nextModel,
         };
-        safeStorageSet(VOXAI_STORAGE_KEY, JSON.stringify(next));
+        const encryptActive = Boolean(s.masterKey || s.hasEncryptedVaultOnDisk);
+        safeStorageSet(VOXAI_STORAGE_KEY, JSON.stringify(encryptActive ? { ...next, apiKey: "" } : next));
         return { voxAiConfig: next };
       }),
 

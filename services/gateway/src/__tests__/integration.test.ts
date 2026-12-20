@@ -9,7 +9,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { encryptPayload, generateVaultKey } from "@terminvox/core";
 import { WsBridgeTransport } from "@terminvox/transport";
 import { generateOpenSshKeypair } from "../keygen.js";
+import { classifyIpOrHost, isLoopbackOrMetadata, isRestrictedBastionIp } from "../netSecurity.js";
 import { createGatewayServer } from "../server.js";
+import { SyncStore } from "../syncStore.js";
 
 const { Server: SshServer, utils: sshUtils } = ssh2Pkg;
 
@@ -1357,6 +1359,115 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
       await fs.rm(isolatedDir, { recursive: true, force: true });
       if (prevStatic === undefined) delete process.env.TERMINVOX_STATIC_DIR;
       else process.env.TERMINVOX_STATIC_DIR = prevStatic;
+    }
+  });
+
+  it("blocks expanded IPv4-mapped/NAT64 IPv6 SSRF, isolates corrupt SyncStore files, and unsubscribes multiplayer-leave", async () => {
+    // 1. Canonical IPv4/IPv6 classifier matrix
+    const blockedLoopbackOrMeta = [
+      "127.0.0.1",
+      "127.0.0.2",
+      "0.0.0.1",
+      "169.254.169.254",
+      "100.100.100.200",
+      "localhost",
+      "foo.localhost",
+      "metadata.google.internal",
+      "::1",
+      "0:0:0:0:0:0:0:1",
+      "::ffff:7f00:1",
+      "0:0:0:0:0:ffff:7f00:1",
+      "0:0:0:0:0:ffff:127.0.0.1",
+      "::ffff:a9fe:a9fe",
+      "0:0:0:0:0:ffff:a9fe:a9fe",
+      "::ffff:0:7f00:1",
+      "::7f00:1",
+      "fd00:ec2::254",
+      "fd00:0ec2::254",
+      "fe80::1%eth0",
+    ];
+    for (const addr of blockedLoopbackOrMeta) {
+      expect(isLoopbackOrMetadata(addr), `expected loopback/meta for ${addr}`).toBe(true);
+      expect(isRestrictedBastionIp(addr), `expected restricted for ${addr}`).toBe(true);
+    }
+    expect(classifyIpOrHost("10.0.0.1")).toBe("private");
+    expect(classifyIpOrHost("fec0::1")).toBe("private");
+    expect(classifyIpOrHost("100::1")).toBe("private");
+    expect(classifyIpOrHost("2002:7f00:0001::")).toBe("private");
+    expect(classifyIpOrHost("8.8.8.8")).toBe("public");
+    expect(classifyIpOrHost("2606:4700:4700::1111")).toBe("public");
+
+    // 2. SyncStore corrupt file fault isolation + disk revision persistence (no overwrite to rev 1)
+    const storeDir = await fs.mkdtemp(path.join(os.tmpdir(), "terminvox-sync-iso-"));
+    try {
+      const store1 = new SyncStore(storeDir);
+      await store1.init();
+      const vk = generateVaultKey();
+      const blob = encryptPayload(vk, { ok: 1 }, "v1:r1");
+      const rev1 = await store1.pushEnvelope("v1", { vaultId: "v1", recordId: "r1", revision: 1, hlc: "1:0:a", blob }, "tenantA");
+      expect(rev1).toBe(1);
+      // Plant a corrupt JSON file that sorts alphabetically before tenantA's file
+      await fs.writeFile(path.join(storeDir, "sync", "000_corrupt.json"), "{broken json!!!", "utf8");
+      const store2 = new SyncStore(storeDir);
+      await store2.init();
+      expect(store2.pullEnvelopes("v1", 0, "tenantA").latestRevision).toBe(1);
+      const rev2 = await store2.pushEnvelope("v1", { vaultId: "v1", recordId: "r2", revision: 2, hlc: "2:0:a", blob }, "tenantA");
+      expect(rev2).toBe(2);
+
+      // Verify per-scope vault quota does not evict tenantA
+      for (let i = 0; i < 64; i++) {
+        await store2.pushEnvelope(`vb_${i}`, { vaultId: `vb_${i}`, recordId: "r", revision: 1, hlc: "1:0:b", blob }, "tenantB");
+      }
+      await expect(
+        store2.pushEnvelope("vb_overflow", { vaultId: "vb_overflow", recordId: "r", revision: 1, hlc: "1:0:b", blob }, "tenantB")
+      ).rejects.toThrow(/quota exceeded/);
+      expect(store2.pullEnvelopes("v1", 0, "tenantA").latestRevision).toBe(2);
+    } finally {
+      await fs.rm(storeDir, { recursive: true, force: true });
+    }
+
+    // 3. Multiplayer leave stops streaming subsequent terminal output to the unsubscribed WS
+    const baseUrl = `http://127.0.0.1:${gatewayPort}`;
+    const tr = new WsBridgeTransport(baseUrl);
+    const sid = `sess_mp_leave_${Date.now()}`;
+    try {
+      await tr.openLocalShell({ sessionId: sid, shell: "auto" });
+      const roomRes = await fetch(`${baseUrl}/api/multiplayer/rooms`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: sid, mode: "read-only" }),
+      });
+      const { roomId } = (await roomRes.json()) as { roomId: string };
+      const { WebSocket: WsClient } = await import("ws");
+      const receivedAfterLeave: string[] = [];
+      let left = false;
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WsClient(`${baseUrl.replace("http", "ws")}/ws`, { headers: { Origin: baseUrl } });
+        ws.on("open", () => {
+          ws.send(JSON.stringify({ type: "multiplayer-join", roomId }));
+        });
+        ws.on("message", (buf) => {
+          const msg = JSON.parse(String(buf)) as { type: string; roomId?: string; data?: string };
+          if (msg.type === "multiplayer-meta" && msg.roomId === roomId && !left) {
+            left = true;
+            ws.send(JSON.stringify({ type: "multiplayer-leave", roomId }));
+            setTimeout(() => {
+              tr.writeTerminal(sid, "echo AFTER_LEAVE_SENTINEL_99\r");
+              setTimeout(() => {
+                ws.close();
+                resolve();
+              }, 350);
+            }, 100);
+          } else if (left && msg.type === "multiplayer-data" && msg.roomId === roomId && msg.data) {
+            receivedAfterLeave.push(msg.data);
+          }
+        });
+        ws.on("error", reject);
+      });
+      expect(receivedAfterLeave.join("")).not.toContain("AFTER_LEAVE_SENTINEL_99");
+    } finally {
+      await tr.closeSession(sid).catch(() => {});
+      tr.dispose();
     }
   });
 });

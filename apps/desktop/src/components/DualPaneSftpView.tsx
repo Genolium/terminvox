@@ -140,12 +140,13 @@ export function DualPaneSftpView() {
     }))
   );
   const section = useTerminvoxStore((s) => s.section);
-  const sshSessions = useTerminvoxStore(
-    useShallow((s) =>
-      Object.values(s.sessions)
+  const sessionsMap = useTerminvoxStore((s) => s.sessions);
+  const sshSessions = useMemo(
+    () =>
+      Object.values(sessionsMap)
         .filter((sess) => sess.kind === "ssh" && sess.status === "connected")
-        .map((sess) => ({ id: sess.id, title: sess.title, hostId: sess.hostId }))
-    )
+        .map((sess) => ({ id: sess.id, title: sess.title, hostId: sess.hostId })),
+    [sessionsMap]
   );
   const transfers = useTerminvoxStore((s) => s.transfers);
   const openHostSession = useTerminvoxStore((s) => s.openHostSession);
@@ -1292,7 +1293,6 @@ export function DualPaneSftpView() {
             isDark={appTheme.isDark}
             onSaved={(sid, pathSaved) => {
               reportStatus(`Файл сохранён по SFTP: ${pathSaved}`);
-              setEditorTarget(null);
               if (rightSource === sid) void loadPane("right", rightSource, rightPath);
               if (leftSource === sid) void loadPane("left", leftSource, leftPath);
             }}

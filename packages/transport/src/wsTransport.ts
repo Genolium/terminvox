@@ -743,6 +743,10 @@ export class WsBridgeTransport implements TerminvoxBackend {
     this.sendWs({ type: "multiplayer-join", roomId }, true);
   }
 
+  leaveMultiplayerRoom(roomId: string): void {
+    this.sendWs({ type: "multiplayer-leave", roomId }, false);
+  }
+
   sendMultiplayerInput(roomId: string, data: string): void {
     this.sendWs({ type: "multiplayer-stdin", roomId, data }, false);
   }

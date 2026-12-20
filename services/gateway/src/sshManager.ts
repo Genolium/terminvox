@@ -68,8 +68,9 @@ export function buildSshClientConfig(
   const clampedKeepAlive = Number.isFinite(rawKeepAlive)
     ? Math.max(0, Math.min(300, Math.round(rawKeepAlive)))
     : 15;
+  const pinnedAddress = (host as { connectAddress?: string }).connectAddress;
   const cfg: ConnectConfig = {
-    host: host.address,
+    host: pinnedAddress || host.address,
     port: host.port || 22,
     username: host.username,
     readyTimeout: 15000,

@@ -3,14 +3,16 @@ services:
     build:
       context: .
       dockerfile: services/gateway/Dockerfile
+    init: true
     restart: unless-stopped
     ports:
-      - "${TERMINVOX_BIND_HOST:-0.0.0.0}:47821:47821"
+      - "${TERMINVOX_BIND_HOST:-127.0.0.1}:47821:47821"
     environment:
       - HOST=0.0.0.0
       - PORT=47821
       - TERMINVOX_DATA_DIR=/data
       - TERMINVOX_DISABLE_HOST_LOCAL=1
+      - TERMINVOX_REQUIRE_AUTH=${TERMINVOX_REQUIRE_AUTH:-1}
       - TERMINVOX_TRUST_PROXY=${TERMINVOX_TRUST_PROXY:-0}
       - TERMINVOX_ALLOWED_ORIGINS=http://127.0.0.1:47821,http://localhost:47821
     volumes:

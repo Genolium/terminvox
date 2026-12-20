@@ -25,7 +25,8 @@ import { LocalShellManager } from "./localShellManager.js";
 import { SftpManager } from "./sftpManager.js";
 import { isValidOpenSshPublicKey, SshHostKeyError, SshManager } from "./sshManager.js";
 import { SyncStore } from "./syncStore.js";
-import { isRestrictedBastionIp, TunnelManager } from "./tunnelManager.js";
+import { classifyIpOrHost, isLoopbackOrMetadata, stripHostZone } from "./netSecurity.js";
+import { TunnelManager } from "./tunnelManager.js";
 
 class HttpError extends Error {
   status: number;
@@ -195,38 +196,10 @@ function resolveDefaultStaticDir(): string | null {
 }
 
 function classifyIpOrHostname(hostname: string, blockPrivate: boolean): "metadata" | "private" | null {
-  let host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (host.startsWith("::ffff:")) {
-    const rest = host.slice(7);
-    const hexPair = rest.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
-    if (hexPair) {
-      const hi = Number.parseInt(hexPair[1], 16);
-      const lo = Number.parseInt(hexPair[2], 16);
-      host = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-    } else {
-      host = rest;
-    }
-  }
-  if (
-    host === "metadata.google.internal" ||
-    host === "metadata.goog" ||
-    host === "100.100.100.200" ||
-    host === "fd00:ec2::254" ||
-    host === "0.0.0.0" ||
-    host === "::" ||
-    host.startsWith("169.254.") ||
-    /^fe[89ab][0-9a-f]:/i.test(host) ||
-    host.startsWith("fe80:")
-  ) {
-    return "metadata";
-  }
+  const cls = classifyIpOrHost(hostname);
+  if (cls === "metadata") return "metadata";
   if (!blockPrivate) return null;
-  if (host === "localhost" || host.endsWith(".localhost")) {
-    return "private";
-  }
-  if (net.isIP(host) && isRestrictedBastionIp(host)) {
-    return "private";
-  }
+  if (cls === "loopback" || cls === "private") return "private";
   return null;
 }
 
@@ -253,10 +226,13 @@ async function assertValidEndpointUrl(rawUrl: string, disableHostLocal = false):
     throw new HttpError(403, "Access to private/loopback AI endpoint is disabled on bastion host");
   }
 
-  const cleanHost = u.hostname.replace(/^\[|\]$/g, "");
+  const cleanHost = stripHostZone(u.hostname);
   if (!net.isIP(cleanHost)) {
     try {
       const resolved = await dns.lookup(cleanHost, { all: true });
+      if (resolved.length === 0 && blockPrivate) {
+        throw new HttpError(403, "Unable to verify resolved AI endpoint IP in hardened mode");
+      }
       for (const entry of resolved) {
         const ipReason = classifyIpOrHostname(entry.address, blockPrivate);
         if (ipReason === "metadata") {
@@ -683,14 +659,14 @@ export async function createGatewayServer(dataDir?: string) {
           throw new HttpError(400, "Укажите sessionId и адрес хоста");
         }
         assertSessionAccess(body.sessionId, scopeKey);
-        await assertAllowedSshTarget(body.host, disableHostLocal);
+        const safeHost = await assertAllowedSshTarget(body.host, disableHostLocal);
         if (!sessionOwners.has(body.sessionId) && countOwnedSessions(scopeKey) >= MAX_SESSIONS_PER_SCOPE) {
           throw new HttpError(429, `Превышен лимит одновременных терминальных сессий (${MAX_SESSIONS_PER_SCOPE})`);
         }
         const ownerToken = Symbol(body.sessionId);
         sessionOwners.set(body.sessionId, { scope: scopeKey, token: ownerToken });
         try {
-          const info = await sshManager.openSession(body);
+          const info = await sshManager.openSession({ ...body, host: safeHost });
           sendJson(res, 200, info, origin);
         } catch (err) {
           if (!sshManager.getSession(body.sessionId) && sessionOwners.get(body.sessionId)?.token === ownerToken) {
@@ -865,7 +841,7 @@ export async function createGatewayServer(dataDir?: string) {
           throw new HttpError(400, "Укажите rule.id и host.address для запуска туннеля");
         }
         assertTunnelAccess(b.rule.id, scopeKey);
-        await assertAllowedSshTarget(b.host, disableHostLocal);
+        const safeHost = await assertAllowedSshTarget(b.host, disableHostLocal);
         if (!tunnelOwners.has(b.rule.id)) {
           let ownedTunnels = 0;
           for (const tOwner of tunnelOwners.values()) {
@@ -878,7 +854,7 @@ export async function createGatewayServer(dataDir?: string) {
         const hadPrev = tunnelOwners.has(b.rule.id);
         tunnelOwners.set(b.rule.id, scopeKey);
         try {
-          const started = await tunnelManager.start(b.rule, b.host);
+          const started = await tunnelManager.start(b.rule, safeHost);
           void syncStore
             .appendAudit(scopeKey, {
               actorEmail: authCtx?.user.email ?? "local-device",
@@ -923,8 +899,8 @@ export async function createGatewayServer(dataDir?: string) {
         if (!isValidOpenSshPublicKey(b.publicKey)) {
           throw new HttpError(400, "Некорректный формат публичного OpenSSH-ключа");
         }
-        await assertAllowedSshTarget(b.host, disableHostLocal);
-        await sshManager.copyPublicKey(b.host, b.publicKey);
+        const safeHost = await assertAllowedSshTarget(b.host, disableHostLocal);
+        await sshManager.copyPublicKey(safeHost, b.publicKey);
         void syncStore
           .appendAudit(scopeKey, {
             actorEmail: authCtx?.user.email ?? "local-device",
@@ -962,10 +938,15 @@ export async function createGatewayServer(dataDir?: string) {
         if (b.targets.length > 50) {
           throw new HttpError(400, "Максимум 50 хостов за один запуск MultiExec");
         }
+        const safeTargets: typeof b.targets = [];
         for (const tgt of b.targets) {
-          await assertAllowedSshTarget(tgt.host, disableHostLocal);
+          if (!tgt || !tgt.host?.address) {
+            throw new HttpError(400, "Некорректная цель в списке MultiExec");
+          }
+          const safeHost = await assertAllowedSshTarget(tgt.host, disableHostLocal);
+          safeTargets.push({ ...tgt, host: safeHost });
         }
-        const results = await sshManager.runMultiExec(b.targets, b.command);
+        const results = await sshManager.runMultiExec(safeTargets, b.command);
         void syncStore
           .appendAudit(scopeKey, {
             actorEmail: authCtx?.user.email ?? "local-device",
@@ -1010,7 +991,15 @@ export async function createGatewayServer(dataDir?: string) {
         if (!validated.success) {
           throw new HttpError(400, "Некорректный конверт синхронизации");
         }
-        const revision = await syncStore.pushEnvelope(vaultId, validated.data, scopeKey);
+        let revision: number;
+        try {
+          revision = await syncStore.pushEnvelope(vaultId, validated.data, scopeKey);
+        } catch (err) {
+          if (err instanceof Error && err.message.includes("quota exceeded")) {
+            throw new HttpError(429, err.message);
+          }
+          throw err;
+        }
         broadcastEvent({ type: "sync-update", vaultId, revision }, scopeKey);
         sendJson(res, 200, { revision }, origin);
         return;
@@ -1028,7 +1017,24 @@ export async function createGatewayServer(dataDir?: string) {
           throw new HttpError(400, "Укажите sessionId и корректный mode (read-only | read-write)");
         }
         assertSessionAccess(b.sessionId, scopeKey, true);
-        const room = syncStore.createRoom(b.sessionId, b.mode);
+        const { room, evictedRoomIds } = syncStore.createRoom(b.sessionId, b.mode, scopeKey);
+        for (const evId of evictedRoomIds) {
+          const subs = roomSubscribers.get(evId);
+          if (subs) {
+            for (const sub of subs) {
+              if (sub.readyState === WebSocket.OPEN) {
+                sub.send(
+                  JSON.stringify({
+                    type: "multiplayer-error",
+                    roomId: evId,
+                    message: "Комната закрыта из-за истечения срока или лимита комнат",
+                  })
+                );
+              }
+            }
+            roomSubscribers.delete(evId);
+          }
+        }
         sendJson(res, 200, { roomId: room.roomId }, origin);
         return;
       }
@@ -1143,6 +1149,7 @@ export async function createGatewayServer(dataDir?: string) {
           | { type: "stdin"; sessionId: string; data: string }
           | { type: "resize"; sessionId: string; cols: number; rows: number }
           | { type: "multiplayer-join"; roomId: string }
+          | { type: "multiplayer-leave"; roomId: string }
           | { type: "multiplayer-stdin"; roomId: string; data: string }
         >(String(raw));
 
@@ -1231,6 +1238,13 @@ export async function createGatewayServer(dataDir?: string) {
               );
             }
           }
+        } else if (msg.type === "multiplayer-leave") {
+          if (typeof msg.roomId !== "string" || !msg.roomId) return;
+          const subs = roomSubscribers.get(msg.roomId);
+          if (subs) {
+            subs.delete(ws);
+            if (subs.size === 0) roomSubscribers.delete(msg.roomId);
+          }
         } else if (msg.type === "multiplayer-stdin") {
           const wsScope = clients.get(ws) ?? "__unauthenticated__";
           if (requireAuth && wsScope === "__unauthenticated__") return;
@@ -1291,67 +1305,69 @@ function normalizeVoxAiEndpoint(rawBase: string, suffixes: string[]): string {
   return clean;
 }
 
-function isLoopbackHostOrIp(rawHost: string): boolean {
-  const host = rawHost.trim().replace(/^\[|\]$/g, "").toLowerCase();
-  if (!host) return false;
-  if (host === "localhost" || host === "::1" || host === "0.0.0.0" || host === "::") return true;
-  if (/^127(?:\.\d{1,3}){3}$/.test(host)) return true;
-  if (host.startsWith("::ffff:127.")) return true;
-  return false;
+type PinnableSshHost = SshConnectRequest["host"] & { connectAddress?: string };
+
+function stripClientConnectAddress(node: SshConnectRequest["host"]): PinnableSshHost {
+  const copy = { ...(node as Record<string, unknown>) } as Record<string, unknown>;
+  delete copy.connectAddress;
+  if (copy.jumpHost && typeof copy.jumpHost === "object") {
+    copy.jumpHost = stripClientConnectAddress(copy.jumpHost as SshConnectRequest["host"]);
+  }
+  return copy as PinnableSshHost;
 }
 
-function isCloudMetadataOrUnspecifiedIp(rawHost: string): boolean {
-  let host = rawHost.trim().replace(/^\[|\]$/g, "").toLowerCase();
-  if (!host) return false;
-  if (host.startsWith("::ffff:")) host = host.slice(7);
-  return (
-    host === "0.0.0.0" ||
-    host === "::" ||
-    host === "fd00:ec2::254" ||
-    host === "metadata.google.internal" ||
-    host === "metadata.goog" ||
-    host === "100.100.100.200" ||
-    host.startsWith("169.254.") ||
-    /^fe[89ab][0-9a-f]:/i.test(host) ||
-    host.startsWith("fe80:")
-  );
-}
+async function assertAllowedSshTarget(
+  rawHost: SshConnectRequest["host"],
+  disableHostLocal: boolean
+): Promise<PinnableSshHost> {
+  const sanitized = stripClientConnectAddress(rawHost);
+  if (!disableHostLocal) return sanitized;
 
-async function assertAllowedSshTarget(host: SshConnectRequest["host"], disableHostLocal: boolean): Promise<void> {
-  if (!disableHostLocal) return;
-  let outer: { address: string } = host;
-  let curJump = host.jumpHost;
+  // Walk to outermost hop without mutating input object so we can pin its validated IP
+  const chain: PinnableSshHost[] = [sanitized];
+  let cur: PinnableSshHost = sanitized;
   let depth = 0;
-  while (curJump && depth < 4) {
-    outer = curJump;
-    curJump = curJump.jumpHost;
+  while (cur.jumpHost && depth < 4) {
+    const next = cur.jumpHost as PinnableSshHost;
+    chain.push(next);
+    cur = next;
     depth += 1;
   }
 
-  const checkAddress = async (rawAddr: string) => {
-    const clean = rawAddr.trim().replace(/^\[|\]$/g, "");
-    if (!clean) return;
-    if (isLoopbackHostOrIp(clean) || isCloudMetadataOrUnspecifiedIp(clean)) {
+  const checkAndResolve = async (rawAddr: string): Promise<string | undefined> => {
+    const clean = stripHostZone(rawAddr);
+    if (!clean) return undefined;
+    if (isLoopbackOrMetadata(clean)) {
       throw new HttpError(403, "Подключение к loopback и metadata-адресам шлюза отключено в облачном Bastion-режиме");
     }
-    if (!net.isIP(clean)) {
-      try {
-        const resolved = await dns.lookup(clean, { all: true });
-        for (const entry of resolved) {
-          if (isLoopbackHostOrIp(entry.address) || isCloudMetadataOrUnspecifiedIp(entry.address)) {
-            throw new HttpError(403, "Целевой SSH-адрес разрешается в запрещённый loopback или metadata IP");
-          }
-        }
-      } catch (err) {
-        if (err instanceof HttpError) throw err;
+    if (net.isIP(clean)) {
+      return clean;
+    }
+    let resolved;
+    try {
+      resolved = await dns.lookup(clean, { all: true });
+    } catch {
+      throw new HttpError(403, "Не удалось безопасно разрешить DNS-имя целевого SSH-хоста в Bastion-режиме");
+    }
+    if (!resolved || resolved.length === 0) {
+      throw new HttpError(403, "Целевой SSH-адрес не вернул IP-записи в Bastion-режиме");
+    }
+    for (const entry of resolved) {
+      if (isLoopbackOrMetadata(entry.address)) {
+        throw new HttpError(403, "Целевой SSH-адрес разрешается в запрещённый loopback или metadata IP");
       }
     }
+    return resolved[0].address;
   };
 
-  await checkAddress(outer.address);
-  if (host.proxy?.host && !host.jumpHost) {
-    await checkAddress(host.proxy.host);
+  const pinnedOuter = await checkAndResolve(cur.address);
+  if (pinnedOuter) {
+    cur.connectAddress = pinnedOuter;
   }
+  if (sanitized.proxy?.host && !sanitized.jumpHost) {
+    await checkAndResolve(sanitized.proxy.host);
+  }
+  return sanitized;
 }
 
 function parseSafeAiJson(raw: string): { command: string; explanation: string; risk: "safe" | "modifies" | "destructive" } | null {
@@ -1521,24 +1537,24 @@ async function probeSingleHost(
     return { id, reachable: false, error: "Invalid host/port" };
   }
 
-  const hostClass = classifyIpOrHostname(address, false);
+  const hostClass = classifyIpOrHost(address);
   if (hostClass === "metadata") {
     return { id, reachable: false, error: "Forbidden metadata/link-local target" };
   }
-  if (disableHostLocal && isLoopbackHostOrIp(address)) {
+  if (disableHostLocal && hostClass === "loopback") {
     return { id, reachable: false, error: "Loopback probe disabled on bastion" };
   }
 
-  let connectHost = address.replace(/^\[|\]$/g, "");
+  let connectHost = stripHostZone(address);
   if (!net.isIP(connectHost)) {
     try {
       const addrs = await dns.lookup(connectHost, { all: true });
       for (const a of addrs) {
-        const cls = classifyIpOrHostname(a.address, false);
+        const cls = classifyIpOrHost(a.address);
         if (cls === "metadata") {
           return { id, reachable: false, error: "Resolved to forbidden metadata IP" };
         }
-        if (disableHostLocal && isLoopbackHostOrIp(a.address)) {
+        if (disableHostLocal && cls === "loopback") {
           return { id, reachable: false, error: "Resolved to loopback in bastion mode" };
         }
       }
@@ -1624,6 +1640,11 @@ if (isMain) {
   });
   gw.server.listen(port, host, () => {
     console.log(`[terminvox-gateway] listening on http://${host}:${port}`);
+    if (!isLoopbackOrMetadata(host) && process.env.TERMINVOX_REQUIRE_AUTH !== "1") {
+      console.warn(
+        "[terminvox-gateway] WARNING: Listening on non-loopback address without TERMINVOX_REQUIRE_AUTH=1! Set TERMINVOX_REQUIRE_AUTH=1 for exposed deployments."
+      );
+    }
   });
   let shuttingDown = false;
   const shutdown = (sig: string) => {

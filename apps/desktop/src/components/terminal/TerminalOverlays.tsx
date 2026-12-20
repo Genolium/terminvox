@@ -223,16 +223,18 @@ export function VoxAiDrawer({
                 >
                   {riskLabel}
                 </span>
-                <code
+                <pre
                   style={{
                     fontFamily: "var(--tvx-mono)",
                     fontSize: 12.5,
                     color: "var(--tvx-emerald)",
+                    whiteSpace: "pre-wrap",
                     wordBreak: "break-all",
+                    margin: 0,
                   }}
                 >
                   {aiResult.command}
-                </code>
+                </pre>
               </div>
               <div style={{ fontSize: 12, color: "var(--tvx-text-secondary)" }}>{aiResult.explanation}</div>
             </div>
@@ -519,6 +521,11 @@ export function DangerousPasteDialog({
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  const previewLimit = 4000;
+  const truncated = text.length > previewLimit;
+  const preview = truncated
+    ? `${text.slice(0, previewLimit)}\n... (+${text.length - previewLimit} симв.)`
+    : text;
   return (
     <Dialog
       open
@@ -526,7 +533,31 @@ export function DangerousPasteDialog({
         if (!o) onCancel();
       }}
       title="Внимание: потенциально опасная многострочная вставка"
-      description={`Буфер содержит команды удаления/перезагрузки в несколько строк:\n${text.slice(0, 140)}`}
+      description={
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <span>Буфер содержит потенциально опасные команды или переводы строк ({text.length} симв.):</span>
+          <pre
+            style={{
+              margin: 0,
+              padding: "10px 12px",
+              maxHeight: 240,
+              overflowY: "auto",
+              overflowX: "auto",
+              borderRadius: 8,
+              background: "var(--tvx-bg)",
+              border: "1px solid var(--tvx-border)",
+              fontFamily: "var(--tvx-mono)",
+              fontSize: 11.5,
+              color: "var(--tvx-text)",
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-all",
+              textAlign: "left",
+            }}
+          >
+            {preview}
+          </pre>
+        </div>
+      }
       actions={
         <>
           <Button onClick={onCancel}>Отменить вставку</Button>

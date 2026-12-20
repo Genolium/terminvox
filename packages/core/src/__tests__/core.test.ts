@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   HostConfigSchema,
+  IdentityRecordSchema,
   PortForwardRuleSchema,
+  WorkspacePresetSchema,
   TERMINVOX_THEMES,
   TerminalSyntaxHighlighter,
   clampRemoteHlc,
@@ -30,6 +32,7 @@ import {
   resolveEffectiveHostConfig,
   signEnvelopeDigest,
   tickHlc,
+  toBase64,
   unwrapVaultKeyForMember,
   verifyEnvelopeDigest,
   wrapVaultKeyForMember,
@@ -585,8 +588,8 @@ Host v6-node
     expect(unwrapVaultKeyForMember(wrappedForAlice, alice.x25519PrivateB64, "team-vault-1")).toEqual(vaultKey);
     expect(() => unwrapVaultKeyForMember(wrappedForAlice, bob.x25519PrivateB64, "team-vault-1")).toThrow();
 
-    expect(verifyEnvelopeDigest("digest", "not-valid-b64!!", alice.ed25519PublicB64)).toBe(false);
-    expect(verifyEnvelopeDigest("digest", "AAAA", alice.ed25519PublicB64)).toBe(false);
+    expect(verifyEnvelopeDigest(alice.ed25519PublicB64, "digest", "not-valid-b64!!")).toBe(false);
+    expect(verifyEnvelopeDigest(alice.ed25519PublicB64, "digest", "AAAA")).toBe(false);
 
     expect(() =>
       HostConfigSchema.parse({
@@ -1072,5 +1075,84 @@ Host edge
     const osc1 = hl.processChunk("\x1b]0;Terminvox");
     const osc2 = hl.processChunk(" Title\x1b\\OK\n");
     expect(osc1 + osc2).toContain("\x1b]0;Terminvox Title\x1b\\");
+  });
+
+  it("enforces Sprint 1 P0 crypto, schema bounds, and OpenSSH export injection defenses", async () => {
+    const salt = generateSalt();
+    // Reject costN above cap and 32-bit overflow power-of-two trick (3 * 2^32)
+    expect(() => deriveMasterKey("pw", salt, 1 << 21)).toThrow(/costN/);
+    expect(() => deriveMasterKey("pw", salt, 3 * 2 ** 32)).toThrow(/costN/);
+    await expect(deriveMasterKeyAsync("pw", salt, 1 << 21)).rejects.toThrow(/costN/);
+    expect(() => generateSalt(4)).toThrow(/length/);
+
+    // Reject all-zero & low-order X25519 recipient public keys when wrapping vault key
+    const vk = generateVaultKey();
+    const zeroPubB64 = toBase64(new Uint8Array(32));
+    expect(() => wrapVaultKeyForMember(vk, zeroPubB64, "team-1")).toThrow(/small-order|invalid private or public key/i);
+    const order1Pub = new Uint8Array(32);
+    order1Pub[0] = 1;
+    expect(() => wrapVaultKeyForMember(vk, toBase64(order1Pub), "team-1")).toThrow(/small-order|invalid private or public key/i);
+
+    // Canonicalize base64 padding/whitespace in KEM v2 AAD
+    const alice = generateTeamKeypair();
+    const unpaddedPub = alice.x25519PublicB64.replace(/=+$/, "");
+    const wrapped = wrapVaultKeyForMember(vk, unpaddedPub, "team-2");
+    expect(unwrapVaultKeyForMember(wrapped, alice.x25519PrivateB64, "team-2")).toEqual(vk);
+
+    // Reject invalid IdentityRecord control chars and oversized WorkspacePreset hostIds
+    expect(() =>
+      IdentityRecordSchema.parse({
+        id: "id1",
+        vaultId: "v1",
+        label: "Ops",
+        username: "root\x1b[2J",
+        updatedAt: 1,
+        hlc: "1:0:a",
+      })
+    ).toThrow();
+    expect(() =>
+      WorkspacePresetSchema.parse({
+        id: "wp1",
+        name: "Huge",
+        hostIds: Array.from({ length: 17 }, (_, i) => `h${i}`),
+        updatedAt: 1,
+        hlc: "1:0:a",
+      })
+    ).toThrow();
+    expect(() =>
+      HostConfigSchema.parse({
+        id: "h-opt",
+        vaultId: "v1",
+        label: "Bad Option Host",
+        address: "-oProxyCommand=calc",
+        port: 22,
+        protocol: "ssh",
+        updatedAt: 1,
+        hlc: "1:0:a",
+      })
+    ).toThrow();
+
+    // exportHostsToOpenSshConfig must never fall back to raw unsanitized address or emit injected directives
+    const exported = exportHostsToOpenSshConfig([
+      {
+        id: "h-inj",
+        vaultId: "v1",
+        groupId: null,
+        label: "---",
+        address: "10.0.0.1\nProxyCommand calc",
+        port: 22,
+        protocol: "ssh",
+        environment: "dev",
+        tags: [],
+        notes: "",
+        legacyKex: false,
+        agentForwarding: false,
+        keepAliveSec: 15,
+        updatedAt: 1,
+        hlc: "1:0:a",
+      },
+    ]);
+    expect(exported).not.toContain("\nProxyCommand");
+    expect(exported).toContain("Host 10.0.0.1ProxyCommand-calc");
   });
 });

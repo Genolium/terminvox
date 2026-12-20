@@ -8,14 +8,14 @@ import { removeFileQueued, writeJsonAtomic } from "./atomicFs.js";
 
 const MAX_ROOM_TAIL_BYTES = 65_536;
 const MAX_ROOM_AGE_MS = 24 * 60 * 60 * 1000;
-const MAX_ROOMS = 200;
-const MAX_SYNC_KEYS = 2000;
+const MAX_ROOMS_PER_SCOPE = 16;
+const MAX_VAULTS_PER_SCOPE = 64;
 const MAX_SYNC_LOGS_PER_VAULT = 20;
-const MAX_AUDIT_SCOPES = 500;
 
 export interface MultiplayerRoom {
   roomId: string;
   sessionId: string;
+  scopeKey: string;
   mode: "read-only" | "read-write";
   createdAt: number;
   tailChunks: string[];
@@ -84,16 +84,20 @@ export class SyncStore {
       fs.mkdir(this.auditsDir, { recursive: true, mode: 0o700 }),
     ]);
 
-    // Load partitioned per-scope/per-vault sync logs first
+    // Load partitioned per-scope/per-vault sync logs first (per-file fault isolation)
     try {
       const syncFiles = await fs.readdir(this.syncDir);
       for (const file of syncFiles) {
         if (!file.endsWith(".json")) continue;
         const fullPath = path.join(this.syncDir, file);
-        const raw = await fs.readFile(fullPath, "utf8");
-        const parsed = parseSafeJson<{ key: string; envelopes: SyncEnvelope[] }>(raw, undefined, 32 * 1024 * 1024);
-        if (parsed && typeof parsed.key === "string" && Array.isArray(parsed.envelopes)) {
-          this.syncLogs.set(parsed.key, parsed.envelopes);
+        try {
+          const raw = await fs.readFile(fullPath, "utf8");
+          const parsed = parseSafeJson<{ key: string; envelopes: SyncEnvelope[] }>(raw, undefined, 32 * 1024 * 1024);
+          if (parsed && typeof parsed.key === "string" && Array.isArray(parsed.envelopes)) {
+            this.syncLogs.set(parsed.key, parsed.envelopes);
+          }
+        } catch (err) {
+          console.warn(`[syncStore] skipped corrupt sync file ${file}:`, err instanceof Error ? err.message : String(err));
         }
       }
     } catch {
@@ -113,16 +117,20 @@ export class SyncStore {
       // No legacy sync history
     }
 
-    // Load partitioned per-scope audit logs
+    // Load partitioned per-scope audit logs (per-file fault isolation)
     try {
       const auditFiles = await fs.readdir(this.auditsDir);
       for (const file of auditFiles) {
         if (!file.endsWith(".json")) continue;
         const fullPath = path.join(this.auditsDir, file);
-        const raw = await fs.readFile(fullPath, "utf8");
-        const parsed = parseSafeJson<{ scopeKey: string; entries: AuditLogEntry[] }>(raw);
-        if (parsed && typeof parsed.scopeKey === "string" && Array.isArray(parsed.entries)) {
-          this.auditLogs.set(parsed.scopeKey, parsed.entries);
+        try {
+          const raw = await fs.readFile(fullPath, "utf8");
+          const parsed = parseSafeJson<{ scopeKey: string; entries: AuditLogEntry[] }>(raw);
+          if (parsed && typeof parsed.scopeKey === "string" && Array.isArray(parsed.entries)) {
+            this.auditLogs.set(parsed.scopeKey, parsed.entries);
+          }
+        } catch (err) {
+          console.warn(`[syncStore] skipped corrupt audit file ${file}:`, err instanceof Error ? err.message : String(err));
         }
       }
     } catch {
@@ -176,11 +184,30 @@ export class SyncStore {
       throw new Error("Invalid vaultId");
     }
     const compositeKey = `${scopeKey}:${vaultId}`;
-    if (!this.syncLogs.has(compositeKey) && this.syncLogs.size >= MAX_SYNC_KEYS) {
-      const oldest = this.syncLogs.keys().next().value;
-      if (oldest !== undefined) this.syncLogs.delete(oldest);
+    let list = this.syncLogs.get(compositeKey);
+    if (!list) {
+      // Try loading from disk first so we never reset revision to 1 over an existing persisted file
+      try {
+        const raw = await fs.readFile(this.syncLogFilePath(scopeKey, vaultId), "utf8");
+        const parsed = parseSafeJson<{ key: string; envelopes: SyncEnvelope[] }>(raw, undefined, 32 * 1024 * 1024);
+        if (parsed && parsed.key === compositeKey && Array.isArray(parsed.envelopes)) {
+          list = parsed.envelopes;
+        }
+      } catch {
+        // Brand-new vault sync log
+      }
     }
-    const list = this.syncLogs.get(compositeKey) ?? [];
+    if (!list) {
+      const prefix = `${scopeKey}:`;
+      let scopeVaultCount = 0;
+      for (const k of this.syncLogs.keys()) {
+        if (k.startsWith(prefix)) scopeVaultCount += 1;
+      }
+      if (scopeVaultCount >= MAX_VAULTS_PER_SCOPE) {
+        throw new Error(`Vault sync quota exceeded for scope (max ${MAX_VAULTS_PER_SCOPE})`);
+      }
+      list = [];
+    }
     const nextRev = list.length > 0 ? list[list.length - 1].revision + 1 : 1;
     const stored: SyncEnvelope = { ...envelope, vaultId, revision: nextRev };
     list.push(stored);
@@ -206,16 +233,24 @@ export class SyncStore {
   }
 
   async appendAudit(scopeKey: string, entry: Omit<AuditLogEntry, "id" | "timestamp">): Promise<AuditLogEntry> {
-    if (!this.auditLogs.has(scopeKey) && this.auditLogs.size >= MAX_AUDIT_SCOPES) {
-      const oldest = this.auditLogs.keys().next().value;
-      if (oldest !== undefined) this.auditLogs.delete(oldest);
+    let existing = this.auditLogs.get(scopeKey);
+    if (!existing) {
+      try {
+        const raw = await fs.readFile(this.auditFilePath(scopeKey), "utf8");
+        const parsed = parseSafeJson<{ scopeKey: string; entries: AuditLogEntry[] }>(raw);
+        if (parsed && parsed.scopeKey === scopeKey && Array.isArray(parsed.entries)) {
+          existing = parsed.entries;
+        }
+      } catch {
+        // Brand-new audit log for this scope
+      }
     }
     const item: AuditLogEntry = {
       id: `aud_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`,
       timestamp: Date.now(),
       ...entry,
     };
-    const list = [item, ...(this.auditLogs.get(scopeKey) ?? [])].slice(0, 200);
+    const list = [item, ...(existing ?? [])].slice(0, 200);
     this.auditLogs.set(scopeKey, list);
     await writeJsonAtomic(this.auditFilePath(scopeKey), { scopeKey, entries: list });
     return item;
@@ -234,19 +269,32 @@ export class SyncStore {
     }
   }
 
-  createRoom(sessionId: string, mode: "read-only" | "read-write"): MultiplayerRoom {
+  createRoom(
+    sessionId: string,
+    mode: "read-only" | "read-write",
+    scopeKey = "local"
+  ): { room: MultiplayerRoom; evictedRoomIds: string[] } {
     const now = Date.now();
+    const evictedRoomIds: string[] = [];
     for (const r of Array.from(this.rooms.values())) {
-      if (now - r.createdAt > MAX_ROOM_AGE_MS) this.unlinkRoom(r);
+      if (now - r.createdAt > MAX_ROOM_AGE_MS) {
+        this.unlinkRoom(r);
+        evictedRoomIds.push(r.roomId);
+      }
     }
-    if (this.rooms.size >= MAX_ROOMS) {
-      const oldest = this.rooms.values().next().value;
-      if (oldest) this.unlinkRoom(oldest);
+    const scopeRooms = Array.from(this.rooms.values()).filter((r) => r.scopeKey === scopeKey);
+    while (scopeRooms.length >= MAX_ROOMS_PER_SCOPE) {
+      const oldest = scopeRooms.shift();
+      if (oldest) {
+        this.unlinkRoom(oldest);
+        evictedRoomIds.push(oldest.roomId);
+      }
     }
     const roomId = `vox_${crypto.randomBytes(12).toString("hex")}`;
     const room: MultiplayerRoom = {
       roomId,
       sessionId,
+      scopeKey,
       mode,
       createdAt: now,
       tailChunks: [],
@@ -256,7 +304,7 @@ export class SyncStore {
     const set = this.roomsBySessionId.get(sessionId) ?? new Set<string>();
     set.add(roomId);
     this.roomsBySessionId.set(sessionId, set);
-    return room;
+    return { room, evictedRoomIds };
   }
 
   removeRoomsForSession(sessionId: string): string[] {

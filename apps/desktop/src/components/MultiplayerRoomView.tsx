@@ -44,7 +44,9 @@ export function MultiplayerRoomView({ roomId }: { roomId: string }) {
 
     let currentMode: "read-only" | "read-write" = "read-only";
     const unsub = backend.onEvent((ev) => {
-      if (ev.type === "multiplayer-meta" && ev.roomId === roomId) {
+      if (ev.type === "ws-status" && ev.status === "connected") {
+        backend.joinMultiplayerRoom(roomId);
+      } else if (ev.type === "multiplayer-meta" && ev.roomId === roomId) {
         currentMode = ev.mode;
         setMode(ev.mode);
         setRoomError(null);
@@ -82,6 +84,7 @@ export function MultiplayerRoomView({ roomId }: { roomId: string }) {
       if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
       obs.disconnect();
       inputSub.dispose();
+      backend.leaveMultiplayerRoom(roomId);
       unsub();
       highlighter.reset();
       highlighterRef.current = null;

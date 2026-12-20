@@ -254,6 +254,7 @@ export interface TerminvoxBackend {
   syncPull(vaultId: string, sinceRevision: number): Promise<{ envelopes: SyncEnvelope[]; latestRevision: number }>;
   createMultiplayerRoom(sessionId: string, mode: "read-only" | "read-write"): Promise<{ roomId: string }>;
   joinMultiplayerRoom(roomId: string): void;
+  leaveMultiplayerRoom(roomId: string): void;
   sendMultiplayerInput(roomId: string, data: string): void;
 
   askVoxAi(params: {

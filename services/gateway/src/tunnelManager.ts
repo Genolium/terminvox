@@ -75,63 +75,12 @@ function attachSafeBridge(a: Duplex, b: Duplex, onClose: () => void): void {
   a.pipe(b).pipe(a);
 }
 
-function expandIpv6(ip: string): number[] | null {
-  const halves = ip.split("::");
-  if (halves.length > 2) return null;
-  const parsePart = (p: string) => (p ? p.split(":").map((g) => Number.parseInt(g, 16)) : []);
-  const left = parsePart(halves[0]);
-  const right = halves.length === 2 ? parsePart(halves[1]) : [];
-  if (left.some((n) => !Number.isFinite(n)) || right.some((n) => !Number.isFinite(n))) return null;
-  const missing = 8 - (left.length + right.length);
-  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
-  return [...left, ...new Array<number>(missing).fill(0), ...right];
-}
-
-export function isRestrictedBastionIp(rawIp: string): boolean {
-  let ip = rawIp.toLowerCase().replace(/^\[|\]$/g, "");
-  const zoneIdx = ip.indexOf("%");
-  if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx);
-  if (ip.startsWith("::ffff:")) {
-    const rest = ip.slice(7);
-    const hexPair = rest.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
-    if (hexPair) {
-      const hi = Number.parseInt(hexPair[1], 16);
-      const lo = Number.parseInt(hexPair[2], 16);
-      ip = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-    } else {
-      ip = rest;
-    }
-  }
-  const ipVer = net.isIP(ip);
-  if (ipVer === 4) {
-    const parts = ip.split(".").map((n) => Number.parseInt(n, 10));
-    const [a, b] = parts;
-    if (a === 0 || a === 10 || a === 127) return true; // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
-    if (a === 169 && b === 254) return true; // link-local / cloud metadata
-    if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
-    if (a === 192 && b === 168) return true; // RFC1918
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10 + Alibaba metadata
-    if (a >= 224) return true; // multicast (224.0.0.0/4) + reserved (240.0.0.0/4)
-    return false;
-  }
-  if (ipVer === 6) {
-    const segs = expandIpv6(ip);
-    if (!segs) return true;
-    const isZeroPrefix = segs.slice(0, 7).every((s) => s === 0);
-    if (isZeroPrefix && (segs[7] === 0 || segs[7] === 1)) return true; // :: and ::1 (any form)
-    if ((segs[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-    if ((segs[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
-    if (segs[0] === 0xff00 || (segs[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-    if (segs[0] === 0x0064 && segs[1] === 0xff9b) return true; // NAT64 64:ff9b:: & 64:ff9b:1::
-    if (segs[0] === 0x2001 && segs[1] === 0x0db8) return true; // Documentation
-    return false;
-  }
-  return false;
-}
+import { isRestrictedBastionIp, stripHostZone } from "./netSecurity.js";
+export { isRestrictedBastionIp };
 
 async function assertSafeBastionRemoteTarget(targetHost: string): Promise<string> {
-  const host = (targetHost || "127.0.0.1").trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (!host || host === "localhost" || host.endsWith(".localhost") || host === "metadata.google.internal" || host === "metadata.goog") {
+  const host = stripHostZone(targetHost || "127.0.0.1").toLowerCase();
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host === "metadata.google.internal" || host === "metadata.goog" || host === "metadata.azure.internal") {
     throw new Error("Reverse tunnel (-R) target host is forbidden in Bastion mode");
   }
   if (net.isIP(host)) {

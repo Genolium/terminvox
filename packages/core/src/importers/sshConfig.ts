@@ -522,7 +522,7 @@ export function buildImportedEntities(
 
 function sanitizeSshToken(raw: string): string {
   const cleaned = raw
-    .replace(/[\r\n\0#!*?]/g, "")
+    .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029#!*?"'=]/g, "")
     .trim()
     .replace(/\s+/g, "-");
   if (!cleaned || cleaned.startsWith("-")) return "";
@@ -542,9 +542,9 @@ export function exportHostsToOpenSshConfig(
   const blocks: string[] = [];
 
   for (const h of active) {
-    const rawAlias = sanitizeSshToken(h.label).replace(/\s+/g, "-").replace(/[*?]/g, "") || h.address;
     const hostName = sanitizeSshToken(h.address);
     if (!hostName) continue;
+    const rawAlias = sanitizeSshToken(h.label) || hostName;
 
     const grp = h.groupId ? groupsMap.get(h.groupId) : undefined;
     const ident = h.identityId ? idsMap.get(h.identityId) : undefined;
@@ -556,8 +556,9 @@ export function exportHostsToOpenSshConfig(
     if (resolvedUser) lines.push(`  User ${resolvedUser}`);
     if (h.port && h.port !== 22) lines.push(`  Port ${h.port}`);
     if (jumpHost) {
-      const jumpAlias = sanitizeSshToken(jumpHost.label).replace(/\s+/g, "-").replace(/[*?]/g, "") || jumpHost.address;
-      lines.push(`  ProxyJump ${jumpAlias}`);
+      const jumpHostName = sanitizeSshToken(jumpHost.address);
+      const jumpAlias = sanitizeSshToken(jumpHost.label) || jumpHostName;
+      if (jumpAlias) lines.push(`  ProxyJump ${jumpAlias}`);
     }
     if (h.agentForwarding) {
       lines.push("  ForwardAgent yes");

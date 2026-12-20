@@ -89,6 +89,14 @@ export function getSearchDecorations(theme: TerminalTheme): ISearchOptions["deco
   };
 }
 
+export const DANGEROUS_MULTILINE_RE =
+  /(?:\brm\s+(?:-[a-z]*[rf][a-z]*\b|--recursive\b|--force\b)|\bmkfs(?:\.[a-z0-9]+)?\b|\bdd\s+if=|\bsudo\s+rm\b|\b(?:shutdown|reboot|poweroff|halt|wipefs|shred)\b|\bchmod\s+-[a-z]*R\b|\b(?:curl|wget)\b[^\r\n|]*\|\s*(?:ba|z|da|a)?sh\b|>\s*\/dev\/(?:sd|nvme|vd|hd|xvd|mmcblk))/i;
+
+export function isDangerousPaste(text: string): boolean {
+  if (!text) return false;
+  return /[\r\n]/.test(text) && DANGEROUS_MULTILINE_RE.test(text);
+}
+
 export function stripAnsi(raw: string): string {
   return raw
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")

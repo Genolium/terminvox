@@ -1,7 +1,13 @@
 import { z } from "zod";
 
-const NO_CONTROL_RE = /^[^\r\n\0]*$/;
+const NO_CONTROL_RE = /^[^\x00-\x1f\x7f-\x9f\u2028\u2029]*$/;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const EnvVarsSchema = z
+  .record(z.string().min(1).max(128).regex(ENV_KEY_RE), z.string().max(4096))
+  .refine((r) => Object.keys(r).length <= 128, {
+    message: "Too many environment variables (max 128)",
+  })
+  .optional();
 
 export const EnvironmentKindSchema = z.enum(["prod", "staging", "dev", "local"]);
 export type EnvironmentKind = z.infer<typeof EnvironmentKindSchema>;
@@ -19,8 +25,8 @@ export const ProxyConfigSchema = z.object({
 export type ProxyConfig = z.infer<typeof ProxyConfigSchema>;
 
 export const SerialConfigSchema = z.object({
-  portName: z.string().min(1),
-  baudRate: z.number().int().positive().default(115200),
+  portName: z.string().min(1).max(255).regex(NO_CONTROL_RE),
+  baudRate: z.number().int().min(300).max(4_000_000).default(115200),
   dataBits: z.union([z.literal(7), z.literal(8)]).default(8),
   stopBits: z.union([z.literal(1), z.literal(2)]).default(1),
   parity: z.enum(["none", "even", "odd"]).default("none"),
@@ -32,25 +38,25 @@ export const VaultRoleSchema = z.enum(["owner", "admin", "editor", "connect-only
 export type VaultRole = z.infer<typeof VaultRoleSchema>;
 
 export const VaultSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
+  id: z.string().min(1).max(128),
+  name: z.string().min(1).max(256).regex(NO_CONTROL_RE),
   kind: z.enum(["personal", "team"]),
   role: VaultRoleSchema.default("owner"),
   updatedAt: z.number().int().nonnegative(),
-  hlc: z.string().default("0:0:local"),
+  hlc: z.string().max(128).default("0:0:local"),
   deleted: z.boolean().optional(),
 });
 export type Vault = z.infer<typeof VaultSchema>;
 
 export const IdentityRecordSchema = z.object({
-  id: z.string().min(1),
-  vaultId: z.string().min(1),
-  label: z.string().min(1),
-  username: z.string().min(1),
-  password: z.string().optional(),
-  keyId: z.string().optional(),
+  id: z.string().min(1).max(128),
+  vaultId: z.string().min(1).max(128),
+  label: z.string().min(1).max(256).regex(NO_CONTROL_RE),
+  username: z.string().min(1).max(128).regex(NO_CONTROL_RE),
+  password: z.string().max(1024).optional(),
+  keyId: z.string().max(128).optional(),
   updatedAt: z.number().int().nonnegative(),
-  hlc: z.string().default("0:0:local"),
+  hlc: z.string().max(128).default("0:0:local"),
   deleted: z.boolean().optional(),
 });
 export type IdentityRecord = z.infer<typeof IdentityRecordSchema>;
@@ -85,7 +91,7 @@ export const HostGroupSchema = z.object({
   jumpHostId: z.string().max(128).optional(),
   proxy: ProxyConfigSchema.optional(),
   themeId: z.string().max(128).optional(),
-  envVars: z.record(z.string().min(1).max(128).regex(ENV_KEY_RE), z.string().max(4096)).optional(),
+  envVars: EnvVarsSchema,
   startupSnippetId: z.string().max(128).optional(),
   updatedAt: z.number().int().nonnegative(),
   hlc: z.string().max(128).default("0:0:local"),
@@ -113,7 +119,7 @@ export const HostConfigSchema = z
     jumpHostId: z.string().max(128).optional(),
     proxy: ProxyConfigSchema.optional(),
     themeId: z.string().max(128).optional(),
-    envVars: z.record(z.string().min(1).max(128).regex(ENV_KEY_RE), z.string().max(4096)).optional(),
+    envVars: EnvVarsSchema,
     startupSnippetId: z.string().max(128).optional(),
     legacyKex: z.boolean().default(false),
     agentForwarding: z.boolean().default(false),
@@ -128,7 +134,17 @@ export const HostConfigSchema = z
   .refine((h) => h.protocol === "local" || h.protocol === "serial" || h.port >= 1, {
     message: "Network hosts require port 1-65535",
     path: ["port"],
-  });
+  })
+  .refine(
+    (h) =>
+      h.protocol === "local" ||
+      h.protocol === "serial" ||
+      (!/\s/.test(h.address) && !h.address.startsWith("-")),
+    {
+      message: "Network host address must not contain whitespace or start with '-'",
+      path: ["address"],
+    }
+  );
 export type HostConfig = z.infer<typeof HostConfigSchema>;
 
 export const KnownHostRecordSchema = z.object({
@@ -185,12 +201,12 @@ export const SnippetRecordSchema = z.object({
 export type SnippetRecord = z.infer<typeof SnippetRecordSchema>;
 
 export const WorkspacePresetSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  hostIds: z.array(z.string()),
+  id: z.string().min(1).max(128),
+  name: z.string().min(1).max(256).regex(NO_CONTROL_RE),
+  hostIds: z.array(z.string().min(1).max(128)).max(16),
   layout: z.enum(["single", "split-v", "split-h", "grid-2x2"]).default("split-v"),
   updatedAt: z.number().int().nonnegative(),
-  hlc: z.string().default("0:0:local"),
+  hlc: z.string().max(128).default("0:0:local"),
   deleted: z.boolean().optional(),
 });
 export type WorkspacePreset = z.infer<typeof WorkspacePresetSchema>;

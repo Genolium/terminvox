@@ -35,13 +35,12 @@ import { TerminalPaneToolbar } from "./terminal/TerminalPaneToolbar";
 import {
   extractTerminalTail,
   getSearchDecorations,
+  isDangerousPaste,
   mapThemeToXterm,
   stripAnsi,
   type AiSuggestionResult,
   type SearchMatchState,
 } from "./terminal/xtermHelpers";
-
-const DANGEROUS_MULTILINE_RE = /(rm\s+-rf|mkfs|dd\s+if=|sudo\s+rm|shutdown|reboot)/i;
 
 const TerminalPane = memo(function TerminalPane({
   tabId,
@@ -151,11 +150,15 @@ const TerminalPane = memo(function TerminalPane({
   const runPasteWithSafety = useCallback(
     (text: string) => {
       if (!text) return;
-      if (text.includes("\n") && DANGEROUS_MULTILINE_RE.test(text)) {
+      if (isDangerousPaste(text)) {
         setDangerousPaste(text);
         return;
       }
-      sendTerminalInput(session.id, text);
+      if (termRef.current) {
+        termRef.current.paste(text);
+      } else {
+        sendTerminalInput(session.id, text);
+      }
     },
     [sendTerminalInput, session.id]
   );
@@ -234,7 +237,7 @@ const TerminalPane = memo(function TerminalPane({
 
     const onDomPaste = (e: ClipboardEvent) => {
       const text = e.clipboardData?.getData("text") || "";
-      if (text.includes("\n") && DANGEROUS_MULTILINE_RE.test(text)) {
+      if (isDangerousPaste(text)) {
         e.preventDefault();
         e.stopPropagation();
         setDangerousPaste(text);
@@ -953,7 +956,17 @@ const TerminalPane = memo(function TerminalPane({
             void runAiRequest(p);
           }}
           onInsertCommand={(cmd) => {
-            sendTerminalInput(session.id, cmd);
+            const cleaned = stripAnsi(cmd).replace(/^[\r\n]+|[\r\n]+$/g, "");
+            if (!cleaned) return;
+            if (/[\r\n]/.test(cleaned) || aiResult?.risk === "destructive" || isDangerousPaste(`${cleaned}\n`)) {
+              setDangerousPaste(cleaned);
+              return;
+            }
+            if (termRef.current) {
+              termRef.current.paste(cleaned);
+            } else {
+              sendTerminalInput(session.id, cleaned);
+            }
             setAiOpen(false);
             termRef.current?.focus();
           }}
@@ -978,8 +991,11 @@ const TerminalPane = memo(function TerminalPane({
           check={session.pendingMitmCheck}
           onReject={() => void closePane(paneId)}
           onTrust={() => {
-            const host = session.pendingMitmCheck!.host;
-            void openHostSession(host, { trustCurrentKey: true, targetPaneId: paneId });
+            const pendingHost = session.pendingMitmCheck!.host;
+            const vaultHost =
+              useTerminvoxStore.getState().snapshot.hosts.find((h) => !h.deleted && h.id === pendingHost.id) ??
+              pendingHost;
+            void openHostSession(vaultHost, { trustCurrentKey: true, targetPaneId: paneId });
           }}
         />
       )}
@@ -989,7 +1005,11 @@ const TerminalPane = memo(function TerminalPane({
           text={dangerousPaste}
           onCancel={() => setDangerousPaste(null)}
           onConfirm={() => {
-            sendTerminalInput(session.id, dangerousPaste);
+            if (termRef.current) {
+              termRef.current.paste(dangerousPaste);
+            } else {
+              sendTerminalInput(session.id, dangerousPaste);
+            }
             setDangerousPaste(null);
           }}
         />

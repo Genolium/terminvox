@@ -11,6 +11,22 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const MIN_SALT_BYTES = 16;
 const MIN_SCRYPT_N = 1024;
+const MAX_SCRYPT_N = 1 << 20;
+
+function isValidScryptN(costN: number): boolean {
+  if (!Number.isSafeInteger(costN) || costN < MIN_SCRYPT_N || costN > MAX_SCRYPT_N) {
+    return false;
+  }
+  return Math.log2(costN) % 1 === 0;
+}
+
+function isAllZeroBytes(buf: Uint8Array): boolean {
+  let acc = 0;
+  for (let i = 0; i < buf.length; i++) {
+    acc |= buf[i];
+  }
+  return acc === 0;
+}
 
 /**
  * Zeroizes sensitive byte buffers in memory (best-effort wipe for JS typed arrays).
@@ -42,6 +58,9 @@ export function fromBase64(b64: string): Uint8Array {
 }
 
 export function generateSalt(length = 16): Uint8Array {
+  if (!Number.isInteger(length) || length < MIN_SALT_BYTES || length > 1024) {
+    throw new Error(`generateSalt requires an integer length between ${MIN_SALT_BYTES} and 1024`);
+  }
   return randomBytes(length);
 }
 
@@ -69,11 +88,14 @@ export function deriveMasterKey(
   salt: Uint8Array,
   costN = 32768
 ): Uint8Array {
+  if (typeof password !== "string") {
+    throw new Error("deriveMasterKey requires a string password");
+  }
   if (!(salt instanceof Uint8Array) || salt.length < MIN_SALT_BYTES) {
     throw new Error(`deriveMasterKey requires a salt of at least ${MIN_SALT_BYTES} bytes`);
   }
-  if (!Number.isInteger(costN) || costN < MIN_SCRYPT_N || (costN & (costN - 1)) !== 0) {
-    throw new Error(`deriveMasterKey requires a power-of-two costN >= ${MIN_SCRYPT_N}`);
+  if (!isValidScryptN(costN)) {
+    throw new Error(`deriveMasterKey requires a power-of-two costN between ${MIN_SCRYPT_N} and ${MAX_SCRYPT_N}`);
   }
   const pwBytes = encoder.encode(password);
   try {
@@ -96,11 +118,14 @@ export async function deriveMasterKeyAsync(
   salt: Uint8Array,
   costN = 32768
 ): Promise<Uint8Array> {
+  if (typeof password !== "string") {
+    throw new Error("deriveMasterKeyAsync requires a string password");
+  }
   if (!(salt instanceof Uint8Array) || salt.length < MIN_SALT_BYTES) {
     throw new Error(`deriveMasterKeyAsync requires a salt of at least ${MIN_SALT_BYTES} bytes`);
   }
-  if (!Number.isInteger(costN) || costN < MIN_SCRYPT_N || (costN & (costN - 1)) !== 0) {
-    throw new Error(`deriveMasterKeyAsync requires a power-of-two costN >= ${MIN_SCRYPT_N}`);
+  if (!isValidScryptN(costN)) {
+    throw new Error(`deriveMasterKeyAsync requires a power-of-two costN between ${MIN_SCRYPT_N} and ${MAX_SCRYPT_N}`);
   }
   const pwBytes = encoder.encode(password);
   try {
@@ -121,7 +146,7 @@ export function encryptBytes(
   plaintextBytes: Uint8Array,
   aadContext: string
 ): EncryptedBlob {
-  if (key.length !== 32) {
+  if (!(key instanceof Uint8Array) || key.length !== 32) {
     throw new Error("encryptBytes requires a 32-byte key");
   }
   const nonce = randomBytes(24);
@@ -141,7 +166,7 @@ export function decryptBytes(
   blob: EncryptedBlob,
   aadContext: string
 ): Uint8Array {
-  if (key.length !== 32) {
+  if (!(key instanceof Uint8Array) || key.length !== 32) {
     throw new Error("decryptBytes requires a 32-byte key");
   }
   if (
@@ -171,7 +196,7 @@ export function encryptPayload(
   plaintext: unknown,
   aadContext: string
 ): EncryptedBlob {
-  if (key.length !== 32) {
+  if (!(key instanceof Uint8Array) || key.length !== 32) {
     throw new Error("encryptPayload requires a 32-byte key");
   }
   const serialized = JSON.stringify(plaintext);
@@ -263,11 +288,15 @@ export function wrapVaultKeyForMember(
   let wrappingKey: Uint8Array | undefined;
   try {
     shared = x25519.getSharedSecret(ephPriv, recipientPub);
+    if (isAllZeroBytes(shared)) {
+      throw new Error("Invalid X25519 shared secret (small-order public key)");
+    }
     const kemContext = concatBytes(ephPub, recipientPub);
     const info = concatBytes(encoder.encode("terminvox-team-key-v2:"), kemContext);
     wrappingKey = hkdf(sha256, shared, encoder.encode(vaultId), info, 32);
     const ephPubB64 = toBase64(ephPub);
-    const aadContext = `team-wrap-v2:${vaultId}:${ephPubB64}:${recipientX25519PubB64}`;
+    const recipientPubB64 = toBase64(recipientPub);
+    const aadContext = `team-wrap-v2:${vaultId}:${ephPubB64}:${recipientPubB64}`;
     const blob = encryptBytes(wrappingKey, vaultKey, aadContext);
     return {
       version: 2,
@@ -292,17 +321,17 @@ export function unwrapVaultKeyForMember(
   if (!vaultId || typeof vaultId !== "string") {
     throw new Error("unwrapVaultKeyForMember requires a non-empty vaultId");
   }
-  const privBytes = fromBase64(recipientX25519PrivB64);
-  const ephPub = fromBase64(wrapped.ephemeralPubB64);
-  if (privBytes.length !== 32 || ephPub.length !== 32) {
-    zeroizeBytes(privBytes);
-    throw new Error("Invalid X25519 key length");
-  }
+  let privBytes: Uint8Array | undefined;
   let shared: Uint8Array | undefined;
   let wrappingKey: Uint8Array | undefined;
   try {
+    privBytes = fromBase64(recipientX25519PrivB64);
+    const ephPub = fromBase64(wrapped.ephemeralPubB64);
+    if (privBytes.length !== 32 || ephPub.length !== 32) {
+      throw new Error("Invalid X25519 key length");
+    }
     shared = x25519.getSharedSecret(privBytes, ephPub);
-    if (shared.every((b) => b === 0)) {
+    if (isAllZeroBytes(shared)) {
       throw new Error("Invalid X25519 shared secret (small-order public key)");
     }
     if (wrapped.version === 2) {
@@ -310,7 +339,7 @@ export function unwrapVaultKeyForMember(
       const kemContext = concatBytes(ephPub, recipientPub);
       const info = concatBytes(encoder.encode("terminvox-team-key-v2:"), kemContext);
       wrappingKey = hkdf(sha256, shared, encoder.encode(vaultId), info, 32);
-      const aadContext = `team-wrap-v2:${vaultId}:${wrapped.ephemeralPubB64}:${toBase64(recipientPub)}`;
+      const aadContext = `team-wrap-v2:${vaultId}:${toBase64(ephPub)}:${toBase64(recipientPub)}`;
       const keyBytes = decryptBytes(wrappingKey, wrapped.blob, aadContext);
       if (keyBytes.length !== 32) {
         zeroizeBytes(keyBytes);

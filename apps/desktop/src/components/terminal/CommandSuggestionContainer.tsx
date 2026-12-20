@@ -9,7 +9,7 @@ import {
   type RefObject,
 } from "react";
 import type { Terminal } from "@xterm/xterm";
-import { renderSnippet } from "@terminvox/core";
+import { extractSnippetParams, renderSnippet } from "@terminvox/core";
 import { useTerminvoxStore } from "../../store/useTerminvoxStore";
 import { CommandSuggestionPopover } from "./CommandSuggestionPopover";
 import { STARTER_COMMANDS, type CommandSuggestion, type SuggestionAnchor } from "./xtermHelpers";
@@ -82,6 +82,10 @@ export function CommandSuggestionContainer({
     const out: Array<{ name: string; rendered: string; renderedLower: string; nameLower: string }> = [];
     for (const snip of snippets) {
       if (snip.deleted) continue;
+      // Never surface snippets with unresolved required {{param}} placeholders as 1-click completions
+      // (expanding them to "" could produce truncated destructive commands like `rm -rf /opt/`).
+      const params = extractSnippetParams(snip.script);
+      if (params.some((p) => !p.defaultValue)) continue;
       const rendered = renderSnippet(snip.script, {}).trim();
       if (!rendered) continue;
       out.push({
@@ -343,9 +347,20 @@ export function CommandSuggestionContainer({
         let changed = false;
         for (const ch of data) {
           if (ch === "\r" || ch === "\n") {
-            const submitted = line.trim();
-            if (submitted) {
-              useTerminvoxStore.getState().recordCommand(submitted);
+            const rawLine = line;
+            const submitted = rawLine.trim();
+            if (submitted && !rawLine.startsWith(" ")) {
+              const buf = term.buffer.active;
+              const activeRowText = buf.getLine(buf.baseY + buf.cursorY)?.translateToString(true) ?? "";
+              const isSecretPrompt =
+                /(?:password|passphrase|passcode|pin|otp|verification\s*code|secret|token|пароль)[^a-z0-9]*$/i.test(
+                  activeRowText.trim()
+                );
+              const echoSample = submitted.slice(0, Math.min(submitted.length, 16));
+              const appearsEchoed = submitted.length < 2 || activeRowText.includes(echoSample);
+              if (!isSecretPrompt && appearsEchoed) {
+                useTerminvoxStore.getState().recordCommand(rawLine);
+              }
             }
             line = "";
             promptEndColRef.current = null;

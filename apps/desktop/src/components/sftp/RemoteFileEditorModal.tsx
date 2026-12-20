@@ -25,6 +25,7 @@ export function RemoteFileEditorModal({
   const [showDiffPreview, setShowDiffPreview] = useState(false);
   const [diffText, setDiffText] = useState("");
   const [dirty, setDirty] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editorHostNode, setEditorHostNode] = useState<HTMLDivElement | null>(null);
@@ -33,25 +34,40 @@ export function RemoteFileEditorModal({
   const themeCompartmentRef = useRef<Compartment>(new Compartment());
   const langCompartmentRef = useRef<Compartment>(new Compartment());
   const wrapCompartmentRef = useRef<Compartment>(new Compartment());
+  const savingRef = useRef(false);
+  const savedContentRef = useRef(target?.content ?? "");
+  const savedNoticeTimerRef = useRef<number | null>(null);
   const wordWrapRef = useRef(wordWrap);
   wordWrapRef.current = wordWrap;
   const isDarkRef = useRef(isDark);
   isDarkRef.current = isDark;
 
-  const handleSave = useCallback(async () => {
-    if (!target || !editorViewRef.current || saving) return;
+  const handleSave = useCallback(async (closeAfter = false) => {
+    if (!target || !editorViewRef.current || savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       const nextText = editorViewRef.current.state.doc.toString();
       await backend.sftpWriteFile(target.sessionId, target.path, nextText, useSudoSave);
+      savedContentRef.current = nextText;
       setDirty(false);
+      setSavedNotice(true);
+      if (savedNoticeTimerRef.current !== null) window.clearTimeout(savedNoticeTimerRef.current);
+      savedNoticeTimerRef.current = window.setTimeout(() => {
+        savedNoticeTimerRef.current = null;
+        setSavedNotice(false);
+      }, 2200);
       onSaved(target.sessionId, target.path);
+      if (closeAfter) {
+        onClose();
+      }
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
-  }, [onError, onSaved, saving, target, useSudoSave]);
+  }, [onClose, onError, onSaved, target, useSudoSave]);
 
   const handleSaveRef = useRef(handleSave);
   handleSaveRef.current = handleSave;
@@ -75,17 +91,24 @@ export function RemoteFileEditorModal({
 
     const updateListener = EditorView.updateListener.of((update) => {
       if (update.docChanged) {
-        setDirty(update.state.doc.toString() !== target.content);
+        setDirty(update.state.doc.toString() !== savedContentRef.current);
       }
+    });
+
+    const layoutTheme = EditorView.theme({
+      "&": { height: "100%" },
+      ".cm-scroller": { overflow: "auto" },
     });
 
     const themeComp = themeCompartmentRef.current;
     const langComp = langCompartmentRef.current;
     const wrapComp = wrapCompartmentRef.current;
+    savedContentRef.current = target.content;
     const state = EditorState.create({
       doc: target.content,
       extensions: [
         basicSetup,
+        layoutTheme,
         saveKeymap,
         updateListener,
         themeComp.of(isDarkRef.current ? oneDark : []),
@@ -96,6 +119,7 @@ export function RemoteFileEditorModal({
     const view = new EditorView({ state, parent: editorHostNode });
     editorViewRef.current = view;
     setDirty(false);
+    setSavedNotice(false);
     setUseSudoSave(false);
     setConfirmDiscardOpen(false);
     setShowDiffPreview(false);
@@ -125,6 +149,10 @@ export function RemoteFileEditorModal({
 
     return () => {
       cancelled = true;
+      if (savedNoticeTimerRef.current !== null) {
+        window.clearTimeout(savedNoticeTimerRef.current);
+        savedNoticeTimerRef.current = null;
+      }
       view.destroy();
       editorViewRef.current = null;
     };
@@ -152,7 +180,8 @@ export function RemoteFileEditorModal({
   useEffect(() => {
     if (!target) return;
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      if (e.defaultPrevented) return;
+      if ((e.ctrlKey || e.metaKey) && (e.code === "KeyS" || e.key.toLowerCase() === "s")) {
         e.preventDefault();
         void handleSaveRef.current();
       }
@@ -185,6 +214,11 @@ export function RemoteFileEditorModal({
                 ● Не сохранено
               </span>
             )}
+            {!dirty && savedNotice && (
+              <span role="status" style={{ color: "var(--tvx-emerald)", fontSize: 12, marginLeft: 8 }}>
+                ● Сохранено
+              </span>
+            )}
           </span>
         ) : (
           "Редактор"
@@ -210,7 +244,7 @@ export function RemoteFileEditorModal({
               size="sm"
               onClick={() => {
                 if (!target || !editorViewRef.current) return;
-                setDiffText(buildDiffSummary(target.content, editorViewRef.current.state.doc.toString()));
+                setDiffText(buildDiffSummary(savedContentRef.current, editorViewRef.current.state.doc.toString()));
                 setShowDiffPreview((v) => !v);
               }}
             >
@@ -218,9 +252,12 @@ export function RemoteFileEditorModal({
             </Button>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <Button onClick={attemptClose}>Отмена</Button>
-            <Button variant="filled" loading={saving} onClick={() => void handleSave()}>
-              Сохранить на сервер (Ctrl+S)
+            <Button onClick={attemptClose}>{dirty ? "Отмена" : "Закрыть"}</Button>
+            <Button loading={saving} onClick={() => void handleSave(true)}>
+              Сохранить и закрыть
+            </Button>
+            <Button variant="filled" loading={saving} onClick={() => void handleSave(false)}>
+              Сохранить (Ctrl+S)
             </Button>
           </div>
         </div>
