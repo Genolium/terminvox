@@ -297,3 +297,184 @@ test("tvx --help works with invalid TERMINVOX_GATEWAY_URL, tvx revoke works, and
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Sprint 3: keygen overwrite/hide-private, probe strict/invalid/--from-ssh-config, ai -- --json, C1/OSC strip, exec/ssh-copy-id/sftp", async () => {
+  const aiPrompts = [];
+  const multiExecBodies = [];
+  const copyIdBodies = [];
+  const sftpCalls = [];
+  let closedSessions = 0;
+
+  const server = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    let body = "";
+    req.on("data", (d) => (body += d.toString("utf8")));
+    req.on("end", () => {
+      const parsed = body ? JSON.parse(body) : {};
+      if (req.url === "/api/health") {
+        res.end(JSON.stringify({ ok: true, version: "2.8.1\x9b31m", platform: "linux\x1b]0;evil\x07", cwd: "/" }));
+        return;
+      }
+      if (req.url === "/api/tunnels") {
+        res.end(
+          JSON.stringify([
+            {
+              ruleId: "tun_1\x9b2J",
+              label: "db",
+              direction: "local",
+              bindAddress: "127.0.0.1",
+              localPort: 5432,
+              targetHost: "10.0.0.5",
+              targetPort: 5432,
+              status: "active\x1b]0;x\x07",
+              activeConnections: 0,
+              bytesRx: 0,
+              bytesTx: 0,
+            },
+          ])
+        );
+        return;
+      }
+      if (req.url === "/api/keys/generate" && req.method === "POST") {
+        res.end(
+          JSON.stringify({
+            algorithm: "ed25519",
+            publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForSprint3 test",
+            privateKeyPem: "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET\n-----END OPENSSH PRIVATE KEY-----\n",
+            fingerprintSha256: "SHA256:fp3",
+          })
+        );
+        return;
+      }
+      if (req.url === "/api/hosts/probe" && req.method === "POST") {
+        res.end(
+          JSON.stringify({
+            results: (parsed.targets || []).map((t) => ({
+              id: t.id,
+              reachable: !String(t.address).includes("down"),
+              rttMs: 5,
+              error: String(t.address).includes("down") ? "refused" : undefined,
+            })),
+          })
+        );
+        return;
+      }
+      if (req.url === "/api/ai/command" && req.method === "POST") {
+        aiPrompts.push(parsed.prompt);
+        res.end(JSON.stringify({ command: "curl --json", explanation: "demo", risk: "safe" }));
+        return;
+      }
+      if (req.url === "/api/multiexec" && req.method === "POST") {
+        multiExecBodies.push(parsed);
+        res.end(
+          JSON.stringify([
+            { hostId: "cli_exec_0", label: parsed.targets[0].label, exitCode: 0, stdout: "ok\n", stderr: "", durationMs: 11 },
+          ])
+        );
+        return;
+      }
+      if (req.url === "/api/keys/copy-id" && req.method === "POST") {
+        copyIdBodies.push(parsed);
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url === "/api/sessions/ssh" && req.method === "POST") {
+        res.end(JSON.stringify({ sessionId: parsed.sessionId, kind: "ssh" }));
+        return;
+      }
+      if (req.url === "/api/sftp/list" && req.method === "POST") {
+        sftpCalls.push({ op: "list", path: parsed.path });
+        res.end(
+          JSON.stringify({
+            path: parsed.path,
+            entries: [
+              { name: "app.conf", path: `${parsed.path}/app.conf`, isDirectory: false, isSymlink: false, size: 42, mode: 0o644, modeOctal: "0644", uid: 0, gid: 0, mtimeMs: 0 },
+            ],
+          })
+        );
+        return;
+      }
+      if (req.url === "/api/sftp/read" && req.method === "POST") {
+        sftpCalls.push({ op: "read", path: parsed.path });
+        res.end(JSON.stringify({ path: parsed.path, content: "hello\x9b31m world\n", encoding: "utf8" }));
+        return;
+      }
+      if (req.url?.startsWith("/api/sessions/") && req.method === "DELETE") {
+        closedSessions += 1;
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "tvx-cli-s3-"));
+  const env = { HOME: tmpDir, USERPROFILE: tmpDir, TERMINVOX_GATEWAY_URL: `http://127.0.0.1:${port}` };
+
+  try {
+    // 1. C1 & OSC stripping on doctor and tunnels
+    const doc = await runTvx(["doctor"], env);
+    assert.equal(doc.code, 0);
+    assert.ok(!doc.stdout.includes("\x9b") && !doc.stdout.includes("\x1b]"));
+    const tuns = await runTvx(["tunnels"], env);
+    assert.equal(tuns.code, 0);
+    assert.ok(!tuns.stdout.includes("\x9b") && !tuns.stdout.includes("\x1b]"));
+
+    // 2. keygen --out refuses overwrite, omits privateKeyPem by default, supports --force & --show-private
+    const keyPath = path.join(tmpDir, "s3_ed25519");
+    const kg1 = await runTvx(["keygen", "ed25519", "--out", keyPath, "--json"], env);
+    assert.equal(kg1.code, 0);
+    const kg1Json = JSON.parse(kg1.stdout);
+    assert.equal(kg1Json.privateKeyPem, undefined);
+
+    const kgRefuse = await runTvx(["keygen", "ed25519", "--out", keyPath], env);
+    assert.notEqual(kgRefuse.code, 0);
+    assert.match(kgRefuse.stderr, /Refusing to overwrite/i);
+
+    const kgForce = await runTvx(["keygen", "ed25519", "--out", keyPath, "--force", "--show-private", "--json"], env);
+    assert.equal(kgForce.code, 0);
+    assert.match(JSON.parse(kgForce.stdout).privateKeyPem, /BEGIN OPENSSH PRIVATE KEY/);
+
+    // 3. probe rejects invalid port, supports --strict and --from-ssh-config
+    const badProbe = await runTvx(["probe", "10.0.0.1:99999"], env);
+    assert.notEqual(badProbe.code, 0);
+    const strictProbe = await runTvx(["probe", "down.local:22", "--strict"], env);
+    assert.equal(strictProbe.code, 1);
+
+    const sshCfgPath = path.join(tmpDir, "ssh_cfg");
+    await fs.writeFile(sshCfgPath, "Host web-a\n  HostName 10.0.0.10\n  Port 2222\n", "utf8");
+    const cfgProbe = await runTvx(["probe", "--from-ssh-config", sshCfgPath, "--json"], env);
+    assert.equal(cfgProbe.code, 0);
+    assert.equal(JSON.parse(cfgProbe.stdout).length, 1);
+
+    // 4. ai preserves --json after --
+    const aiRes = await runTvx(["ai", "--", "explain", "curl", "--json"], env);
+    assert.equal(aiRes.code, 0);
+    assert.equal(aiPrompts[0], "explain curl --json");
+
+    // 5. exec, ssh-copy-id, sftp ls/cat
+    const execRes = await runTvx(["exec", "ops@10.0.0.10:2222", "--password", "pw", "--", "uname", "-a"], env);
+    assert.equal(execRes.code, 0);
+    assert.equal(multiExecBodies[0].command, "uname -a");
+    assert.equal(multiExecBodies[0].targets[0].host.port, 2222);
+
+    const pubPath = `${keyPath}.pub`;
+    const copyRes = await runTvx(["ssh-copy-id", "ops@10.0.0.10", pubPath, "--password", "pw"], env);
+    assert.equal(copyRes.code, 0);
+    assert.match(copyIdBodies[0].publicKey, /^ssh-ed25519 /);
+
+    const lsRes = await runTvx(["sftp", "ls", "ops@10.0.0.10", "/etc", "--password", "pw"], env);
+    assert.equal(lsRes.code, 0);
+    assert.match(lsRes.stdout, /app\.conf/);
+
+    const catRes = await runTvx(["sftp", "cat", "ops@10.0.0.10", "/etc/app.conf", "--password", "pw"], env);
+    assert.equal(catRes.code, 0);
+    assert.equal(catRes.stdout, "hello world\n");
+    assert.equal(closedSessions, 2);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

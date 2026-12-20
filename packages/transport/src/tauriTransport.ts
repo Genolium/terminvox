@@ -9,14 +9,15 @@ export function isTauriEnvironment(): boolean {
 
 function resolveDefaultGatewayUrl(): string {
   if (typeof window !== "undefined" && !isTauriEnvironment()) {
-    const { protocol, hostname, port, origin } = window.location;
+    const { protocol, hostname, port, origin, pathname } = window.location;
     if (
       (protocol === "http:" || protocol === "https:") &&
       hostname !== "genolium.github.io" &&
       port !== "5173" &&
       port !== "4173"
     ) {
-      return origin;
+      const basePath = (pathname || "").replace(/\/index\.html$/i, "").replace(/\/+$/, "");
+      return basePath && basePath !== "/" ? `${origin}${basePath}` : origin;
     }
   }
   return "http://127.0.0.1:47821";
@@ -27,6 +28,7 @@ function resolveDefaultGatewayUrl(): string {
  * In Tauri v2, the Rust shell starts or attaches to the embedded local bridge or native IPC.
  */
 export function createTransportBackend(defaultUrl?: string): WsBridgeTransport {
+  const explicitUrl = defaultUrl?.trim() || "";
   let savedUrl: string | null = null;
   if (typeof localStorage !== "undefined") {
     try {
@@ -38,5 +40,5 @@ export function createTransportBackend(defaultUrl?: string): WsBridgeTransport {
       savedUrl = null;
     }
   }
-  return new WsBridgeTransport(defaultUrl || savedUrl || resolveDefaultGatewayUrl());
+  return new WsBridgeTransport(explicitUrl || savedUrl || resolveDefaultGatewayUrl());
 }

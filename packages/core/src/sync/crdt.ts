@@ -42,7 +42,7 @@ function sanitizeNodeId(nodeId: string): string {
 
 export function tickHlc(prevHlc: string, nowMs: number, nodeId: string): string {
   const [prevPhys, prevCounter] = parseHlc(prevHlc);
-  const safeNow = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : 0;
+  const safeNow = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : Date.now();
   const safeNode = sanitizeNodeId(nodeId);
   // Protect against a single far-future skewed device clock poisoning subsequent timestamps
   if (prevPhys > safeNow + MAX_FUTURE_DRIFT_MS || safeNow > prevPhys) {
@@ -57,7 +57,7 @@ export function tickHlc(prevHlc: string, nowMs: number, nodeId: string): string 
  */
 export function clampRemoteHlc(hlc: string, nowMs = Date.now()): string {
   const [phys, counter, nodeId] = parseHlc(hlc);
-  const safeNow = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : 0;
+  const safeNow = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : Date.now();
   const maxAllowed = safeNow + MAX_FUTURE_DRIFT_MS;
   if (phys > maxAllowed) {
     return `${maxAllowed}:${counter}:${sanitizeNodeId(nodeId)}`;
@@ -92,10 +92,16 @@ function chooseRecordDeterministic<T extends SyncableRecord>(a: T, b: T): T {
   return jsonB > jsonA ? b : a;
 }
 
-export function mergeRecordLists<T extends SyncableRecord>(local: T[], remote: T[]): T[] {
+export function mergeRecordLists<T extends SyncableRecord>(
+  local: T[],
+  remote: T[],
+  nowMs?: number
+): T[] {
   const merged = new Map<string, T>();
+  const clamp = nowMs !== undefined;
   for (const list of [local, remote]) {
-    for (const item of list) {
+    for (const rawItem of list) {
+      const item = clamp ? { ...rawItem, hlc: clampRemoteHlc(rawItem.hlc, nowMs) } : rawItem;
       const existing = merged.get(item.id);
       if (!existing) {
         merged.set(item.id, item);
@@ -147,71 +153,289 @@ function maxSnapshotHlc(snap: VaultSnapshot): string {
 }
 
 const MAX_COMMAND_HISTORY = 300;
+const SNAPSHOT_LIMITS = {
+  vaults: 100,
+  groups: 2000,
+  hosts: 10000,
+  identities: 2000,
+  keys: 2000,
+  knownHosts: 10000,
+  tunnels: 2000,
+  snippets: 5000,
+  workspaces: 500,
+  customThemes: 200,
+} as const;
 
-function mergeCommandHistories(primary: string[] = [], secondary: string[] = []): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const list of [primary, secondary]) {
-    for (const entry of list) {
-      const normalized = typeof entry === "string" ? entry : "";
-      if (!normalized || seen.has(normalized)) continue;
-      seen.add(normalized);
-      out.push(normalized);
-      if (out.length >= MAX_COMMAND_HISTORY) return out;
-    }
-  }
-  return out;
+function chooseThemeDeterministic(a: TerminalTheme, b: TerminalTheme): TerminalTheme {
+  const cmp = compareHlc(b.hlc ?? "", a.hlc ?? "");
+  if (cmp > 0) return b;
+  if (cmp < 0) return a;
+  const updA = a.updatedAt ?? 0;
+  const updB = b.updatedAt ?? 0;
+  if (updB !== updA) return updB > updA ? b : a;
+  const delA = a.deleted ? 1 : 0;
+  const delB = b.deleted ? 1 : 0;
+  if (delA !== delB) return delB > delA ? b : a;
+  return canonicalJson(b) > canonicalJson(a) ? b : a;
 }
 
-function mergeCustomThemes(local: TerminalTheme[], remote: TerminalTheme[]): TerminalTheme[] {
+function mergeCustomThemes(
+  local: TerminalTheme[],
+  remote: TerminalTheme[],
+  nowMs?: number
+): TerminalTheme[] {
   const merged = new Map<string, TerminalTheme>();
+  const clamp = nowMs !== undefined;
   for (const list of [local, remote]) {
-    for (const theme of list) {
+    for (const rawTheme of list) {
+      const theme =
+        clamp && rawTheme.hlc !== undefined
+          ? { ...rawTheme, hlc: clampRemoteHlc(rawTheme.hlc, nowMs) }
+          : rawTheme;
       const existing = merged.get(theme.id);
       if (!existing) {
         merged.set(theme.id, theme);
       } else {
-        const aJson = canonicalJson(existing);
-        const bJson = canonicalJson(theme);
-        merged.set(theme.id, bJson > aJson ? theme : existing);
+        merged.set(theme.id, chooseThemeDeterministic(existing, theme));
       }
     }
   }
   return Array.from(merged.values()).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
-function isSecondSnapshotPreferred(first: VaultSnapshot, second: VaultSnapshot): boolean {
-  const cmp = compareHlc(maxSnapshotHlc(second), maxSnapshotHlc(first));
-  if (cmp !== 0) return cmp > 0;
-  if (second.defaultThemeId !== first.defaultThemeId) {
-    return second.defaultThemeId > first.defaultThemeId;
+function resolveThemeEntry(
+  snap: VaultSnapshot,
+  fallbackHlc: string,
+  nowMs?: number
+): { id: string; hlc: string } {
+  const id = typeof snap.defaultThemeId === "string" ? snap.defaultThemeId : "";
+  const rawHlc = snap.defaultThemeHlc ?? fallbackHlc;
+  const hlc = nowMs !== undefined ? clampRemoteHlc(rawHlc, nowMs) : rawHlc;
+  return { id, hlc };
+}
+
+function chooseDefaultTheme(
+  a: { id: string; hlc: string },
+  b: { id: string; hlc: string }
+): { id: string; hlc: string } {
+  if (Boolean(a.id) !== Boolean(b.id)) return b.id ? b : a;
+  const cmp = compareHlc(b.hlc, a.hlc);
+  if (cmp > 0) return b;
+  if (cmp < 0) return a;
+  return b.id > a.id ? b : a;
+}
+
+function extractHistoryMap(
+  snap: VaultSnapshot,
+  fallbackHlc: string,
+  nowMs?: number
+): Map<string, string> {
+  const map = new Map<string, string>();
+  const [basePhys, baseCnt, baseNode] = parseHlc(fallbackHlc);
+  const safeCnt = Math.min(baseCnt, 9_000_000_000_000);
+  const safeNode = sanitizeNodeId(baseNode);
+  const meta = snap.commandHistoryMeta;
+  const list = snap.commandHistory ?? [];
+
+  const upsert = (cmd: string, rawHlc: string) => {
+    const hlc = nowMs !== undefined ? clampRemoteHlc(rawHlc, nowMs) : rawHlc;
+    const prev = map.get(cmd);
+    if (!prev || compareHlc(hlc, prev) > 0) {
+      map.set(cmd, hlc);
+    }
+  };
+
+  for (let idx = 0; idx < list.length; idx += 1) {
+    const entry = list[idx];
+    if (typeof entry !== "string" || !entry) continue;
+    const metaHlc = meta && Object.prototype.hasOwnProperty.call(meta, entry) ? meta[entry] : undefined;
+    const rawHlc =
+      typeof metaHlc === "string" && metaHlc
+        ? metaHlc
+        : `${basePhys}:${safeCnt * 1000 + (999 - Math.min(idx, 999))}:${safeNode}`;
+    upsert(entry, rawHlc);
   }
-  const h1 = canonicalJson(first.commandHistory ?? []);
-  const h2 = canonicalJson(second.commandHistory ?? []);
-  return h2 > h1;
+
+  if (meta && typeof meta === "object") {
+    for (const [cmd, rawHlc] of Object.entries(meta)) {
+      if (!cmd || typeof rawHlc !== "string" || !rawHlc) continue;
+      upsert(cmd, rawHlc);
+    }
+  }
+
+  return map;
+}
+
+function mergeCommandHistoryJoin(
+  local: VaultSnapshot,
+  remote: VaultSnapshot,
+  localFallbackHlc: string,
+  remoteFallbackHlc: string,
+  nowMs?: number
+): { commandHistory: string[]; commandHistoryMeta?: Record<string, string> } {
+  const merged = extractHistoryMap(local, localFallbackHlc, nowMs);
+  const remoteMap = extractHistoryMap(remote, remoteFallbackHlc, nowMs);
+  for (const [cmd, hlc] of remoteMap.entries()) {
+    const prev = merged.get(cmd);
+    if (!prev || compareHlc(hlc, prev) > 0) {
+      merged.set(cmd, hlc);
+    }
+  }
+
+  const ordered = Array.from(merged.entries())
+    .sort((a, b) => {
+      const cmp = compareHlc(b[1], a[1]);
+      if (cmp !== 0) return cmp;
+      return b[0] > a[0] ? 1 : b[0] < a[0] ? -1 : 0;
+    })
+    .slice(0, MAX_COMMAND_HISTORY);
+
+  if (ordered.length === 0) {
+    return { commandHistory: [] };
+  }
+  const commandHistory = ordered.map(([cmd]) => cmd);
+  const commandHistoryMeta: Record<string, string> = {};
+  for (const [cmd, hlc] of ordered) {
+    commandHistoryMeta[cmd] = hlc;
+  }
+  return { commandHistory, commandHistoryMeta };
 }
 
 /**
- * Deterministic, commutative, offline-safe LWW-CRDT merge of two decrypted vault snapshots.
+ * Deterministic, commutative, associative, and idempotent LWW-CRDT join of two decrypted vault snapshots.
  */
-export function mergeVaultSnapshots(local: VaultSnapshot, remote: VaultSnapshot): VaultSnapshot {
-  const remoteWins = isSecondSnapshotPreferred(local, remote);
-  const commandHistory = remoteWins
-    ? mergeCommandHistories(remote.commandHistory, local.commandHistory)
-    : mergeCommandHistories(local.commandHistory, remote.commandHistory);
-  return {
+export function mergeVaultSnapshots(
+  local: VaultSnapshot,
+  remote: VaultSnapshot,
+  nowMs?: number
+): VaultSnapshot {
+  const localMaxHlc = maxSnapshotHlc(local);
+  const remoteMaxHlc = maxSnapshotHlc(remote);
+  const localTheme = resolveThemeEntry(local, localMaxHlc, nowMs);
+  const remoteTheme = resolveThemeEntry(remote, remoteMaxHlc, nowMs);
+  const chosenTheme = chooseDefaultTheme(localTheme, remoteTheme);
+  const preserveThemeHlc =
+    Boolean(local.defaultThemeHlc || remote.defaultThemeHlc) ||
+    (Boolean(chosenTheme.id) && chosenTheme.hlc !== "0:0:local");
+  const { commandHistory, commandHistoryMeta } = mergeCommandHistoryJoin(
+    local,
+    remote,
+    localMaxHlc,
+    remoteMaxHlc,
+    nowMs
+  );
+
+  const out: VaultSnapshot = {
     version: 1,
-    vaults: mergeRecordLists(local.vaults, remote.vaults),
-    groups: mergeRecordLists(local.groups, remote.groups),
-    hosts: mergeRecordLists(local.hosts, remote.hosts),
-    identities: mergeRecordLists(local.identities, remote.identities),
-    keys: mergeRecordLists(local.keys, remote.keys),
-    knownHosts: mergeRecordLists(local.knownHosts, remote.knownHosts),
-    tunnels: mergeRecordLists(local.tunnels, remote.tunnels),
-    snippets: mergeRecordLists(local.snippets, remote.snippets),
-    workspaces: mergeRecordLists(local.workspaces, remote.workspaces),
-    customThemes: mergeCustomThemes(local.customThemes, remote.customThemes),
-    defaultThemeId: remoteWins ? remote.defaultThemeId || local.defaultThemeId : local.defaultThemeId || remote.defaultThemeId,
+    vaults: mergeRecordLists(local.vaults, remote.vaults, nowMs),
+    groups: mergeRecordLists(local.groups, remote.groups, nowMs),
+    hosts: mergeRecordLists(local.hosts, remote.hosts, nowMs),
+    identities: mergeRecordLists(local.identities, remote.identities, nowMs),
+    keys: mergeRecordLists(local.keys, remote.keys, nowMs),
+    knownHosts: mergeRecordLists(local.knownHosts, remote.knownHosts, nowMs),
+    tunnels: mergeRecordLists(local.tunnels, remote.tunnels, nowMs),
+    snippets: mergeRecordLists(local.snippets, remote.snippets, nowMs),
+    workspaces: mergeRecordLists(local.workspaces, remote.workspaces, nowMs),
+    customThemes: mergeCustomThemes(local.customThemes, remote.customThemes, nowMs),
+    defaultThemeId: chosenTheme.id,
     commandHistory,
   };
+  if (preserveThemeHlc) {
+    out.defaultThemeHlc = chosenTheme.hlc;
+  }
+  if (commandHistoryMeta) {
+    out.commandHistoryMeta = commandHistoryMeta;
+  }
+  return out;
+}
+
+function capRecordList<T extends SyncableRecord>(records: T[], maxLen: number): T[] {
+  if (records.length <= maxLen) return records;
+  const kept = [...records]
+    .sort((a, b) => {
+      const delDiff = (a.deleted ? 1 : 0) - (b.deleted ? 1 : 0);
+      if (delDiff !== 0) return delDiff;
+      const cmp = compareHlc(b.hlc, a.hlc);
+      if (cmp !== 0) return cmp;
+      if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    })
+    .slice(0, maxLen);
+  return kept.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+function compactCustomThemes(
+  themes: TerminalTheme[],
+  nowMs: number,
+  ttlMs: number
+): TerminalTheme[] {
+  const safeNow = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : Date.now();
+  const cutoff = safeNow - Math.max(0, ttlMs);
+  const pruned = themes.filter((t) => {
+    if (!t.deleted) return true;
+    const [phys] = parseHlc(t.hlc ?? "");
+    const ts = phys > 0 ? phys : (t.updatedAt ?? 0);
+    return ts >= cutoff;
+  });
+  if (pruned.length <= SNAPSHOT_LIMITS.customThemes) return pruned;
+  return [...pruned]
+    .sort((a, b) => {
+      const delDiff = (a.deleted ? 1 : 0) - (b.deleted ? 1 : 0);
+      if (delDiff !== 0) return delDiff;
+      const cmp = compareHlc(b.hlc ?? "", a.hlc ?? "");
+      if (cmp !== 0) return cmp;
+      const updDiff = (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+      if (updDiff !== 0) return updDiff;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    })
+    .slice(0, SNAPSHOT_LIMITS.customThemes)
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+/**
+ * Prunes expired tombstones across all vault collections and enforces VaultSnapshotSchema array caps.
+ */
+export function compactVaultSnapshot(
+  snap: VaultSnapshot,
+  nowMs = Date.now(),
+  ttlMs = DEFAULT_TOMBSTONE_TTL_MS
+): VaultSnapshot {
+  const safeNow = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : Date.now();
+  const commandHistory = (snap.commandHistory ?? []).filter((c) => typeof c === "string" && c.length > 0).slice(0, MAX_COMMAND_HISTORY);
+  let commandHistoryMeta: Record<string, string> | undefined;
+  if (snap.commandHistoryMeta && commandHistory.length > 0) {
+    const allowed = new Set(commandHistory);
+    const trimmedMeta: Record<string, string> = {};
+    for (const [k, v] of Object.entries(snap.commandHistoryMeta)) {
+      if (allowed.has(k) && typeof v === "string" && v) {
+        trimmedMeta[k] = v;
+      }
+    }
+    if (Object.keys(trimmedMeta).length > 0) {
+      commandHistoryMeta = trimmedMeta;
+    }
+  }
+
+  const out: VaultSnapshot = {
+    version: 1,
+    vaults: capRecordList(pruneTombstones(snap.vaults, safeNow, ttlMs), SNAPSHOT_LIMITS.vaults),
+    groups: capRecordList(pruneTombstones(snap.groups, safeNow, ttlMs), SNAPSHOT_LIMITS.groups),
+    hosts: capRecordList(pruneTombstones(snap.hosts, safeNow, ttlMs), SNAPSHOT_LIMITS.hosts),
+    identities: capRecordList(pruneTombstones(snap.identities, safeNow, ttlMs), SNAPSHOT_LIMITS.identities),
+    keys: capRecordList(pruneTombstones(snap.keys, safeNow, ttlMs), SNAPSHOT_LIMITS.keys),
+    knownHosts: capRecordList(pruneTombstones(snap.knownHosts, safeNow, ttlMs), SNAPSHOT_LIMITS.knownHosts),
+    tunnels: capRecordList(pruneTombstones(snap.tunnels, safeNow, ttlMs), SNAPSHOT_LIMITS.tunnels),
+    snippets: capRecordList(pruneTombstones(snap.snippets, safeNow, ttlMs), SNAPSHOT_LIMITS.snippets),
+    workspaces: capRecordList(pruneTombstones(snap.workspaces, safeNow, ttlMs), SNAPSHOT_LIMITS.workspaces),
+    customThemes: compactCustomThemes(snap.customThemes, safeNow, ttlMs),
+    defaultThemeId: snap.defaultThemeId,
+    commandHistory,
+  };
+  if (snap.defaultThemeHlc) {
+    out.defaultThemeHlc = snap.defaultThemeHlc;
+  }
+  if (commandHistoryMeta) {
+    out.commandHistoryMeta = commandHistoryMeta;
+  }
+  return out;
 }

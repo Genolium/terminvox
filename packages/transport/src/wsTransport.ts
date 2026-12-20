@@ -25,8 +25,11 @@ const PENDING_MSG_TTL_MS = 5_000;
 const HTTP_DEFAULT_TIMEOUT_MS = 25_000;
 const HTTP_HEALTH_TIMEOUT_MS = 5_000;
 const HTTP_LONG_TIMEOUT_MS = 120_000;
+const MAX_HTTP_RESPONSE_BYTES = 32 * 1024 * 1024;
 const WS_RECONNECT_BASE_MS = 500;
 const WS_RECONNECT_MAX_MS = 15_000;
+const WS_HEARTBEAT_INTERVAL_MS = 25_000;
+const WS_LIVENESS_TIMEOUT_MS = 55_000;
 
 export function isTauriRuntime(): boolean {
   if (typeof window === "undefined") return false;
@@ -37,6 +40,9 @@ export function isTauriRuntime(): boolean {
 }
 
 export function normalizeGatewayUrl(raw: string): string {
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    throw new Error("URL шлюза не должен содержать управляющие символы");
+  }
   const trimmed = raw.trim();
   if (!trimmed) {
     throw new Error("Укажите URL шлюза");
@@ -95,6 +101,7 @@ export function isMixedContentUrl(url: string): boolean {
 interface QueuedWsMessage {
   raw: string;
   queuedAt: number;
+  isStdin?: boolean;
 }
 
 export class WsBridgeTransport implements TerminvoxBackend {
@@ -107,9 +114,23 @@ export class WsBridgeTransport implements TerminvoxBackend {
   private pendingMessages: QueuedWsMessage[] = [];
   private activeControllers = new Set<AbortController>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private lastWsActivityAt = 0;
   private reconnectAttempt = 0;
   private authRevoked = false;
   private disposed = false;
+  private readonly onBrowserOnline = () => {
+    if (this.disposed || this.authRevoked || this.listeners.size === 0) return;
+    if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
+      this.reconnectAttempt = 0;
+      this.ensureWs(true);
+    }
+  };
+  private readonly onVisibilityChange = () => {
+    if (typeof document !== "undefined" && document.visibilityState === "visible") {
+      this.onBrowserOnline();
+    }
+  };
 
   constructor(baseUrl = "http://127.0.0.1:47821", initialToken?: string | null) {
     try {
@@ -127,6 +148,12 @@ export class WsBridgeTransport implements TerminvoxBackend {
       }
     } else {
       this.authToken = null;
+    }
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("online", this.onBrowserOnline);
+    }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", this.onVisibilityChange);
     }
   }
 
@@ -163,7 +190,46 @@ export class WsBridgeTransport implements TerminvoxBackend {
     this.authWaiters.clear();
   }
 
+  private clearHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private startHeartbeat(sock: WebSocket): void {
+    this.clearHeartbeat();
+    this.lastWsActivityAt = Date.now();
+    this.heartbeatTimer = setInterval(() => {
+      if (this.disposed || this.ws !== sock || sock.readyState !== WebSocket.OPEN) {
+        this.clearHeartbeat();
+        return;
+      }
+      if (Date.now() - this.lastWsActivityAt > WS_LIVENESS_TIMEOUT_MS) {
+        this.teardownWs();
+        this.scheduleReconnect();
+        return;
+      }
+      try {
+        sock.send(JSON.stringify({ type: "ping" }));
+      } catch {
+        if (this.ws === sock) {
+          this.teardownWs();
+          this.scheduleReconnect();
+        }
+      }
+    }, WS_HEARTBEAT_INTERVAL_MS);
+    (this.heartbeatTimer as { unref?: () => void }).unref?.();
+  }
+
+  private dropQueuedStdin(): void {
+    if (this.pendingMessages.length === 0) return;
+    this.pendingMessages = this.pendingMessages.filter((item) => !item.isStdin);
+  }
+
   private teardownWs(): void {
+    this.clearHeartbeat();
+    this.dropQueuedStdin();
     const old = this.ws;
     this.ws = null;
     this.wsAuthenticated = false;
@@ -192,8 +258,9 @@ export class WsBridgeTransport implements TerminvoxBackend {
   }
 
   setBaseUrl(url: string): void {
+    const prevUrl = this.baseUrl;
     const nextUrl = normalizeGatewayUrl(url);
-    const prevOrigin = new URL(this.baseUrl).origin;
+    const prevOrigin = new URL(prevUrl).origin;
     const nextOrigin = new URL(nextUrl).origin;
     this.baseUrl = nextUrl;
 
@@ -202,6 +269,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
       this.pendingMessages = [];
       this.clearReconnectTimer();
       this.reconnectAttempt = 0;
+      this.authRevoked = false;
       this.abortAllRequests();
       this.teardownWs();
       this.authToken = null;
@@ -213,7 +281,17 @@ export class WsBridgeTransport implements TerminvoxBackend {
         }
       }
       if (!this.disposed && this.listeners.size > 0) {
-        this.ensureWs();
+        this.ensureWs(true);
+      }
+    } else if (prevUrl !== nextUrl) {
+      // Same-origin reverse-proxy subpath change: keep Bearer token, reset active requests & socket
+      this.pendingMessages = [];
+      this.clearReconnectTimer();
+      this.reconnectAttempt = 0;
+      this.abortAllRequests();
+      this.teardownWs();
+      if (!this.disposed && this.listeners.size > 0) {
+        this.ensureWs(true);
       }
     }
   }
@@ -245,16 +323,21 @@ export class WsBridgeTransport implements TerminvoxBackend {
       this.wsAuthenticated = false;
       try {
         this.ws.send(JSON.stringify({ type: "auth", token }));
+        return;
       } catch {
         this.teardownWs();
       }
     } else if (this.ws) {
       this.teardownWs();
     }
+    if (!this.disposed && this.listeners.size > 0) {
+      this.reconnectAttempt = 0;
+      this.ensureWs(true);
+    }
   }
 
   private ensureWs(allowWhileDisconnectedBackoff = false): WebSocket | null {
-    if (this.disposed) return null;
+    if (this.disposed || this.authRevoked) return null;
     if (typeof WebSocket === "undefined") return null;
     if (isMixedContentUrl(this.baseUrl)) return null;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
@@ -286,11 +369,13 @@ export class WsBridgeTransport implements TerminvoxBackend {
         return;
       }
       this.reconnectAttempt = 0;
+      this.lastWsActivityAt = Date.now();
       try {
         if (this.authToken) {
           sock.send(JSON.stringify({ type: "auth", token: this.authToken }));
         } else {
           this.wsAuthenticated = true;
+          this.startHeartbeat(sock);
           this.resolveAuthWaiters(true);
           this.flushPendingMessages(sock);
           this.emitLocalEvent({ type: "ws-status", status: "connected" });
@@ -302,23 +387,33 @@ export class WsBridgeTransport implements TerminvoxBackend {
 
     sock.addEventListener("message", (evt) => {
       if (this.ws !== sock) return;
+      this.lastWsActivityAt = Date.now();
       try {
-        const parsed = parseSafeJson<TerminalServerEvent>(String(evt.data));
-        if (parsed.type === "auth-ok") {
+        const parsed = parseSafeJson<unknown>(String(evt.data));
+        if (!parsed || typeof parsed !== "object" || typeof (parsed as { type?: unknown }).type !== "string") {
+          return;
+        }
+        const ev = parsed as TerminalServerEvent;
+        if (ev.type === "pong") {
+          return;
+        }
+        if (ev.type === "auth-ok") {
           this.wsAuthenticated = true;
+          this.startHeartbeat(sock);
           this.resolveAuthWaiters(true);
           this.flushPendingMessages(sock);
           this.emitLocalEvent({ type: "ws-status", status: "connected" });
           return;
         }
-        if (parsed.type === "auth-error") {
+        if (ev.type === "auth-error") {
           this.wsAuthenticated = false;
           this.authRevoked = true;
+          this.clearHeartbeat();
           this.resolveAuthWaiters(false);
-          this.emitLocalEvent(parsed);
+          this.emitLocalEvent(ev);
           return;
         }
-        this.emitLocalEvent(parsed);
+        this.emitLocalEvent(ev);
       } catch {
         // Ignore malformed frame
       }
@@ -340,6 +435,8 @@ export class WsBridgeTransport implements TerminvoxBackend {
 
     sock.addEventListener("close", (evt) => {
       if (this.ws !== sock) return;
+      this.clearHeartbeat();
+      this.dropQueuedStdin();
       this.ws = null;
       this.wsAuthenticated = false;
       if (evt.code === 4001 || evt.code === 4008) {
@@ -370,7 +467,12 @@ export class WsBridgeTransport implements TerminvoxBackend {
     while (this.pendingMessages.length > 0 && sock.readyState === WebSocket.OPEN && this.wsAuthenticated) {
       const item = this.pendingMessages.shift();
       if (item && now - item.queuedAt <= PENDING_MSG_TTL_MS) {
-        sock.send(item.raw);
+        try {
+          sock.send(item.raw);
+        } catch {
+          if (this.ws === sock) this.teardownWs();
+          break;
+        }
       }
     }
   }
@@ -406,7 +508,11 @@ export class WsBridgeTransport implements TerminvoxBackend {
     });
   }
 
-  private sendWs(payload: { type?: string } & Record<string, unknown>, queueIfConnecting = false): void {
+  private sendWs(
+    payload: { type?: string } & Record<string, unknown>,
+    queueIfConnecting = false,
+    isStdin = false
+  ): void {
     const raw = JSON.stringify(payload);
     const sock = this.ensureWs(false);
     if (!sock) return;
@@ -422,7 +528,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
     if (this.pendingMessages.length >= MAX_PENDING_WS_MESSAGES) {
       this.pendingMessages.shift();
     }
-    this.pendingMessages.push({ raw, queuedAt: Date.now() });
+    this.pendingMessages.push({ raw, queuedAt: Date.now(), isStdin });
   }
 
   private async request<T>(
@@ -448,9 +554,11 @@ export class WsBridgeTransport implements TerminvoxBackend {
 
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     if (ctrl) this.activeControllers.add(ctrl);
+    let timedOut = false;
     const timer =
       ctrl && timeoutMs > 0
         ? setTimeout(() => {
+            timedOut = true;
             try {
               ctrl.abort();
             } catch {
@@ -458,6 +566,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
             }
           }, timeoutMs)
         : null;
+    (timer as { unref?: () => void } | null)?.unref?.();
 
     let res: Response;
     let text: string;
@@ -468,7 +577,24 @@ export class WsBridgeTransport implements TerminvoxBackend {
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: ctrl?.signal,
       });
+      const contentLenRaw = res.headers?.get?.("content-length");
+      if (contentLenRaw) {
+        const contentLen = Number.parseInt(contentLenRaw, 10);
+        if (Number.isFinite(contentLen) && contentLen > MAX_HTTP_RESPONSE_BYTES) {
+          throw new Error("Gateway response exceeds maximum allowed size (32 MiB)");
+        }
+      }
       text = await res.text();
+      if (text.length > MAX_HTTP_RESPONSE_BYTES) {
+        throw new Error("Gateway response exceeds maximum allowed size (32 MiB)");
+      }
+    } catch (err) {
+      if (timedOut) {
+        const timeoutErr = new Error(`Gateway request timed out after ${timeoutMs}ms`) as Error & { code?: string };
+        timeoutErr.code = "ETIMEDOUT";
+        throw timeoutErr;
+      }
+      throw err;
     } finally {
       if (timer !== null) clearTimeout(timer);
       if (ctrl) this.activeControllers.delete(ctrl);
@@ -513,13 +639,21 @@ export class WsBridgeTransport implements TerminvoxBackend {
   dispose(): void {
     this.disposed = true;
     this.clearReconnectTimer();
+    this.clearHeartbeat();
     this.abortAllRequests();
     this.pendingMessages = [];
     this.listeners.clear();
     this.teardownWs();
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("online", this.onBrowserOnline);
+    }
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", this.onVisibilityChange);
+    }
   }
 
   onEvent(listener: (ev: TerminalServerEvent) => void): () => void {
+    if (this.disposed) return () => {};
     this.listeners.add(listener);
     this.ensureWs(true);
     return () => {
@@ -601,9 +735,11 @@ export class WsBridgeTransport implements TerminvoxBackend {
   }
 
   writeTerminal(sessionId: string, data: string): void {
-    // Never replay stale stdin keystrokes if the WS was disconnected; queue only while actively connecting
-    const connecting = this.ws?.readyState === WebSocket.CONNECTING;
-    this.sendWs({ type: "stdin", sessionId, data }, Boolean(connecting));
+    // Queue while actively connecting OR awaiting WS auth-ok; never replay across dropped sockets
+    const awaitingHandshake =
+      this.ws?.readyState === WebSocket.CONNECTING ||
+      (this.ws?.readyState === WebSocket.OPEN && Boolean(this.authToken) && !this.wsAuthenticated);
+    this.sendWs({ type: "stdin", sessionId, data }, awaitingHandshake, true);
   }
 
   resizeTerminal(sessionId: string, cols: number, rows: number): void {

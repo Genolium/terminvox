@@ -237,6 +237,9 @@ export interface TerminalTheme {
   brightMagenta: string;
   brightCyan: string;
   brightWhite: string;
+  updatedAt?: number;
+  hlc?: string;
+  deleted?: boolean;
 }
 
 export interface VaultSnapshot {
@@ -252,7 +255,9 @@ export interface VaultSnapshot {
   workspaces: WorkspacePreset[];
   customThemes: TerminalTheme[];
   defaultThemeId: string;
+  defaultThemeHlc?: string;
   commandHistory?: string[];
+  commandHistoryMeta?: Record<string, string>;
 }
 
 export interface EncryptedBlob {
@@ -288,6 +293,9 @@ export const TerminalThemeSchema = z.object({
   brightMagenta: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
   brightCyan: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
   brightWhite: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
+  updatedAt: z.number().int().nonnegative().optional(),
+  hlc: z.string().max(128).optional(),
+  deleted: z.boolean().optional(),
 });
 
 export const VaultSnapshotSchema = z.object({
@@ -303,7 +311,14 @@ export const VaultSnapshotSchema = z.object({
   workspaces: z.array(WorkspacePresetSchema).max(500),
   customThemes: z.array(TerminalThemeSchema).max(200),
   defaultThemeId: z.string().min(1).max(128),
+  defaultThemeHlc: z.string().max(128).optional(),
   commandHistory: z.array(z.string().max(4096)).max(500).optional(),
+  commandHistoryMeta: z
+    .record(z.string().max(4096), z.string().max(128))
+    .refine((r) => Object.keys(r).length <= 500, {
+      message: "Too many commandHistoryMeta entries (max 500)",
+    })
+    .optional(),
 });
 
 const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);

@@ -6,7 +6,9 @@ import {
   WorkspacePresetSchema,
   TERMINVOX_THEMES,
   TerminalSyntaxHighlighter,
+  buildImportedEntities,
   clampRemoteHlc,
+  compactVaultSnapshot,
   compareHlc,
   decryptPayload,
   deriveMasterKey,
@@ -816,7 +818,45 @@ Host *
           deleted,
         });
       }
-      return {
+      const themePool = ["terminvox-dark", "dracula", "nord", "tokyo-night", ""];
+      const defaultThemeId = themePool[Math.floor(nextRand() * themePool.length)];
+      const includeThemeHlc = nextRand() < 0.7;
+      const defaultThemeHlc = `${baseTs + Math.floor(nextRand() * 5000)}:${Math.floor(nextRand() * 3)}:${nodeId}`;
+      const customThemes = [];
+      for (let t = 0; t < 2; t += 1) {
+        if (nextRand() < 0.65) {
+          const tTs = baseTs + Math.floor(nextRand() * 5000);
+          const withMeta = nextRand() < 0.7;
+          customThemes.push({
+            ...getThemeById("dracula"),
+            id: `custom-${t}`,
+            name: `Theme-${nodeId}-${iter}-${t}`,
+            category: "custom" as const,
+            ...(withMeta
+              ? {
+                  updatedAt: tTs,
+                  hlc: `${tTs}:${Math.floor(nextRand() * 3)}:${nodeId}`,
+                  deleted: nextRand() < 0.3,
+                }
+              : {}),
+          });
+        }
+      }
+      const cmdPool = ["ls -la", "docker ps", "git status", "htop", "df -h", "uptime", "free -m"];
+      const commandHistory: string[] = [];
+      const commandHistoryMeta: Record<string, string> = {};
+      const useMeta = nextRand() < 0.6;
+      const cmdCount = Math.floor(nextRand() * 5);
+      for (let k = 0; k < cmdCount; k += 1) {
+        const c = cmdPool[Math.floor(nextRand() * cmdPool.length)];
+        if (!commandHistory.includes(c)) {
+          commandHistory.push(c);
+          if (useMeta) {
+            commandHistoryMeta[c] = `${baseTs + Math.floor(nextRand() * 5000)}:${Math.floor(nextRand() * 3)}:${nodeId}`;
+          }
+        }
+      }
+      const snap: VaultSnapshot = {
         version: 1,
         vaults: [],
         groups: [],
@@ -827,31 +867,44 @@ Host *
         tunnels: [],
         snippets: [],
         workspaces: [],
-        customThemes: [],
-        defaultThemeId: "terminvox-dark",
+        customThemes,
+        defaultThemeId,
+        commandHistory,
       };
+      if (includeThemeHlc) snap.defaultThemeHlc = defaultThemeHlc;
+      if (useMeta && Object.keys(commandHistoryMeta).length > 0) snap.commandHistoryMeta = commandHistoryMeta;
+      return snap;
     };
 
-    const byId = (list: HostConfig[]) => [...list].sort((x, y) => x.id.localeCompare(y.id));
+    const byId = <T extends { id: string }>(list: T[]) => [...list].sort((x, y) => x.id.localeCompare(y.id));
+    const normalizeSnap = (s: VaultSnapshot) => ({
+      hosts: byId(s.hosts),
+      customThemes: byId(s.customThemes),
+      defaultThemeId: s.defaultThemeId,
+      defaultThemeHlc: s.defaultThemeHlc,
+      commandHistory: s.commandHistory,
+      commandHistoryMeta: s.commandHistoryMeta,
+    });
 
     for (let i = 0; i < 50; i += 1) {
       const a = makeSnapshot("node-a", i);
       const b = makeSnapshot("node-b", i + 100);
       const c = makeSnapshot("node-c", i + 200);
+      const clampNow = 1730000010000;
 
       // Commutativity: merge(a, b) === merge(b, a)
-      const ab = mergeVaultSnapshots(a, b);
-      const ba = mergeVaultSnapshots(b, a);
-      expect(byId(ab.hosts)).toEqual(byId(ba.hosts));
+      const ab = mergeVaultSnapshots(a, b, clampNow);
+      const ba = mergeVaultSnapshots(b, a, clampNow);
+      expect(normalizeSnap(ab)).toEqual(normalizeSnap(ba));
 
       // Idempotency: merge(ab, b) === ab
-      const abb = mergeVaultSnapshots(ab, b);
-      expect(byId(abb.hosts)).toEqual(byId(ab.hosts));
+      const abb = mergeVaultSnapshots(ab, b, clampNow);
+      expect(normalizeSnap(abb)).toEqual(normalizeSnap(ab));
 
       // Associativity: merge(merge(a, b), c) === merge(a, merge(b, c))
-      const abcLeft = mergeVaultSnapshots(mergeVaultSnapshots(a, b), c);
-      const abcRight = mergeVaultSnapshots(a, mergeVaultSnapshots(b, c));
-      expect(byId(abcLeft.hosts)).toEqual(byId(abcRight.hosts));
+      const abcLeft = mergeVaultSnapshots(mergeVaultSnapshots(a, b, clampNow), c, clampNow);
+      const abcRight = mergeVaultSnapshots(a, mergeVaultSnapshots(b, c, clampNow), clampNow);
+      expect(normalizeSnap(abcLeft)).toEqual(normalizeSnap(abcRight));
     }
   });
 
@@ -1154,5 +1207,300 @@ Host edge
     ]);
     expect(exported).not.toContain("\nProxyCommand");
     expect(exported).toContain("Host 10.0.0.1ProxyCommand-calc");
+  });
+
+  it("Sprint 3: validates CRDT history overflow/compaction, OpenSSH glob/negation/Windows paths, filters, inheritance, and highlighter v2", () => {
+    // 1. CRDT history >300 overflow associativity + compactVaultSnapshot
+    const makeCmdList = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, i) => `${prefix}-cmd-${i}`);
+    const makeOverflowSnap = (prefix: string, ts: number, node: string): VaultSnapshot => ({
+      version: 1,
+      vaults: [{ id: "v1", name: "Main", kind: "personal", role: "owner", updatedAt: ts, hlc: `${ts}:0:${node}` }],
+      groups: [],
+      hosts: [
+        {
+          id: `old-del-${prefix}`,
+          vaultId: "v1",
+          groupId: null,
+          label: "old-del",
+          address: "10.0.0.1",
+          port: 22,
+          protocol: "ssh",
+          environment: "dev",
+          tags: [],
+          notes: "",
+          legacyKex: false,
+          agentForwarding: false,
+          keepAliveSec: 15,
+          updatedAt: 1000,
+          hlc: "1000:0:a",
+          deleted: true,
+        },
+      ],
+      identities: [],
+      keys: [],
+      knownHosts: [],
+      tunnels: [],
+      snippets: [],
+      workspaces: [],
+      customThemes: [
+        {
+          ...getThemeById("dracula"),
+          id: `old-theme-${prefix}`,
+          category: "custom",
+          updatedAt: 1000,
+          hlc: "1000:0:a",
+          deleted: true,
+        },
+      ],
+      defaultThemeId: "terminvox-dark",
+      commandHistory: makeCmdList(prefix, 220),
+    });
+    const ovA = makeOverflowSnap("a", 10000, "a");
+    const ovB = makeOverflowSnap("b", 10000, "b");
+    const ovC = makeOverflowSnap("c", 10000, "c");
+    const ovLeft = mergeVaultSnapshots(mergeVaultSnapshots(ovA, ovB), ovC);
+    const ovRight = mergeVaultSnapshots(ovA, mergeVaultSnapshots(ovB, ovC));
+    expect(ovLeft.commandHistory).toHaveLength(300);
+    expect(ovLeft.commandHistory).toEqual(ovRight.commandHistory);
+    expect(ovLeft.commandHistoryMeta).toEqual(ovRight.commandHistoryMeta);
+
+    const compacted = compactVaultSnapshot(ovLeft, 10_000_000_000, 1_000_000);
+    expect(compacted.hosts).toHaveLength(0);
+    expect(compacted.customThemes).toHaveLength(0);
+    expect(Object.keys(compacted.commandHistoryMeta ?? {}).length).toBeLessThanOrEqual(300);
+
+    // tickHlc / clampRemoteHlc recover invalid nowMs using current clock
+    const recoveredHlc = tickHlc("0:0:node", Number.NaN, "node");
+    expect(parseHlc(recoveredHlc)[0]).toBeGreaterThan(1_600_000_000_000);
+
+    // 2. OpenSSH parser: implicit top-level defaults, Host * !bastion, Windows backslash path, ProxyJump none, %h, forwards
+    const advCfg = `
+ServerAliveInterval 45
+ForwardAgent yes
+
+Host bastion
+  HostName 203.0.113.10
+  ProxyJump none
+  IdentityFile "C:\\Users\\alice\\.ssh\\id_ed25519"
+
+Host app-*
+  HostName %h.internal.local
+  LocalForward :8080 127.0.0.1:80
+  RemoteForward 0.0.0.0:9090 127.0.0.1:9090
+  DynamicForward 1080
+
+Host * !bastion
+  User deploy
+  ProxyJump bastion
+`;
+    const advDrafts = parseOpenSshConfig(advCfg);
+    const bastionDraft = advDrafts.find((d) => d.label === "bastion");
+    const appDraft = advDrafts.find((d) => d.label === "app-*");
+    expect(appDraft).toBeUndefined();
+    expect(bastionDraft?.proxyJump).toBeUndefined();
+    expect(bastionDraft?.identityFile).toBe("C:\\Users\\alice\\.ssh\\id_ed25519");
+    expect(bastionDraft?.keepAliveSec).toBe(45);
+    expect(bastionDraft?.agentForwarding).toBe(true);
+
+    const concreteCfg = advCfg.replace("Host app-*", "Host app-1");
+    const concreteDrafts = parseOpenSshConfig(concreteCfg);
+    const app1 = concreteDrafts.find((d) => d.label === "app-1");
+    expect(app1?.address).toBe("app-1.internal.local");
+    expect(app1?.username).toBe("deploy");
+    expect(app1?.proxyJump).toBe("bastion");
+    expect(app1?.localForwards[0]).toEqual({
+      bindAddress: "0.0.0.0",
+      localPort: 8080,
+      targetHost: "127.0.0.1",
+      targetPort: 80,
+    });
+    expect(app1?.remoteForwards?.[0]?.localPort).toBe(9090);
+    expect(app1?.dynamicForwards?.[0]?.localPort).toBe(1080);
+
+    const built = buildImportedEntities(concreteDrafts, "v1");
+    const builtBastion = built.hosts.find((h) => h.label === "bastion");
+    const builtApp1 = built.hosts.find((h) => h.label === "app-1");
+    expect(builtApp1?.jumpHostId).toBe(builtBastion?.id);
+    expect(builtApp1?.agentForwarding).toBe(true);
+    expect(builtApp1?.keepAliveSec).toBe(45);
+    expect(built.tunnels.map((t) => t.direction).sort()).toEqual(["dynamic", "local", "remote"]);
+
+    // Export deduplicates colliding aliases, walks ancestor group chain, emits keepAlive & tunnels
+    const gRoot = new Map<string, HostGroup>([
+      ["g-r", { id: "g-r", vaultId: "v1", parentId: null, name: "Root", username: "rootops", updatedAt: 1, hlc: "1:0:a" }],
+      ["g-c", { id: "g-c", vaultId: "v1", parentId: "g-r", name: "Child", updatedAt: 1, hlc: "1:0:a" }],
+    ]);
+    const dupExport = exportHostsToOpenSshConfig(
+      [
+        {
+          id: "h1",
+          vaultId: "v1",
+          groupId: "g-c",
+          label: "api",
+          address: "10.0.0.1",
+          port: 22,
+          protocol: "ssh",
+          environment: "prod",
+          tags: [],
+          notes: "",
+          legacyKex: false,
+          agentForwarding: false,
+          keepAliveSec: 30,
+          updatedAt: 1,
+          hlc: "1:0:a",
+        },
+        {
+          id: "h2",
+          vaultId: "v1",
+          groupId: null,
+          label: "api",
+          address: "10.0.0.2",
+          port: 22,
+          protocol: "ssh",
+          environment: "prod",
+          jumpHostId: "h1",
+          tags: [],
+          notes: "",
+          legacyKex: false,
+          agentForwarding: false,
+          keepAliveSec: 15,
+          updatedAt: 1,
+          hlc: "1:0:a",
+        },
+      ],
+      gRoot,
+      new Map(),
+      [
+        {
+          id: "t1",
+          vaultId: "v1",
+          label: "web",
+          hostId: "h1",
+          direction: "local",
+          bindAddress: "127.0.0.1",
+          localPort: 8080,
+          targetHost: "127.0.0.1",
+          targetPort: 80,
+          autoStart: false,
+          updatedAt: 1,
+          hlc: "1:0:a",
+        },
+      ]
+    );
+    expect(dupExport).toContain("Host api\n");
+    expect(dupExport).toContain("Host api-2\n");
+    expect(dupExport).toContain("User rootops");
+    expect(dupExport).toContain("ServerAliveInterval 30");
+    expect(dupExport).toContain("LocalForward 127.0.0.1:8080 127.0.0.1:80");
+
+    // 3. QuickConnect & PuTTY hardening
+    expect(parseQuickConnect("deploy@10.0.0.1:99999")).toBeNull();
+    expect(parseQuickConnect("ssh -p 99999 deploy@10.0.0.1")).toBeNull();
+    expect(parseQuickConnect("ssh -p2222 -lops -i~/.ssh/id 10.0.0.5")).toMatchObject({
+      protocol: "ssh",
+      username: "ops",
+      address: "10.0.0.5",
+      port: 2222,
+      identityFile: "~/.ssh/id",
+    });
+    expect(parseQuickConnect("not:valid:host")).toBeNull();
+    const puttyLower = `
+[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\sessions\\LowerBox]
+"Protocol"="ssh"
+"HostName"="10.0.0.77"
+"PortNumber"=dword:00000016
+`;
+    expect(parsePuttyReg(puttyLower)[0]).toMatchObject({ label: "LowerBox", address: "10.0.0.77", port: 22 });
+
+    // 4. Snippet filters & host builtins
+    const tmpl = "echo {{msg=it's|ps}} {{j=a\"b|json}} {{u=a b/c|url}} {{v|sh=x'y}} {{host.env}} {{host.tags}}";
+    expect(extractSnippetParams(tmpl)).toEqual([
+      { name: "msg", defaultValue: "it's" },
+      { name: "j", defaultValue: 'a"b' },
+      { name: "u", defaultValue: "a b/c" },
+      { name: "v", defaultValue: "x'y" },
+    ]);
+    const renderedTmpl = renderSnippet(tmpl, {}, { environment: "prod", tags: ["web", "eu"] });
+    expect(renderedTmpl).toContain("'it''s'");
+    expect(renderedTmpl).toContain('"a\\"b"');
+    expect(renderedTmpl).toContain("a%20b%2Fc");
+    expect(renderedTmpl).toContain("'x'\\''y'");
+    expect(renderedTmpl).toContain("prod web,eu");
+    expect(renderSnippet("echo {{x}}", { x: "ok\x1b[31m\nrm" })).toBe("echo ok[31mrm");
+
+    // 5. Inheritance explicit identity keyId wins over group keyId
+    const inhGroups = new Map<string, HostGroup>([
+      ["g1", { id: "g1", vaultId: "v1", parentId: null, name: "Grp", username: "grpuser", keyId: "k-grp", updatedAt: 1, hlc: "1:0:a" }],
+    ]);
+    const inhIds = new Map<string, IdentityRecord>([
+      ["id1", { id: "id1", vaultId: "v1", label: "DeployId", username: "iduser", keyId: "k-id", updatedAt: 1, hlc: "1:0:a" }],
+    ]);
+    const inhKeys = new Map<string, SshKeyRecord>([
+      ["k-grp", { id: "k-grp", vaultId: "v1", label: "GrpKey", algorithm: "ed25519", fingerprintSha256: "SHA256:g", publicKey: "ssh-ed25519 G", privateKeyPem: "GRP-PEM", updatedAt: 1, hlc: "1:0:a" }],
+      ["k-id", { id: "k-id", vaultId: "v1", label: "IdKey", algorithm: "ed25519", fingerprintSha256: "SHA256:i", publicKey: "ssh-ed25519 I", privateKeyPem: "ID-PEM", updatedAt: 1, hlc: "1:0:a" }],
+    ]);
+    const effInh = resolveEffectiveHostConfig(
+      {
+        id: "h-inh",
+        vaultId: "v1",
+        groupId: "g1",
+        identityId: "id1",
+        label: "srv",
+        address: "10.0.0.8",
+        port: 22,
+        protocol: "ssh",
+        environment: "prod",
+        tags: [],
+        notes: "",
+        legacyKex: false,
+        agentForwarding: false,
+        keepAliveSec: 15,
+        updatedAt: 1,
+        hlc: "1:0:a",
+      },
+      inhGroups,
+      inhIds,
+      inhKeys
+    );
+    expect(effInh.username).toBe("iduser");
+    expect(effInh.keyId).toBe("k-id");
+    expect(effInh.privateKeyPem).toBe("ID-PEM");
+    expect(effInh.inheritedFrom.username).toBe("DeployId");
+    expect(effInh.inheritedFrom.keyId).toBe("DeployId");
+
+    // 6. Syntax highlighter v2: mid-line reset not diff-red, Cyrillic ls -la & итого, OSC 8 ';', interrupted OSC, cursor control split, >200-char JSON string
+    const hl = new TerminalSyntaxHighlighter({ enabled: true });
+    const midReset = hl.processChunk("\x1b[32mfoo\x1b[0m-bar\n");
+    expect(midReset).not.toContain("\x1b[31m-bar");
+
+    const ruTotal = highlightTerminalLine("итого 32");
+    expect(ruTotal).toContain("\x1b[90mитого\x1b[");
+    const ruLs = highlightTerminalLine("-rw-r--r-- 1 root root 1024 дек  4 12:00 app.conf");
+    expect(ruLs.startsWith("\x1b[31m-rw-r--r--")).toBe(false);
+    expect(ruLs).toContain("app.conf");
+    const fullTimeLs = highlightTerminalLine("-rwxr-xr-x 1 ops ops 512 2026-12-04 12:00:01.123456789 +0300 run.sh");
+    expect(fullTimeLs).toContain("run.sh");
+
+    hl.reset();
+    hl.processChunk("\x1b[3");
+    hl.setEnabled(false);
+    hl.setEnabled(true);
+    expect(hl.processChunk("ERROR /var/log\n")).toContain("\x1b[1;91mERROR");
+
+    hl.reset();
+    const osc8 = hl.processChunk("\x1b]8;;https://example.com/a;b\x07click here\x1b]8;;\x07\n");
+    expect(osc8).toContain("https://example.com/a;b");
+
+    hl.reset();
+    const interrupted = hl.processChunk("\x1b]0;unterminated\x1b[31mRED\x1b[0m\n");
+    expect(interrupted).toContain("\x1b[31mRED\x1b[0m");
+
+    hl.reset();
+    const ctlLine = hl.processChunk("\x1b[10dERROR skipped\nERROR painted\n");
+    expect(ctlLine).toContain("\x1b[10dERROR skipped\n\x1b[1;91mERROR");
+
+    const longStr = `"${"a".repeat(220)}"`;
+    expect(highlightTerminalLine(`{"payload":${longStr}}`)).toContain(`\x1b[32m${longStr}\x1b[`);
   });
 });

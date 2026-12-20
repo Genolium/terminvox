@@ -160,16 +160,34 @@ export function resolveEffectiveHostConfig(
   const effectiveIdentityId = identity?.id;
 
   const explicitIdentitySelected = Boolean(hostIdRef && identity);
+  const identityUser = nonEmpty(identity?.username);
   const resolvedUsername =
     hostUser ||
-    (explicitIdentitySelected ? nonEmpty(identity?.username) : undefined) ||
+    (explicitIdentitySelected ? identityUser : undefined) ||
     username ||
-    nonEmpty(identity?.username) ||
+    identityUser ||
     "root";
+  if (!hostUser && identity && ((explicitIdentitySelected && identityUser) || (!username && identityUser))) {
+    inheritedFrom.username = identity.label;
+  }
+
   const resolvedPassword = nonEmpty(host.password) ?? nonEmpty(identity?.password);
-  const candidateKeyId = keyId ?? nonEmpty(identity?.keyId);
+  const identityKeyId = nonEmpty(identity?.keyId);
+  const candidateKeyId =
+    hostKeyRef ||
+    (explicitIdentitySelected ? identityKeyId : undefined) ||
+    keyId ||
+    identityKeyId;
   const rawKey = candidateKeyId ? keysById.get(candidateKeyId) : undefined;
   const key = rawKey && !rawKey.deleted && rawKey.vaultId === host.vaultId ? rawKey : undefined;
+  if (
+    !hostKeyRef &&
+    identity &&
+    key &&
+    ((explicitIdentitySelected && identityKeyId === key.id) || (!keyId && identityKeyId === key.id))
+  ) {
+    inheritedFrom.keyId = identity.label;
+  }
 
   return {
     host,

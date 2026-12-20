@@ -1312,6 +1312,7 @@ export async function createGatewayServer(dataDir?: string) {
           | { type: "multiplayer-join"; roomId: string }
           | { type: "multiplayer-leave"; roomId: string }
           | { type: "multiplayer-stdin"; roomId: string; data: string }
+          | { type: "ping" }
         >(String(raw));
 
         if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
@@ -1433,6 +1434,11 @@ export async function createGatewayServer(dataDir?: string) {
             if (!sshManager.write(room.sessionId, msg.data)) {
               localManager.write(room.sessionId, msg.data);
             }
+          }
+        } else if (msg.type === "ping") {
+          wsAlive.set(ws, true);
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "pong" }));
           }
         }
       } catch {

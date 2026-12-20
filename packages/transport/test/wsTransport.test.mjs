@@ -380,3 +380,113 @@ test("WsBridgeTransport emits auth-error, stops reconnect storm on 4001/auth-err
     }
   );
 });
+
+test("Sprint 3: normalizeGatewayUrl rejects control chars; setAuthToken reconnects immediately; OPEN+unauth queues stdin; subpath reconnect; pong swallowed; ETIMEDOUT", async () => {
+  assert.throws(() => normalizeGatewayUrl("http://127.0.0.1:47821/\nfoo"));
+  assert.throws(() => normalizeGatewayUrl("http://127.0.0.1:47821\r"));
+  assert.throws(() => normalizeGatewayUrl("http://127.0.0.1:47821/\t"));
+
+  const sockets = [];
+  let failSend = false;
+  class Sprint3WebSocket {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    static CLOSED = 3;
+    readyState = 0;
+    listeners = new Map();
+    sent = [];
+    closed = false;
+    constructor(url) {
+      this.url = url;
+      sockets.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    removeEventListener(type, fn) {
+      const list = this.listeners.get(type);
+      if (!list) return;
+      this.listeners.set(type, list.filter((item) => item !== fn));
+    }
+    emit(type, payload) {
+      for (const fn of [...(this.listeners.get(type) ?? [])]) fn(payload);
+    }
+    send(raw) {
+      if (failSend) throw new Error("Socket broken");
+      this.sent.push(JSON.parse(raw));
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+      this.emit("close", { code: 1000 });
+    }
+  }
+
+  await withGlobals(
+    {
+      window: { location: { protocol: "http:" } },
+      WebSocket: Sprint3WebSocket,
+      fetch: async (_url, init) =>
+        await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+        }),
+    },
+    async () => {
+      const transport = new WsBridgeTransport("http://127.0.0.1:47821/gw1", "tok-1");
+      const events = [];
+      const off = transport.onEvent((ev) => events.push(ev));
+
+      // 1. OPEN + authToken + !wsAuthenticated queues stdin and flushes on auth-ok
+      assert.equal(sockets.length, 1);
+      assert.equal(sockets[0].url, "ws://127.0.0.1:47821/gw1/ws");
+      sockets[0].readyState = 1;
+      sockets[0].emit("open", {});
+      transport.writeTerminal("s1", "whoami\r");
+      assert.equal(sockets[0].sent.filter((m) => m.type === "stdin").length, 0);
+      sockets[0].emit("message", { data: JSON.stringify({ type: "auth-ok" }) });
+      assert.deepEqual(sockets[0].sent[1], { type: "stdin", sessionId: "s1", data: "whoami\r" });
+
+      // 2. pong frames are swallowed silently; malformed frame without type is ignored
+      sockets[0].emit("message", { data: JSON.stringify({ type: "pong" }) });
+      sockets[0].emit("message", { data: JSON.stringify({ foo: "bar" }) });
+      assert.equal(events.some((e) => e.type === "pong"), false);
+      assert.equal(events.some((e) => e.foo === "bar"), false);
+
+      // 3. Same-origin subpath change reconnects WS while keeping auth token
+      transport.setBaseUrl("http://127.0.0.1:47821/gw2");
+      assert.equal(transport.getAuthToken(), "tok-1");
+      assert.equal(sockets[0].closed, true);
+      assert.equal(sockets.length, 2);
+      assert.equal(sockets[1].url, "ws://127.0.0.1:47821/gw2/ws");
+
+      // 4. setAuthToken("fresh") reconnects immediately after close without writeTerminal
+      sockets[1].close();
+      transport.setAuthToken("fresh-tok");
+      assert.equal(sockets.length, 3);
+
+      // 5. flushPendingMessages handles send errors safely and tears down WS
+      sockets[2].readyState = 1;
+      sockets[2].emit("open", {});
+      transport.writeTerminal("s1", "ls\r");
+      failSend = true;
+      sockets[2].emit("message", { data: JSON.stringify({ type: "auth-ok" }) });
+      assert.equal(sockets[2].closed, true);
+      failSend = false;
+
+      // 6. HTTP timeout maps to ETIMEDOUT
+      await assert.rejects(
+        () => transport.request("/api/health", "GET", undefined, 30),
+        (err) => err && err.code === "ETIMEDOUT"
+      );
+
+      // 7. onEvent after dispose is a no-op
+      off();
+      transport.dispose();
+      const prevSocketCount = sockets.length;
+      const noopOff = transport.onEvent(() => {});
+      assert.equal(typeof noopOff, "function");
+      assert.equal(sockets.length, prevSocketCount);
+    }
+  );
+});

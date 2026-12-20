@@ -14,6 +14,9 @@ export interface SshJumpHostConfig {
   password?: string;
   privateKeyPem?: string;
   passphrase?: string;
+  certificate?: string;
+  legacyKex?: boolean;
+  proxy?: ProxyConfig;
   expectedFingerprintSha256?: string;
   trustOnFirstUse?: boolean;
   jumpHost?: SshJumpHostConfig;
@@ -169,7 +172,8 @@ export type TerminalServerEvent =
   | { type: "multiplayer-error"; roomId: string; message: string }
   | { type: "ws-status"; status: "connected" | "disconnected" }
   | { type: "auth-ok" }
-  | { type: "auth-error"; message: string };
+  | { type: "auth-error"; message: string }
+  | { type: "pong" };
 
 export interface StoredVaultPayload {
   saltB64: string;
@@ -267,6 +271,7 @@ export interface TerminvoxBackend {
     terminalTail?: string;
   }): Promise<{ command: string; explanation: string; risk: "safe" | "modifies" | "destructive" }>;
   probeHosts(targets: HostProbeTarget[], timeoutMs?: number): Promise<HostProbeResult[]>;
+  dispose?(): void;
 }
 
 export type HostConnectionFields = Pick<HostConfig, "address" | "port" | "username" | "password">;

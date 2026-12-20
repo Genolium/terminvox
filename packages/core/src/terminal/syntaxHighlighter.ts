@@ -95,9 +95,9 @@ function colorizeFileName(
 }
 
 const LS_LONG_RE =
-  /^([bcdlps-])([rwxsStT-]{9}[.@+]?)(\s+)(\d+)(\s+)(\S+)(\s+)(\S+)(\s+)(\d+(?:[.,]\d+)?[KMGTP]?i?B?|\d+,\s+\d+)(\s+)([A-Z][a-z]{2}\s+\d{1,2}\s+(?:\d{2}:\d{2}|\d{4})|\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)(\s+)(.+)$/;
+  /^([bcdlps-])([rwxsStT-]{9}[.@+]?)(\s+)(\d+)(\s+)(\S+)(\s+)(\S+)(\s+)(\d+(?:[.,]\d+)?[KMGTP]?i?B?|\d+,\s+\d+)(\s+)(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s+[+-]\d{4})?|\d{1,2}月\s+\d{1,2}\s+(?:\d{2}:\d{2}|\d{4})|\d{1,2}\s+[^\s\d]{2,6}\.?\s+(?:\d{2}:\d{2}|\d{4})|[^\s\d]{2,6}\.?\s+\d{1,2}\s+(?:\d{2}:\d{2}|\d{4}))(\s+)(.+)$/;
 
-const TOTAL_LINE_RE = /^(total)(\s+)(\d+(?:[.,]\d+)?[KMGTP]?)$/;
+const TOTAL_LINE_RE = /^(total|итого|insgesamt|totale)(\s+)(\d+(?:[.,]\d+)?[KMGTP]?i?B?)$/i;
 
 const PROMPT_RE =
   /^(\[?)([a-zA-Z0-9._-]+)(@)([a-zA-Z0-9._-]+)([: ]+)([^\s#$%>\]\r\n]{1,96})(\]?)([#$%>])(\s*)(.*)$/;
@@ -127,8 +127,8 @@ const TOKEN_SCANNER_RE = new RegExp(
     // 4. IPv4 (+ optional /cidr and :port) with leading delimiter guard
     `(?<ipDelim>^|[\\s=(\\["',])(?<ip>(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?:\\/(?:3[0-2]|[12]?\\d))?(?::\\d{1,5})?)(?=$|[\\s,.;:)\\]}'"/?])`,
     // 5. Quoted strings (escaped double-quotes, delimiter-guarded single quotes so English apostrophes pass untouched)
-    `(?<dquote>"(?:[^"\\\\\\r\\n]|\\\\.){0,160}")`,
-    `(?<sqDelim>^|[\\s=(\\[,:])(?<squote>'[^'\\r\\n]{0,160}')`,
+    `(?<dquote>"(?:[^"\\\\\\r\\n]|\\\\.){0,1024}")`,
+    `(?<sqDelim>^|[\\s=(\\[,:])(?<squote>'[^'\\r\\n]{0,1024}')`,
     // 6. Systemd unit names, HTTP methods & HTTP status codes (strict context prefix prevents false positives on sizes)
     `(?<systemdUnit>\\b[a-zA-Z0-9@._-]+\\.(?:service|socket|timer|target|mount)\\b)`,
     `(?<httpMethod>\\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)(?=\\s+\\/))`,
@@ -427,10 +427,13 @@ function highlightLsLongLine(m: RegExpExecArray, rst: string): string {
  */
 export function highlightTerminalLine(
   line: string,
-  options?: { preserveBold?: boolean; preserveUnderline?: boolean }
+  options?: { preserveBold?: boolean; preserveUnderline?: boolean; atLineStart?: boolean }
 ): string {
   if (!line || line.length > MAX_HIGHLIGHT_LINE_CHARS) return line;
   const rst = buildResetSeq(Boolean(options?.preserveBold), Boolean(options?.preserveUnderline));
+  if (options?.atLineStart === false) {
+    return highlightGeneralTokens(line, rst);
+  }
   const firstCh = line.charCodeAt(0);
 
   if (firstCh === 45 || firstCh === 100 || firstCh === 108 || firstCh === 99 || firstCh === 98 || firstCh === 112 || firstCh === 115) {
@@ -438,7 +441,7 @@ export function highlightTerminalLine(
     if (lsLong) return highlightLsLongLine(lsLong, rst);
   }
 
-  if (firstCh === 116 || firstCh === 105 || firstCh === 84 || firstCh === 1046) {
+  if (firstCh === 116 || firstCh === 84 || firstCh === 105 || firstCh === 73 || firstCh === 1080 || firstCh === 1048) {
     const totalMatch = TOTAL_LINE_RE.exec(line);
     if (totalMatch) {
       return paint("90", totalMatch[1], rst) + totalMatch[2] + paint("1;93", totalMatch[3], rst);
@@ -524,6 +527,7 @@ export class TerminalSyntaxHighlighter {
   private remoteUnderline = false;
   private inOsc8Link = false;
   private lineHasCursorControl = false;
+  private atLineStart = true;
 
   private vtState: VtState = "GROUND";
   private seqBuf = "";
@@ -534,6 +538,9 @@ export class TerminalSyntaxHighlighter {
   }
 
   setEnabled(enabled: boolean): void {
+    if (!enabled && this.enabled) {
+      this.reset();
+    }
     this.enabled = enabled;
   }
 
@@ -546,6 +553,7 @@ export class TerminalSyntaxHighlighter {
     this.remoteUnderline = false;
     this.inOsc8Link = false;
     this.lineHasCursorControl = false;
+    this.atLineStart = true;
     this.vtState = "GROUND";
     this.seqBuf = "";
     this.escInString = false;
@@ -623,7 +631,7 @@ export class TerminalSyntaxHighlighter {
       }
     }
 
-    if (/^[A-HJ-MPSTX@su]$/.test(finalByte)) {
+    if (/^[A-HJ-MPSTX@dfsu]$/.test(finalByte)) {
       this.lineHasCursorControl = true;
     }
   }
@@ -632,8 +640,8 @@ export class TerminalSyntaxHighlighter {
     // Strip ESC ] and trailing BEL or ESC \
     const payload = seq.endsWith("\x07") ? seq.slice(2, -1) : seq.slice(2, -2);
     if (payload.startsWith("8;")) {
-      const lastSemi = payload.lastIndexOf(";");
-      const uri = lastSemi >= 2 ? payload.slice(lastSemi + 1) : "";
+      const secondSemi = payload.indexOf(";", 2);
+      const uri = secondSemi !== -1 ? payload.slice(secondSemi + 1) : "";
       this.inOsc8Link = uri.length > 0;
     }
   }
@@ -641,7 +649,6 @@ export class TerminalSyntaxHighlighter {
   processChunk(chunk: string, isAltScreenHint = false): string {
     if (!chunk) return chunk;
     if (!this.enabled) {
-      if (chunk.includes("\n")) this.lineHasCursorControl = false;
       return chunk;
     }
 
@@ -649,13 +656,20 @@ export class TerminalSyntaxHighlighter {
     let plainStart = 0;
     let activeAltScreen = this.inAltScreen || isAltScreenHint;
 
+    const updateLineStartFromRaw = (segment: string) => {
+      if (!segment) return;
+      const lastChar = segment.charCodeAt(segment.length - 1);
+      this.atLineStart = lastChar === 10 || lastChar === 13;
+    };
+
     const flushPlain = (endIdx: number) => {
       if (endIdx <= plainStart) return;
       const segment = chunk.slice(plainStart, endIdx);
       plainStart = endIdx;
 
-      const crWithoutLf = segment.includes("\r") && !segment.includes("\n");
-      const interactiveSingleChar = !segment.includes("\n") && segment.length < 4;
+      const hasLf = segment.includes("\n");
+      const crWithoutLf = !hasLf && segment.includes("\r");
+      const interactiveSingleChar = !hasLf && segment.length < 4;
       const hasInteractiveCtl =
         segment.includes("\b") || segment.includes("\x07") || segment.includes("\x7f") || crWithoutLf;
       const hasRemoteStyling = this.remoteFgActive || this.remoteBgActive || this.remoteReverse;
@@ -665,11 +679,25 @@ export class TerminalSyntaxHighlighter {
         activeAltScreen ||
         hasRemoteStyling ||
         hasInteractiveCtl ||
-        (this.lineHasCursorControl && !segment.includes("\n")) ||
+        (this.lineHasCursorControl && !hasLf) ||
         interactiveSingleChar
       ) {
-        if (segment.includes("\n")) this.lineHasCursorControl = false;
+        if (hasLf) this.lineHasCursorControl = false;
+        updateLineStartFromRaw(segment);
         out += segment;
+        return;
+      }
+
+      const opts = {
+        preserveBold: this.remoteBold,
+        preserveUnderline: this.remoteUnderline || this.inOsc8Link,
+        atLineStart: this.atLineStart,
+      };
+
+      // Single-line fast path avoids regex split allocations
+      if (!hasLf) {
+        out += highlightTerminalLine(segment, opts);
+        this.atLineStart = false;
         return;
       }
 
@@ -679,12 +707,19 @@ export class TerminalSyntaxHighlighter {
         if (!part) continue;
         if (i % 2 === 1) {
           this.lineHasCursorControl = false;
+          this.atLineStart = true;
+          out += part;
+        } else if (this.lineHasCursorControl) {
+          // Leave text preceding the first newline raw after cursor-movement CSI
+          this.atLineStart = false;
           out += part;
         } else {
           out += highlightTerminalLine(part, {
             preserveBold: this.remoteBold,
             preserveUnderline: this.remoteUnderline || this.inOsc8Link,
+            atLineStart: this.atLineStart,
           });
+          this.atLineStart = false;
         }
       }
     };
@@ -791,8 +826,8 @@ export class TerminalSyntaxHighlighter {
       // OSC or DCS_STR (terminated by ST = ESC \, or BEL for OSC)
       if (this.escInString) {
         this.escInString = false;
-        this.seqBuf += ch;
         if (ch === "\\") {
+          this.seqBuf += ch;
           if (this.vtState === "OSC") this.handleCompleteOsc(this.seqBuf);
           out += this.seqBuf;
           this.seqBuf = "";
@@ -801,14 +836,17 @@ export class TerminalSyntaxHighlighter {
           continue;
         }
         if (code === 0x1b) {
-          this.escInString = true;
-        }
-        if (this.seqBuf.length >= MAX_VT_SEQ_CHARS) {
           out += this.seqBuf;
-          this.seqBuf = "";
-          this.vtState = "GROUND";
-          this.escInString = false;
+          this.seqBuf = "\x1b";
+          this.vtState = "ESC";
+          plainStart = i + 1;
+          continue;
         }
+        // Unterminated OSC/DCS interrupted by a new ESC sequence: flush prior bytes and restart ESC parsing
+        out += this.seqBuf.slice(0, -1);
+        this.seqBuf = "\x1b";
+        this.vtState = "ESC";
+        i -= 1;
         plainStart = i + 1;
         continue;
       }
@@ -844,15 +882,24 @@ export class TerminalSyntaxHighlighter {
         plainStart = nextStop + 1;
         continue;
       }
-      // Hit 0x1b at nextStop: check if immediately followed by '\' inside this chunk
-      if (nextStop + 1 < chunk.length && chunk[nextStop + 1] === "\\") {
-        this.seqBuf += "\\";
-        if (this.vtState === "OSC") this.handleCompleteOsc(this.seqBuf);
-        out += this.seqBuf;
-        this.seqBuf = "";
-        this.vtState = "GROUND";
-        i = nextStop + 1;
-        plainStart = nextStop + 2;
+      // Hit 0x1b at nextStop: check if immediately followed by '\' or interrupted by another escape
+      if (nextStop + 1 < chunk.length) {
+        if (chunk[nextStop + 1] === "\\") {
+          this.seqBuf += "\\";
+          if (this.vtState === "OSC") this.handleCompleteOsc(this.seqBuf);
+          out += this.seqBuf;
+          this.seqBuf = "";
+          this.vtState = "GROUND";
+          i = nextStop + 1;
+          plainStart = nextStop + 2;
+          continue;
+        }
+        // Unterminated OSC/DCS followed by another ESC sequence (e.g. ESC [ ...): recover cleanly
+        out += this.seqBuf.slice(0, -1);
+        this.seqBuf = "\x1b";
+        this.vtState = "ESC";
+        i = nextStop;
+        plainStart = nextStop + 1;
         continue;
       }
       this.escInString = true;
