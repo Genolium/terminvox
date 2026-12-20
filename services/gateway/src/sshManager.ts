@@ -60,6 +60,28 @@ export class SshHostKeyError extends Error {
   }
 }
 
+function parseOpenSshKeyType(raw: Buffer): string {
+  if (raw.length < 8) return "ssh-host-key";
+  const algLen = raw.readUInt32BE(0);
+  if (algLen === 0 || algLen > 64 || 4 + algLen > raw.length) return "ssh-host-key";
+  const alg = raw.subarray(4, 4 + algLen).toString("ascii");
+  return /^[a-z0-9@._-]+$/i.test(alg) ? alg : "ssh-host-key";
+}
+
+function sanitizeShellEnv(envVars?: Record<string, string>): Record<string, string> | undefined {
+  if (!envVars || typeof envVars !== "object") return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(envVars)) {
+    if (count >= 64) break;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) continue;
+    if (typeof v !== "string" || v.length > 4096 || v.includes("\0")) continue;
+    out[k] = v;
+    count += 1;
+  }
+  return count > 0 ? out : undefined;
+}
+
 export function buildSshClientConfig(
   host: SshConnectRequest["host"],
   onHostKeySeen: (fp: string, keyType: string) => void
@@ -76,13 +98,14 @@ export function buildSshClientConfig(
     readyTimeout: 15000,
     keepaliveInterval: clampedKeepAlive * 1000,
     keepaliveCountMax: 4,
+    tryKeyboard: Boolean(host.password),
     hostVerifier: (keyHashOrBuffer: unknown) => {
       const raw = Buffer.isBuffer(keyHashOrBuffer)
         ? keyHashOrBuffer
         : Buffer.from(String(keyHashOrBuffer), "hex");
       const digest = crypto.createHash("sha256").update(raw).digest("base64").replace(/=+$/, "");
       const fp = `SHA256:${digest}`;
-      onHostKeySeen(fp, "ssh-host-key");
+      onHostKeySeen(fp, parseOpenSshKeyType(raw));
 
       if (host.expectedFingerprintSha256) {
         return fp === host.expectedFingerprintSha256;
@@ -153,14 +176,47 @@ export async function connectSshClient(
     jumpClients.push(...jumpConn.jumpClients, jumpConn.client);
     try {
       sockStream = await new Promise<NodeJS.ReadWriteStream>((resolve, reject) => {
+        let forwardSettled = false;
+        const onJumpClose = () => {
+          if (forwardSettled) return;
+          forwardSettled = true;
+          clearTimeout(jumpTimer);
+          reject(new Error("JumpHost connection closed during forwardOut"));
+        };
         const jumpTimer = setTimeout(() => {
+          if (forwardSettled) return;
+          forwardSettled = true;
+          jumpConn.client.off("close", onJumpClose);
           reject(new Error("JumpHost forwardOut timed out after 15s"));
         }, 15_000);
-        jumpConn.client.forwardOut("127.0.0.1", 0, host.address, host.port || 22, (err, stream) => {
+        jumpTimer.unref?.();
+        jumpConn.client.once("close", onJumpClose);
+        try {
+          jumpConn.client.forwardOut("127.0.0.1", 0, host.address, host.port || 22, (err, stream) => {
+            clearTimeout(jumpTimer);
+            jumpConn.client.off("close", onJumpClose);
+            if (forwardSettled) {
+              if (stream) {
+                try {
+                  stream.destroy();
+                } catch {
+                  // Ignore
+                }
+              }
+              return;
+            }
+            forwardSettled = true;
+            if (err) reject(err);
+            else resolve(stream);
+          });
+        } catch (err) {
           clearTimeout(jumpTimer);
-          if (err) reject(err);
-          else resolve(stream);
-        });
+          jumpConn.client.off("close", onJumpClose);
+          if (!forwardSettled) {
+            forwardSettled = true;
+            reject(err);
+          }
+        }
       });
     } catch (err) {
       closeClientList(jumpClients);
@@ -244,7 +300,11 @@ export async function connectSshClient(
       cleanupFailure(err);
     });
 
-    client.connect(cfg);
+    try {
+      client.connect(cfg);
+    } catch (err) {
+      cleanupFailure(err instanceof Error ? err : new Error(String(err)));
+    }
   });
 }
 
@@ -352,12 +412,12 @@ export class SshManager {
     if (typeof req.sessionId !== "string" || !req.sessionId.trim() || req.sessionId.length > 128) {
       throw new Error("Invalid SSH sessionId");
     }
-    const gen = ++this.generationSeq;
-    this.latestGeneration.set(req.sessionId, gen);
-    this.inFlightConnects.set(req.sessionId, (this.inFlightConnects.get(req.sessionId) ?? 0) + 1);
     if (this.sessions.has(req.sessionId)) {
       this.close(req.sessionId);
     }
+    const gen = ++this.generationSeq;
+    this.latestGeneration.set(req.sessionId, gen);
+    this.inFlightConnects.set(req.sessionId, (this.inFlightConnects.get(req.sessionId) ?? 0) + 1);
 
     let managed: ManagedSshSession;
     let rttMs: number;
@@ -404,21 +464,57 @@ export class SshManager {
 
       let stream: ClientChannel;
       try {
+        const safeEnv = sanitizeShellEnv(req.host.envVars);
         stream = await new Promise<ClientChannel>((resolve, reject) => {
-          client.shell(
-            {
-              term: "xterm-256color",
-              cols: req.cols ?? 120,
-              rows: req.rows ?? 34,
-            },
-            (err, channel) => {
-              if (err) reject(err);
-              else resolve(channel);
+          let shellSettled = false;
+          const onClientClose = () => {
+            if (shellSettled) return;
+            shellSettled = true;
+            clearTimeout(shellTimer);
+            reject(new Error("SSH connection closed before shell channel opened"));
+          };
+          const shellTimer = setTimeout(() => {
+            if (shellSettled) return;
+            shellSettled = true;
+            client.off("close", onClientClose);
+            reject(new Error("SSH shell channel timed out after 15s"));
+          }, 15_000);
+          shellTimer.unref?.();
+          client.once("close", onClientClose);
+          const winOpts = {
+            term: "xterm-256color",
+            cols: req.cols ?? 120,
+            rows: req.rows ?? 34,
+          };
+          const onShell = (err: Error | undefined, channel: ClientChannel) => {
+            clearTimeout(shellTimer);
+            client.off("close", onClientClose);
+            if (shellSettled) {
+              if (channel) {
+                try {
+                  channel.end();
+                } catch {
+                  // Ignore
+                }
+              }
+              return;
             }
-          );
+            shellSettled = true;
+            if (err) reject(err);
+            else resolve(channel);
+          };
+          if (safeEnv) {
+            client.shell(winOpts, { env: safeEnv }, onShell);
+          } else {
+            client.shell(winOpts, onShell);
+          }
         });
       } catch (err) {
-        client.end();
+        try {
+          client.end();
+        } catch {
+          // Ignore
+        }
         closeClientList(jumpClients);
         throw err;
       }
@@ -466,11 +562,13 @@ export class SshManager {
     const safeOs = osHint ? stripTerminalControlChars(osHint) : "";
     const safeCwd = stripTerminalControlChars(cwd);
     const escPath = safeCwd.startsWith("/") ? safeCwd : "/";
+    const oscHost = safeAddr.includes(":") && !safeAddr.startsWith("[") ? `[${safeAddr}]` : safeAddr;
+    const oscPath = encodeURI(escPath).replace(/[?#]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
     const banner =
       `\x1b[1;92m● Terminvox SSH\x1b[0m \x1b[90m·\x1b[0m \x1b[1;95m${safeUser}\x1b[90m@\x1b[1;96m${safeAddr}\x1b[90m:${req.host.port || 22}\x1b[0m` +
       `${safeOs ? ` \x1b[90m·\x1b[0m \x1b[33m${safeOs}\x1b[0m` : ""} \x1b[90m·\x1b[0m \x1b[93m${rttMs} мс\x1b[0m\r\n` +
       `\x1b[90mНачальная директория:\x1b[0m \x1b[1;94m${safeCwd}\x1b[0m\r\n` +
-      `\x1b]7;file://${safeAddr}${encodeURI(escPath)}\x07`;
+      `\x1b]7;file://${oscHost}${oscPath}\x07`;
 
     const earlyChunks: string[] = [banner];
     let earlyBytes = banner.length;
@@ -483,7 +581,10 @@ export class SshManager {
       earlyBytes += text.length;
     };
 
+    const isCurrent = () => this.sessions.get(req.sessionId) === managed;
+
     stream.on("data", (chunk: Buffer) => {
+      if (!isCurrent()) return;
       const text = outDecoder.write(chunk);
       if (text) {
         recordEarly(text);
@@ -492,6 +593,7 @@ export class SshManager {
     });
 
     stream.stderr.on("data", (chunk: Buffer) => {
+      if (!isCurrent()) return;
       const text = errDecoder.write(chunk);
       if (text) {
         recordEarly(text);
@@ -512,28 +614,38 @@ export class SshManager {
       if (this.latestGeneration.get(req.sessionId) === gen) {
         this.latestGeneration.delete(req.sessionId);
       }
+      const wasCurrent = this.sessions.get(req.sessionId) === managed;
       const remOut = outDecoder.end();
       const remErr = errDecoder.end();
-      if (remOut) this.emit({ type: "data", sessionId: req.sessionId, data: remOut });
-      if (remErr) this.emit({ type: "data", sessionId: req.sessionId, data: remErr });
-
-      if (this.sessions.get(req.sessionId) === managed) {
+      if (wasCurrent) {
+        if (remOut) this.emit({ type: "data", sessionId: req.sessionId, data: remOut });
+        if (remErr) this.emit({ type: "data", sessionId: req.sessionId, data: remErr });
         this.sessions.delete(req.sessionId);
       }
-      client.end();
+      try {
+        client.end();
+      } catch {
+        // Ignore
+      }
       closeClientList(jumpClients);
-      this.emit({ type: "exit", sessionId: req.sessionId, code: exitCode });
+      if (wasCurrent) {
+        this.emit({ type: "exit", sessionId: req.sessionId, code: exitCode });
+      }
     };
 
     stream.on("error", (err: Error) => {
-      this.emit({ type: "error", sessionId: req.sessionId, message: err.message });
+      if (isCurrent()) {
+        this.emit({ type: "error", sessionId: req.sessionId, message: err.message });
+      }
       finalize();
     });
     stream.on("close", finalize);
     client.on("close", finalize);
 
     client.on("error", (err) => {
-      this.emit({ type: "error", sessionId: req.sessionId, message: err.message });
+      if (isCurrent()) {
+        this.emit({ type: "error", sessionId: req.sessionId, message: err.message });
+      }
     });
 
     // Brief capture window so fast MOTD / initial shell prompt is included in initialBuffer
@@ -601,7 +713,7 @@ export class SshManager {
     }
     const { client, jumpClients } = await connectSshClient(host);
     try {
-      const cmd = `mkdir -p ~/.ssh && chmod 700 ~/.ssh && { grep -qxF -- '${trimmed}' ~/.ssh/authorized_keys 2>/dev/null || printf '%s\\n' '${trimmed}' >> ~/.ssh/authorized_keys; } && chmod 600 ~/.ssh/authorized_keys`;
+      const cmd = `mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && { grep -qxF -- '${trimmed}' ~/.ssh/authorized_keys 2>/dev/null || { [ ! -s ~/.ssh/authorized_keys ] || [ -z "$(tail -c 1 ~/.ssh/authorized_keys)" ] || printf '\\n' >> ~/.ssh/authorized_keys; printf '%s\\n' '${trimmed}' >> ~/.ssh/authorized_keys; }; } && chmod 600 ~/.ssh/authorized_keys`;
       const res = await execSshCommand(client, cmd);
       if (res.exitCode !== 0) {
         throw new Error(res.stderr || `ssh-copy-id failed with exit ${res.exitCode}`);
@@ -667,8 +779,9 @@ export class SshManager {
     }
     // Two /proc/stat samples 250ms apart give true live CPU% instead of cumulative boot average
     const probeScript = [
+      "LC_ALL=C; export LC_ALL",
       "echo '===CPU==='",
-      "{ read -r _ u1 n1 s1 i1 w1 q1 sq1 _ < /proc/stat && sleep 0.25 && read -r _ u2 n2 s2 i2 w2 q2 sq2 _ < /proc/stat && awk -v u1=\"$u1\" -v n1=\"$n1\" -v s1=\"$s1\" -v i1=\"$i1\" -v w1=\"$w1\" -v q1=\"$q1\" -v sq1=\"$sq1\" -v u2=\"$u2\" -v n2=\"$n2\" -v s2=\"$s2\" -v i2=\"$i2\" -v w2=\"$w2\" -v q2=\"$q2\" -v sq2=\"$sq2\" 'BEGIN{t1=u1+n1+s1+i1+w1+q1+sq1; t2=u2+n2+s2+i2+w2+q2+sq2; dt=t2-t1; di=(i2+w2)-(i1+w1); if(dt>0) printf \"%.1f\\n\", ((dt-di)*100)/dt; else print 0}'; } 2>/dev/null || top -bn1 2>/dev/null | head -n 5",
+      "{ read -r _ u1 n1 s1 i1 w1 q1 sq1 _ < /proc/stat && sleep 0.25 && read -r _ u2 n2 s2 i2 w2 q2 sq2 _ < /proc/stat && awk -v u1=\"$u1\" -v n1=\"$n1\" -v s1=\"$s1\" -v i1=\"$i1\" -v w1=\"$w1\" -v q1=\"$q1\" -v sq1=\"$sq1\" -v u2=\"$u2\" -v n2=\"$n2\" -v s2=\"$s2\" -v i2=\"$i2\" -v w2=\"$w2\" -v q2=\"$q2\" -v sq2=\"$sq2\" 'BEGIN{t1=u1+n1+s1+i1+w1+q1+sq1; t2=u2+n2+s2+i2+w2+q2+sq2; dt=t2-t1; di=(i2+w2)-(i1+w1); if(dt>0) printf \"%.1f\\n\", ((dt-di)*100)/dt; else print 0}'; } 2>/dev/null || top -bn1 2>/dev/null | awk '/Cpu\\(s\\)|CPU:/{for(i=1;i<=NF;i++) if($i~/id,?$/) {gsub(/[^0-9.]/,\"\",$(i-1)); if($(i-1)!=\"\") {printf \"%.1f\\n\", 100-$(i-1); exit}}}'",
       "echo '===MEM==='",
       "{ free -m 2>/dev/null | awk '/Mem:/{print $3, $2; ok=1} END{if(!ok) exit 1}'; } || awk '/MemTotal:/{t=int($2/1024)} /MemAvailable:/{a=int($2/1024)} END{if(t>0) print (t-a), t; else print \"0 0\"}' /proc/meminfo 2>/dev/null || echo '0 0'",
       "echo '===DISK==='",

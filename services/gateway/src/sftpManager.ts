@@ -14,17 +14,50 @@ const MAX_LOCAL_ENTRIES = 5_000;
 const STAT_CONCURRENCY = 32;
 const DELETE_CONCURRENCY = 8;
 const SFTP_STREAM_IDLE_MS = 60_000;
+const SFTP_RPC_TIMEOUT_MS = 20_000;
 const PROGRESS_THROTTLE_MS = 150;
 
-function sftpCall<T>(invoke: (cb: (err: Error | null | undefined, res: T) => void) => void): Promise<T> {
+function sftpCall<T>(
+  invoke: (cb: (err: Error | null | undefined, res: T) => void) => void,
+  timeoutMs = SFTP_RPC_TIMEOUT_MS
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    invoke((err, res) => (err ? reject(err) : resolve(res)));
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`SFTP operation timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    invoke((err, res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(res);
+    });
   });
 }
 
-function sftpVoidCall(invoke: (cb: (err?: Error | null) => void) => void): Promise<void> {
+function sftpVoidCall(
+  invoke: (cb: (err?: Error | null) => void) => void,
+  timeoutMs = SFTP_RPC_TIMEOUT_MS
+): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    invoke((err) => (err ? reject(err) : resolve()));
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`SFTP operation timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    invoke((err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve();
+    });
   });
 }
 
@@ -62,6 +95,8 @@ function writeBufferToStream(
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     let settled = false;
+    let opened = false;
+    let errored = false;
     let idleTimer: NodeJS.Timeout | undefined;
     const armTimer = () => {
       if (idleTimer) clearTimeout(idleTimer);
@@ -92,10 +127,30 @@ function writeBufferToStream(
       reject(err);
     };
     armTimer();
+    ws.once("open", () => {
+      opened = true;
+    });
     ws.on("drain", armTimer);
-    ws.on("error", fail);
-    ws.on("close", succeed);
-    ws.end(buf);
+    ws.on("error", (err: Error) => {
+      errored = true;
+      fail(err);
+    });
+    // ssh2 WriteStream._final calls destroy() which suppresses Node 'finish';
+    // verify both remote open and exact ACKed bytesWritten on close instead.
+    ws.on("close", () => {
+      if (errored) return;
+      const written = (ws as unknown as { bytesWritten?: number }).bytesWritten ?? 0;
+      if (opened && written === buf.length) {
+        succeed();
+      } else {
+        fail(new Error(`SFTP write stream closed before completing transfer (${written}/${buf.length} bytes)`));
+      }
+    });
+    if (buf.length > 0) {
+      ws.end(buf);
+    } else {
+      ws.once("open", () => ws.end());
+    }
   });
 }
 
@@ -125,7 +180,18 @@ export class SftpManager {
           this.sftpCache.delete(sessionId);
         }
       };
+      const sftpTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        session.client.off("close", onSshGone);
+        session.client.off("error", onSshGone);
+        evict();
+        reject(new Error(`SFTP subsystem timed out after ${SFTP_RPC_TIMEOUT_MS}ms`));
+      }, SFTP_RPC_TIMEOUT_MS);
+      sftpTimer.unref?.();
+
       const onSshGone = () => {
+        clearTimeout(sftpTimer);
         evict();
         if (!settled) {
           settled = true;
@@ -136,6 +202,7 @@ export class SftpManager {
       session.client.once("error", onSshGone);
 
       session.client.sftp((err, sftp) => {
+        clearTimeout(sftpTimer);
         session.client.off("close", onSshGone);
         session.client.off("error", onSshGone);
         if (settled) {
@@ -182,18 +249,13 @@ export class SftpManager {
   async listRemote(sessionId: string, remotePath: string): Promise<{ path: string; entries: SftpEntry[] }> {
     const safePath = remotePath ? assertValidRemotePath(remotePath) : ".";
     const sftp = await this.getSftp(sessionId);
-    const resolvedPath = await new Promise<string>((resolve) => {
-      sftp.realpath(safePath, (err, abs) => resolve(err ? (safePath === "." ? "/" : safePath) : abs));
-    });
-
-    const list = await new Promise<Array<{ filename: string; attrs: { mode: number; size: number; uid: number; gid: number; mtime: number } }>>(
-      (resolve, reject) => {
-        sftp.readdir(resolvedPath, (err, items) => {
-          if (err) reject(err);
-          else resolve(items as never);
-        });
-      }
+    const resolvedPath = await sftpCall<string>((cb) => sftp.realpath(safePath, cb)).catch(() =>
+      safePath === "." ? "/" : safePath
     );
+
+    const list = await sftpCall<
+      Array<{ filename: string; attrs: { mode: number; size: number; uid: number; gid: number; mtime: number } }>
+    >((cb) => sftp.readdir(resolvedPath, cb as never));
 
     const entries: SftpEntry[] = list
       .filter((item) => item.filename !== "." && item.filename !== "..")
@@ -223,9 +285,9 @@ export class SftpManager {
       await Promise.all(
         batch.map(async (entry) => {
           try {
-            const st = await new Promise<{ mode: number; size: number }>((resolve, reject) => {
-              sftp.stat(entry.path, (err, stats) => (err ? reject(err) : resolve(stats as never)));
-            });
+            const st = await sftpCall<{ mode: number; size: number }>((cb) =>
+              sftp.stat(entry.path, cb as never)
+            );
             entry.isDirectory = (st.mode & 0o170000) === 0o040000;
             if (!entry.isDirectory && Number.isFinite(st.size)) {
               entry.size = st.size;
@@ -253,9 +315,7 @@ export class SftpManager {
     }
     const safePath = assertValidRemotePath(remotePath);
     const sftp = await this.getSftp(sessionId);
-    const stat = await new Promise<{ size: number; mode: number }>((resolve, reject) => {
-      sftp.stat(safePath, (err, st) => (err ? reject(err) : resolve(st)));
-    });
+    const stat = await sftpCall<{ size: number; mode: number }>((cb) => sftp.stat(safePath, cb as never));
     if (!isRegularMode(stat.mode)) {
       throw new Error("Можно открывать только обычные файлы (не директории, FIFO или устройства)");
     }
@@ -266,6 +326,7 @@ export class SftpManager {
     const content = await new Promise<string>((resolve, reject) => {
       const chunks: Buffer[] = [];
       let total = 0;
+      let ended = false;
       const rs = sftp.createReadStream(safePath);
       const timer = setTimeout(() => {
         rs.destroy(new Error("SFTP read stream timed out"));
@@ -286,8 +347,13 @@ export class SftpManager {
         reject(err);
       });
       rs.once("end", () => {
+        ended = true;
         clearTimeout(timer);
         resolve(Buffer.concat(chunks).toString(encoding));
+      });
+      rs.once("close", () => {
+        clearTimeout(timer);
+        if (!ended) reject(new Error("SFTP read stream closed prematurely"));
       });
     });
     return { path: safePath, content, encoding };
@@ -324,14 +390,17 @@ export class SftpManager {
     const tmpPath = `/tmp/.tvx-${crypto.randomBytes(12).toString("hex")}`;
     const sftp = await this.getSftp(sessionId);
     try {
-      await writeBufferToStream(sftp.createWriteStream(tmpPath, { mode: 0o600 }), buf);
+      await writeBufferToStream(sftp.createWriteStream(tmpPath, { flags: "wx", mode: 0o600 }), buf);
       const escapedTarget = safePath.replace(/'/g, "'\\''");
-      const res = await execSshCommand(session.client, `sudo -n tee -- '${escapedTarget}' < '${tmpPath}' >/dev/null`);
+      const res = await execSshCommand(
+        session.client,
+        `sh -c 'sudo -n tee -- "$1" < "$2" >/dev/null' _ '${escapedTarget}' '${tmpPath}'`
+      );
       if (res.exitCode !== 0) {
         throw new Error(res.stderr || `sudo tee failed with code ${res.exitCode}`);
       }
     } finally {
-      await execSshCommand(session.client, `rm -f -- '${tmpPath}'`).catch(() => {});
+      await sftpVoidCall((cb) => sftp.unlink(tmpPath, cb)).catch(() => {});
     }
   }
 
@@ -359,11 +428,19 @@ export class SftpManager {
       await sftpVoidCall((cb) => sftp.unlink(safePath, cb));
       return;
     }
-    const listing = await this.listRemote(sessionId, safePath);
-    for (let i = 0; i < listing.entries.length; i += DELETE_CONCURRENCY) {
-      const batch = listing.entries.slice(i, i + DELETE_CONCURRENCY);
+    const rawItems = await sftpCall<Array<{ filename: string; attrs: { mode: number } }>>((cb) =>
+      sftp.readdir(safePath, cb as never)
+    );
+    const children = rawItems.filter((item) => item.filename !== "." && item.filename !== "..");
+    for (let i = 0; i < children.length; i += DELETE_CONCURRENCY) {
+      const batch = children.slice(i, i + DELETE_CONCURRENCY);
       await Promise.all(
-        batch.map((child) => this.delete(sessionId, child.path, child.isDirectory && !child.isSymlink, depth + 1))
+        batch.map((child) => {
+          const childMode = child.attrs?.mode ?? 0;
+          const childIsDir = (childMode & 0o170000) === 0o040000;
+          const childIsLink = (childMode & 0o170000) === 0o120000;
+          return this.delete(sessionId, joinPosix(safePath, child.filename), childIsDir && !childIsLink, depth + 1);
+        })
       );
     }
     await sftpVoidCall((cb) => sftp.rmdir(safePath, cb));
@@ -444,16 +521,22 @@ export class SftpManager {
     const safeRemote = assertValidRemotePath(remotePath);
     const safeLocal = assertValidLocalPath(localPath);
     const sftp = await this.getSftp(sessionId);
-    const stat = await new Promise<{ size: number; mode: number }>((resolve, reject) => {
-      sftp.stat(safeRemote, (err, st) => (err ? reject(err) : resolve(st)));
-    });
+    const stat = await sftpCall<{ size: number; mode: number }>((cb) => sftp.stat(safeRemote, cb as never));
     if (!isRegularMode(stat.mode)) {
       throw new Error("Можно скачивать только обычные файлы (не директории или специальные узлы)");
     }
     await fsp.mkdir(path.dirname(safeLocal), { recursive: true });
+    const tmpLocal = `${safeLocal}.tvx-${crypto.randomBytes(6).toString("hex")}.tmp`;
     const rs = sftp.createReadStream(safeRemote);
-    const ws = fs.createWriteStream(safeLocal);
-    return await this.trackTransfer(sessionId, path.posix.basename(safeRemote), stat.size, rs, ws);
+    const ws = fs.createWriteStream(tmpLocal, { flags: "wx", mode: 0o600 });
+    try {
+      const result = await this.trackTransfer(sessionId, path.posix.basename(safeRemote), stat.size, rs, ws);
+      await fsp.rename(tmpLocal, safeLocal);
+      return result;
+    } catch (err) {
+      await fsp.rm(tmpLocal, { force: true }).catch(() => {});
+      throw err;
+    }
   }
 
   async transferRemoteToRemote(
@@ -465,9 +548,16 @@ export class SftpManager {
     const safeSrc = assertValidRemotePath(srcPath, "srcPath");
     const safeDst = assertValidRemotePath(dstPath, "dstPath");
     const [srcSftp, dstSftp] = await Promise.all([this.getSftp(srcSessionId), this.getSftp(dstSessionId)]);
-    const stat = await new Promise<{ size: number; mode: number }>((resolve, reject) => {
-      srcSftp.stat(safeSrc, (err, st) => (err ? reject(err) : resolve(st)));
-    });
+    if (srcSessionId === dstSessionId) {
+      const [realSrc, realDst] = await Promise.all([
+        sftpCall<string>((cb) => srcSftp.realpath(safeSrc, cb)).catch(() => path.posix.resolve(safeSrc)),
+        sftpCall<string>((cb) => dstSftp.realpath(safeDst, cb)).catch(() => path.posix.resolve(safeDst)),
+      ]);
+      if (realSrc === realDst) {
+        throw new Error("Исходный и целевой путь совпадают; копирование поверх самого файла отменено");
+      }
+    }
+    const stat = await sftpCall<{ size: number; mode: number }>((cb) => srcSftp.stat(safeSrc, cb as never));
     if (!isRegularMode(stat.mode)) {
       throw new Error("Можно передавать только обычные файлы");
     }

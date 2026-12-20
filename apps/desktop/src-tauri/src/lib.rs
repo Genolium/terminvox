@@ -241,12 +241,16 @@ fn list_local_fs_sync(path: Option<String>) -> Result<LocalFsListResult, String>
         let is_directory = meta.is_dir();
         let size = if is_directory { 0 } else { meta.len() };
         #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            meta.permissions().mode()
+        let (mode, uid, gid) = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            (meta.permissions().mode(), meta.uid(), meta.gid())
         };
         #[cfg(not(unix))]
-        let mode: u32 = if is_directory { 0o040755 } else { 0o100644 };
+        let (mode, uid, gid): (u32, u32, u32) = (
+            if is_directory { 0o040755 } else { 0o100644 },
+            0,
+            0,
+        );
         let mode_octal = format!("0{:03o}", mode & 0o777);
         let mtime_ms = meta
             .modified()
@@ -263,8 +267,8 @@ fn list_local_fs_sync(path: Option<String>) -> Result<LocalFsListResult, String>
             size,
             mode,
             mode_octal,
-            uid: 0,
-            gid: 0,
+            uid,
+            gid,
             mtime_ms,
         });
     }
@@ -343,6 +347,9 @@ fn read_local_file_base64(path: String) -> Result<String, String> {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    if target.is_dir() {
+        return Err("Нельзя перезаписать директорию файлом".to_string());
+    }
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку: {e}"))?;
@@ -353,9 +360,16 @@ fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem_prefix: String = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .chars()
+        .take(48)
+        .collect();
     let tmp_name = format!(
         ".{}.tvx-{}-{}-{}.tmp",
-        target.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+        stem_prefix,
         std::process::id(),
         stamp,
         seq
@@ -371,7 +385,7 @@ fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
         }
         let mut f = opts.open(&tmp_path)?;
         f.write_all(bytes)?;
-        f.flush()
+        f.sync_all()
     })();
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
@@ -432,20 +446,26 @@ pub struct PlatformInfo {
     pub gateway_url: String,
 }
 
+fn resolve_gateway_url_value(env_val: Option<&str>) -> String {
+    env_val
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("http://127.0.0.1:47821")
+        .to_string()
+}
+
 #[tauri::command]
 fn get_platform_info() -> PlatformInfo {
     PlatformInfo {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
-        gateway_url: std::env::var("TERMINVOX_GATEWAY_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:47821".to_string()),
+        gateway_url: resolve_gateway_url_value(std::env::var("TERMINVOX_GATEWAY_URL").ok().as_deref()),
     }
 }
 
 #[tauri::command]
 fn get_gateway_url() -> String {
-    std::env::var("TERMINVOX_GATEWAY_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:47821".to_string())
+    resolve_gateway_url_value(std::env::var("TERMINVOX_GATEWAY_URL").ok().as_deref())
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -481,7 +501,11 @@ fn read_local_ssh_config_bounded(path: &Path) -> Result<String, String> {
         ));
     }
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut raw = Vec::with_capacity(pre_meta.len().min(MAX_SSH_CONFIG_BYTES) as usize);
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Указанный ~/.ssh/config не является обычным файлом".to_string());
+    }
+    let mut raw = Vec::with_capacity(meta.len().min(MAX_SSH_CONFIG_BYTES) as usize);
     file.take(MAX_SSH_CONFIG_BYTES + 1)
         .read_to_end(&mut raw)
         .map_err(|e| e.to_string())?;
@@ -538,128 +562,185 @@ fn validate_allowed_shell(shell: Option<String>) -> Result<String, String> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_NATIVE_PTYS: usize = 32;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn validate_session_id(session_id: &str) -> Result<(), String> {
+    if session_id.trim().is_empty() || session_id.len() > 128 {
+        return Err("Некорректный идентификатор PTY-сессии".to_string());
+    }
+    if session_id.chars().any(|c| c.is_control()) {
+        return Err("Идентификатор PTY-сессии содержит управляющие символы".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn resolve_pty_cwd(requested: Option<String>) -> Option<PathBuf> {
+    if let Some(raw) = requested {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.contains('\0') {
+            let candidate = PathBuf::from(trimmed);
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
-fn open_native_pty(
+async fn open_native_pty(
     app: AppHandle,
     state: State<'_, NativePtyRegistry>,
     session_id: String,
     shell: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
+    cwd: Option<String>,
 ) -> Result<(), String> {
-    let resolved_shell = validate_allowed_shell(shell)?;
-    let safe_cols = cols.unwrap_or(110).clamp(1, 500);
-    let safe_rows = rows.unwrap_or(32).clamp(1, 200);
-    let pty_system = native_pty_system();
-    let pair = pty_system
-        .openpty(PtySize {
-            rows: safe_rows,
-            cols: safe_cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(|e| e.to_string())?;
-
-    let mut cmd = CommandBuilder::new(resolved_shell);
-    cmd.env("TERM", "xterm-256color");
-    for (k, _) in std::env::vars() {
-        if k.starts_with("TERMINVOX_") {
-            cmd.env_remove(&k);
+    let sessions_arc = state.sessions.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        validate_session_id(&session_id)?;
+        let resolved_shell = validate_allowed_shell(shell)?;
+        {
+            let map = sessions_arc.lock().map_err(|e| e.to_string())?;
+            if !map.contains_key(&session_id) && map.len() >= MAX_NATIVE_PTYS {
+                return Err(format!("Превышен лимит локальных PTY-сессий ({MAX_NATIVE_PTYS})"));
+            }
         }
-    }
-    let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
-    let killer = child.clone_killer();
+        let safe_cols = cols.unwrap_or(110).clamp(1, 500);
+        let safe_rows = rows.unwrap_or(32).clamp(1, 200);
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: safe_rows,
+                cols: safe_cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| e.to_string())?;
 
-    let mut reader = match pair.master.try_clone_reader() {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(e.to_string());
+        let mut cmd = CommandBuilder::new(resolved_shell);
+        if let Some(dir) = resolve_pty_cwd(cwd) {
+            cmd.cwd(dir);
         }
-    };
-    let writer = match pair.master.take_writer() {
-        Ok(w) => Arc::new(Mutex::new(w)),
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(e.to_string());
+        cmd.env("TERM", "xterm-256color");
+        for (k, _) in std::env::vars() {
+            if k.starts_with("TERMINVOX_") {
+                cmd.env_remove(&k);
+            }
         }
-    };
-    let generation = NEXT_PTY_GEN.fetch_add(1, Ordering::Relaxed);
+        let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+        let killer = child.clone_killer();
 
-    {
-        let mut map = match state.sessions.lock() {
-            Ok(m) => m,
+        let mut reader = match pair.master.try_clone_reader() {
+            Ok(r) => r,
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(e.to_string());
             }
         };
-        if let Some(mut old) = map.insert(
-            session_id.clone(),
-            PtyHandle {
-                generation,
-                master: pair.master,
-                writer,
-                killer,
-            },
-        ) {
-            let _ = old.killer.kill();
-        }
-    }
+        let writer = match pair.master.take_writer() {
+            Ok(w) => Arc::new(Mutex::new(w)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        };
+        let generation = NEXT_PTY_GEN.fetch_add(1, Ordering::Relaxed);
 
-    let sid_clone = session_id.clone();
-    let registry_ref = state.sessions.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        let mut pending: Vec<u8> = Vec::with_capacity(4);
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    pending.extend_from_slice(&buf[..n]);
-                    let text = decode_utf8_streaming(&mut pending);
-                    if !text.is_empty() {
-                        let _ = app.emit(
-                            "native-pty-data",
-                            NativePtyDataPayload {
-                                session_id: sid_clone.clone(),
-                                data: text,
-                            },
-                        );
+        let replaced_old = {
+            let mut map = match sessions_arc.lock() {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e.to_string());
+                }
+            };
+            map.insert(
+                session_id.clone(),
+                PtyHandle {
+                    generation,
+                    master: pair.master,
+                    writer,
+                    killer,
+                },
+            )
+        };
+        // Release global registry lock before killing/dropping previous ConPTY handle
+        if let Some(mut old) = replaced_old {
+            let _ = old.killer.kill();
+            drop(old);
+        }
+
+        let sid_clone = session_id.clone();
+        let registry_ref = sessions_arc.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 16384];
+            let mut pending: Vec<u8> = Vec::with_capacity(4);
+            let is_current = || -> bool {
+                registry_ref
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&sid_clone).map(|h| h.generation))
+                    == Some(generation)
+            };
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        pending.extend_from_slice(&buf[..n]);
+                        let text = decode_utf8_streaming(&mut pending);
+                        if !text.is_empty() && is_current() {
+                            let _ = app.emit(
+                                "native-pty-data",
+                                NativePtyDataPayload {
+                                    session_id: sid_clone.clone(),
+                                    data: text,
+                                },
+                            );
+                        }
                     }
                 }
             }
-        }
-        if !pending.is_empty() {
-            let chunk = String::from_utf8_lossy(&pending).to_string();
-            let _ = app.emit(
-                "native-pty-data",
-                NativePtyDataPayload {
-                    session_id: sid_clone.clone(),
-                    data: chunk,
-                },
-            );
-        }
-        let _ = child.wait();
-        let removed_matching = if let Ok(mut map) = registry_ref.lock() {
-            if map.get(&sid_clone).map(|h| h.generation) == Some(generation) {
-                map.remove(&sid_clone);
-                true
+            if !pending.is_empty() && is_current() {
+                let chunk = String::from_utf8_lossy(&pending).to_string();
+                let _ = app.emit(
+                    "native-pty-data",
+                    NativePtyDataPayload {
+                        session_id: sid_clone.clone(),
+                        data: chunk,
+                    },
+                );
+            }
+            let _ = child.wait();
+            let removed_matching = if let Ok(mut map) = registry_ref.lock() {
+                if map.get(&sid_clone).map(|h| h.generation) == Some(generation) {
+                    map.remove(&sid_clone);
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
+            };
+            if removed_matching {
+                let _ = app.emit("native-pty-exit", sid_clone);
             }
-        } else {
-            false
-        };
-        if removed_matching {
-            let _ = app.emit("native-pty-exit", sid_clone);
-        }
-    });
+        });
 
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("PTY open task failed: {e}"))?
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -672,29 +753,35 @@ fn open_native_pty(
     shell: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
+    cwd: Option<String>,
 ) -> Result<(), String> {
     Err("Локальный системный PTY недоступен в мобильной песочнице ОС; подключитесь к SSH-хосту или шлюзу VoxSync".to_string())
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
-fn write_native_pty(
+async fn write_native_pty(
     state: State<'_, NativePtyRegistry>,
     session_id: String,
     data: String,
 ) -> Result<(), String> {
-    // Release global session registry lock before performing blocking PTY pipe I/O
-    let writer_arc = {
-        let map = state.sessions.lock().map_err(|e| e.to_string())?;
-        map.get(&session_id)
-            .map(|h| h.writer.clone())
-            .ok_or_else(|| "PTY session not found".to_string())?
-    };
-    let mut writer = writer_arc.lock().map_err(|e| e.to_string())?;
-    writer
-        .write_all(data.as_bytes())
-        .map_err(|e| e.to_string())?;
-    writer.flush().map_err(|e| e.to_string())
+    let sessions_arc = state.sessions.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // Release global session registry lock before performing blocking PTY pipe I/O
+        let writer_arc = {
+            let map = sessions_arc.lock().map_err(|e| e.to_string())?;
+            map.get(&session_id)
+                .map(|h| h.writer.clone())
+                .ok_or_else(|| "PTY session not found".to_string())?
+        };
+        let mut writer = writer_arc.lock().map_err(|e| e.to_string())?;
+        writer
+            .write_all(data.as_bytes())
+            .map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("PTY write task failed: {e}"))?
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -710,25 +797,30 @@ fn write_native_pty(
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
-fn resize_native_pty(
+async fn resize_native_pty(
     state: State<'_, NativePtyRegistry>,
     session_id: String,
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    let map = state.sessions.lock().map_err(|e| e.to_string())?;
-    if let Some(handle) = map.get(&session_id) {
-        handle
-            .master
-            .resize(PtySize {
-                rows: rows.clamp(1, 200),
-                cols: cols.clamp(1, 500),
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    let sessions_arc = state.sessions.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let map = sessions_arc.lock().map_err(|e| e.to_string())?;
+        if let Some(handle) = map.get(&session_id) {
+            handle
+                .master
+                .resize(PtySize {
+                    rows: rows.clamp(1, 200),
+                    cols: cols.clamp(1, 500),
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("PTY resize task failed: {e}"))?
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -745,15 +837,24 @@ fn resize_native_pty(
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
-fn close_native_pty(
+async fn close_native_pty(
     state: State<'_, NativePtyRegistry>,
     session_id: String,
 ) -> Result<(), String> {
-    let mut map = state.sessions.lock().map_err(|e| e.to_string())?;
-    if let Some(mut handle) = map.remove(&session_id) {
-        let _ = handle.killer.kill();
-    }
-    Ok(())
+    let sessions_arc = state.sessions.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let removed = {
+            let mut map = sessions_arc.lock().map_err(|e| e.to_string())?;
+            map.remove(&session_id)
+        };
+        if let Some(mut handle) = removed {
+            let _ = handle.killer.kill();
+            drop(handle);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("PTY close task failed: {e}"))?
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -792,11 +893,15 @@ pub fn run() {
             .run(|app_handle, event| {
                 if let RunEvent::Exit = event {
                     let sessions = app_handle.state::<NativePtyRegistry>().sessions.clone();
-                    if let Ok(mut map) = sessions.lock() {
-                        for (_, mut handle) in map.drain() {
-                            let _ = handle.killer.kill();
-                        }
+                    let drained: Vec<PtyHandle> = if let Ok(mut map) = sessions.lock() {
+                        map.drain().map(|(_, h)| h).collect()
+                    } else {
+                        Vec::new()
                     };
+                    for mut handle in drained {
+                        let _ = handle.killer.kill();
+                        drop(handle);
+                    }
                 }
             });
     }
@@ -1030,6 +1135,36 @@ mod tests {
         let big_err = super::read_local_ssh_config_bounded(&big_cfg).unwrap_err();
         assert!(big_err.contains("лимит"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_session_id_and_gateway_url_and_long_atomic_filename() {
+        assert!(super::validate_session_id("").is_err());
+        assert!(super::validate_session_id("sess\nbad").is_err());
+        assert!(super::validate_session_id(&"a".repeat(129)).is_err());
+        assert!(super::validate_session_id("sess_abc-123").is_ok());
+
+        assert_eq!(
+            super::resolve_gateway_url_value(None),
+            "http://127.0.0.1:47821"
+        );
+        assert_eq!(
+            super::resolve_gateway_url_value(Some("  https://vox.example.com  ")),
+            "https://vox.example.com"
+        );
+
+        let dir = std::env::temp_dir().join(format!("tvx_longname_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Reject writing over an existing directory
+        assert!(write_bytes_atomic(&dir, b"nope").is_err());
+
+        // Long filename >220 bytes must not overflow tmp_name (prefix truncated to 48 chars)
+        let long_name = format!("{}.txt", "x".repeat(215));
+        let long_target = dir.join(long_name);
+        write_bytes_atomic(&long_target, b"long-ok").unwrap();
+        assert_eq!(std::fs::read(&long_target).unwrap(), b"long-ok");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

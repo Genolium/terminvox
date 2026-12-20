@@ -132,7 +132,7 @@ export class AuthManager {
     await writeJsonAtomic(this.sessionsPath, Array.from(this.sessions.values()));
   }
 
-  private checkRateLimit(bucketKey: string): void {
+  private checkRateLimit(bucketKey: string, maxAttempts = MAX_AUTH_FAILURES_PER_WINDOW): void {
     const now = Date.now();
     if (this.rateBuckets.size > 1000) {
       for (const [k, v] of this.rateBuckets.entries()) {
@@ -141,7 +141,7 @@ export class AuthManager {
       // Evict only non-locked entries first if still full so attackers cannot flush locked buckets
       if (this.rateBuckets.size >= MAX_RATE_BUCKETS) {
         for (const [k, v] of this.rateBuckets.entries()) {
-          if (v.count < MAX_AUTH_FAILURES_PER_WINDOW) {
+          if (v.count < maxAttempts) {
             this.rateBuckets.delete(k);
             if (this.rateBuckets.size < MAX_RATE_BUCKETS) break;
           }
@@ -158,7 +158,7 @@ export class AuthManager {
       return;
     }
     cur.count += 1;
-    if (cur.count > MAX_AUTH_FAILURES_PER_WINDOW) {
+    if (cur.count > maxAttempts) {
       throw new AuthError("Слишком много попыток входа. Повторите через минуту.", 429);
     }
   }
@@ -184,15 +184,20 @@ export class AuthManager {
   async register(
     params: { email: string; password: string; displayName?: string; deviceName?: string },
     clientIp = "local"
-  ): Promise<{ token: string; user: AuthUser }> {
+  ): Promise<{ token: string; user: AuthUser; evictedTokenHashes: string[] }> {
     this.checkRateLimit(`reg:${clientIp}`);
-    const email = (params.email ?? "").trim().toLowerCase();
+    if (typeof params?.email !== "string" || typeof params?.password !== "string") {
+      throw new AuthError("Укажите корректный email и пароль.", 400);
+    }
+    const email = params.email.trim().toLowerCase();
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
       throw new AuthError("Укажите корректный email.", 400);
     }
-    if (!params.password || params.password.length < 6 || params.password.length > 512) {
+    if (params.password.length < 6 || params.password.length > 512) {
       throw new AuthError("Пароль аккаунта должен содержать от 6 до 512 символов.", 400);
     }
+    const displayNameRaw = typeof params.displayName === "string" ? params.displayName : "";
+    const deviceNameRaw = typeof params.deviceName === "string" ? params.deviceName : undefined;
     if (this.usersByEmail.has(email) || this.pendingRegistrations.has(email)) {
       throw new AuthError("Аккаунт с таким email уже зарегистрирован.", 409);
     }
@@ -204,7 +209,7 @@ export class AuthManager {
       const userRecord: StoredUserRecord = {
         id: `usr_${crypto.randomBytes(8).toString("hex")}`,
         email,
-        displayName: (stripControlChars(params.displayName ?? "") || email.split("@")[0] || "Engineer").slice(0, 80),
+        displayName: (stripControlChars(displayNameRaw) || email.split("@")[0] || "Engineer").slice(0, 80),
         saltHex,
         passwordHashHex,
         createdAt: Date.now(),
@@ -220,9 +225,8 @@ export class AuthManager {
         throw err;
       }
 
-      this.clearRateLimit(`reg:${clientIp}`);
-      const token = await this.createSession(userRecord.id, params.deviceName);
-      return { token, user: this.toPublicUser(userRecord) };
+      const { token, evictedTokenHashes } = await this.createSession(userRecord.id, deviceNameRaw);
+      return { token, user: this.toPublicUser(userRecord), evictedTokenHashes };
     } finally {
       this.pendingRegistrations.delete(email);
     }
@@ -231,15 +235,19 @@ export class AuthManager {
   async login(
     params: { email: string; password: string; deviceName?: string },
     clientIp = "local"
-  ): Promise<{ token: string; user: AuthUser }> {
-    const email = (params.email ?? "").trim().toLowerCase();
-    this.checkRateLimit(`login:${clientIp}:${email}`);
+  ): Promise<{ token: string; user: AuthUser; evictedTokenHashes: string[] }> {
+    const email = typeof params?.email === "string" ? params.email.trim().toLowerCase() : "";
+    this.checkRateLimit(`login-ip:${clientIp}`, 30);
+    this.checkRateLimit(`login:${clientIp}:${email}`, MAX_AUTH_FAILURES_PER_WINDOW);
 
-    if (typeof params.password === "string" && params.password.length > 512) {
+    if (typeof params?.password !== "string") {
+      throw new AuthError("Неверный email или пароль.", 401);
+    }
+    if (params.password.length > 512) {
       throw new AuthError("Пароль аккаунта не должен превышать 512 символов.", 400);
     }
 
-    const userRecord = this.usersByEmail.get(email);
+    const userRecord = email ? this.usersByEmail.get(email) : undefined;
     if (!userRecord || !params.password) {
       // Constant-work scrypt mitigation prevents email-enumeration timing side channel
       await this.hashPassword(params.password || "dummy-password", DUMMY_SALT_HEX);
@@ -254,11 +262,15 @@ export class AuthManager {
     }
 
     this.clearRateLimit(`login:${clientIp}:${email}`);
-    const token = await this.createSession(userRecord.id, params.deviceName);
-    return { token, user: this.toPublicUser(userRecord) };
+    const deviceNameRaw = typeof params.deviceName === "string" ? params.deviceName : undefined;
+    const { token, evictedTokenHashes } = await this.createSession(userRecord.id, deviceNameRaw);
+    return { token, user: this.toPublicUser(userRecord), evictedTokenHashes };
   }
 
-  private async createSession(userId: string, deviceName?: string): Promise<string> {
+  private async createSession(
+    userId: string,
+    deviceName?: string
+  ): Promise<{ token: string; evictedTokenHashes: string[] }> {
     const now = Date.now();
     // Prune expired sessions opportunistically
     for (const [hash, sess] of this.sessions.entries()) {
@@ -267,12 +279,16 @@ export class AuthManager {
       }
     }
     // Enforce per-user session cap by evicting oldest session(s)
+    const evictedTokenHashes: string[] = [];
     const userSessions = Array.from(this.sessions.values())
       .filter((s) => s.userId === userId)
       .sort((a, b) => a.lastSeenAt - b.lastSeenAt);
     while (userSessions.length >= MAX_SESSIONS_PER_USER) {
       const oldest = userSessions.shift();
-      if (oldest) this.sessions.delete(oldest.tokenHash);
+      if (oldest) {
+        this.sessions.delete(oldest.tokenHash);
+        evictedTokenHashes.push(oldest.tokenHash);
+      }
     }
 
     const token = `tvx_${crypto.randomBytes(24).toString("hex")}`;
@@ -292,13 +308,21 @@ export class AuthManager {
       this.sessions.delete(tokenHash);
       throw err;
     }
-    return token;
+    return { token, evictedTokenHashes };
+  }
+
+  hasActiveSessionsForUser(userId: string): boolean {
+    const now = Date.now();
+    for (const s of this.sessions.values()) {
+      if (s.userId === userId && now - s.lastSeenAt <= SESSION_TTL_MS) return true;
+    }
+    return false;
   }
 
   extractToken(authHeader?: string): string | null {
-    if (!authHeader) return null;
-    if (authHeader.startsWith("Bearer ")) {
-      return authHeader.slice(7).trim() || null;
+    if (typeof authHeader !== "string" || !authHeader) return null;
+    if (/^bearer\s+/i.test(authHeader)) {
+      return authHeader.replace(/^bearer\s+/i, "").trim() || null;
     }
     return authHeader.trim() || null;
   }

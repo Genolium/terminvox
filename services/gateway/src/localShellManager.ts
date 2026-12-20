@@ -33,6 +33,24 @@ function buildSafeChildEnv(): Record<string, string> {
   return out;
 }
 
+export function createCrLfNormalizer(): (text: string, state: "out" | "err") => string {
+  let outTrailingCr = false;
+  let errTrailingCr = false;
+  return (text: string, state: "out" | "err") => {
+    let chunk = text;
+    const hadCr = state === "out" ? outTrailingCr : errTrailingCr;
+    let prefix = "";
+    if (hadCr && chunk.startsWith("\n")) {
+      prefix = "\n";
+      chunk = chunk.slice(1);
+    }
+    const nextHadCr = chunk.endsWith("\r");
+    if (state === "out") outTrailingCr = nextHadCr;
+    else errTrailingCr = nextHadCr;
+    return prefix + chunk.replace(/\r?\n/g, "\r\n");
+  };
+}
+
 export class LocalShellManager {
   private sessions = new Map<string, LocalSession>();
   private emit: (ev: TerminalServerEvent) => void;
@@ -111,19 +129,7 @@ export class LocalShellManager {
 
     const outDecoder = new StringDecoder("utf8");
     const errDecoder = new StringDecoder("utf8");
-    let outTrailingCr = false;
-    let errTrailingCr = false;
-    const normalizeCrLf = (text: string, state: "out" | "err") => {
-      let chunk = text;
-      const hadCr = state === "out" ? outTrailingCr : errTrailingCr;
-      if (hadCr && chunk.startsWith("\n")) {
-        chunk = chunk.slice(1);
-      }
-      const nextHadCr = chunk.endsWith("\r");
-      if (state === "out") outTrailingCr = nextHadCr;
-      else errTrailingCr = nextHadCr;
-      return chunk.replace(/\r?\n/g, "\r\n");
-    };
+    const normalizeCrLf = createCrLfNormalizer();
 
     proc.stdout.on("data", (chunk: Buffer) => {
       const text = outDecoder.write(chunk);
@@ -249,9 +255,44 @@ export class LocalShellManager {
     if (!s) return false;
     this.sessions.delete(sessionId);
     try {
-      s.proc.kill();
+      s.proc.stdin.end();
     } catch {
       // Ignore
+    }
+    if (process.platform === "win32") {
+      try {
+        s.proc.kill();
+      } catch {
+        // Ignore
+      }
+      if (s.proc.pid) {
+        try {
+          const killer = spawn("taskkill", ["/PID", String(s.proc.pid), "/T", "/F"], {
+            stdio: "ignore",
+            windowsHide: true,
+          });
+          killer.on("error", () => {});
+          killer.unref();
+        } catch {
+          // Ignore
+        }
+      }
+    } else {
+      try {
+        s.proc.kill("SIGHUP");
+      } catch {
+        // Ignore
+      }
+      const escalate = setTimeout(() => {
+        if (s.proc.exitCode === null) {
+          try {
+            s.proc.kill("SIGKILL");
+          } catch {
+            // Ignore
+          }
+        }
+      }, 1000);
+      escalate.unref?.();
     }
     return true;
   }

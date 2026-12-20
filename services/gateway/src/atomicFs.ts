@@ -39,11 +39,17 @@ function enqueueFileOp(filePath: string, task: () => Promise<void>): Promise<voi
  */
 export async function writeJsonAtomic(filePath: string, data: unknown, compact = false): Promise<void> {
   await enqueueFileOp(filePath, async () => {
-    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
     const tmp = `${filePath}.${crypto.randomBytes(6).toString("hex")}.tmp`;
     const body = compact ? JSON.stringify(data) : JSON.stringify(data, null, 2);
     try {
-      await fs.writeFile(tmp, body, { encoding: "utf8", mode: 0o600 });
+      const fh = await fs.open(tmp, "wx", 0o600);
+      try {
+        await fh.writeFile(body, "utf8");
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
       await renameWithWindowsRetry(tmp, filePath);
     } catch (err) {
       await fs.rm(tmp, { force: true }).catch(() => {});

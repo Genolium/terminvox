@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { encryptPayload, generateVaultKey } from "@terminvox/core";
 import { WsBridgeTransport } from "@terminvox/transport";
 import { generateOpenSshKeypair } from "../keygen.js";
+import { createCrLfNormalizer } from "../localShellManager.js";
 import { classifyIpOrHost, isLoopbackOrMetadata, isRestrictedBastionIp } from "../netSecurity.js";
 import { createGatewayServer } from "../server.js";
 import { SyncStore } from "../syncStore.js";
@@ -1468,6 +1469,142 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
     } finally {
       await tr.closeSession(sid).catch(() => {});
       tr.dispose();
+    }
+  });
+
+  it("Sprint 2 P1: extracts real host key type, prevents stale session exit race, guards SFTP self-copy, fixes CRLF split, hardens auth/vault/ETag", async () => {
+    // 1. CRLF chunk-split preservation ("hello\r" + "\nworld" -> "hello\r\nworld")
+    const norm = createCrLfNormalizer();
+    expect(norm("hello\r", "out") + norm("\nworld\n", "out")).toBe("hello\r\nworld\r\n");
+
+    // 2. Real host-key algorithm, rapid same-sessionId reconnect race, and SFTP self-copy guard
+    const baseUrl = `http://127.0.0.1:${gatewayPort}`;
+    const tr = new WsBridgeTransport(baseUrl);
+    const sid = `sess_race_${Date.now()}`;
+    const exitEvents: string[] = [];
+    const unsub = tr.onEvent((ev) => {
+      if (ev.type === "exit" && ev.sessionId === sid) exitEvents.push(ev.sessionId);
+    });
+    const hostReq = {
+      address: "127.0.0.1",
+      port: sshPort,
+      username: "ops",
+      privateKeyPem: clientKeys.privateKeyPem,
+      expectedFingerprintSha256: serverHostFp,
+      trustOnFirstUse: false,
+    };
+    try {
+      const info1 = await tr.openSsh({ sessionId: sid, host: hostReq, cols: 80, rows: 24 });
+      expect(info1.keyType).toBe("ssh-ed25519");
+
+      // Rapidly replace session A with session B using the same sessionId
+      const info2 = await tr.openSsh({ sessionId: sid, host: hostReq, cols: 80, rows: 24 });
+      expect(info2.keyType).toBe("ssh-ed25519");
+      await new Promise((r) => setTimeout(r, 250));
+      // Stale session A finalize must NOT emit exit or kill session B
+      expect(exitEvents).toHaveLength(0);
+      const listing = await tr.sftpList(sid, "/");
+      expect(listing.entries.some((e) => e.name === "hello.txt")).toBe(true);
+
+      // SFTP self-copy must fail BEFORE truncating /hello.txt
+      await expect(tr.sftpTransferRemoteToRemote(sid, "/hello.txt", sid, "/hello.txt")).rejects.toThrow(/совпадают/);
+      const intact = await tr.sftpReadFile(sid, "/hello.txt");
+      expect(intact.content).toBe("terminvox-initial-file");
+
+      // uploadLocal + downloadLocal atomic round-trip
+      const localTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "terminvox-sftp-rt-"));
+      try {
+        const srcLocal = path.join(localTmpDir, "up.txt");
+        const dstLocal = path.join(localTmpDir, "down.txt");
+        await fs.writeFile(srcLocal, "atomic-sftp-roundtrip-ok", "utf8");
+        const upRes = await tr.sftpUploadLocal(sid, srcLocal, "/up-rt.txt");
+        expect(upRes.bytes).toBeGreaterThan(0);
+        const dlRes = await tr.sftpDownloadLocal(sid, "/up-rt.txt", dstLocal);
+        expect(dlRes.bytes).toBeGreaterThan(0);
+        expect(await fs.readFile(dstLocal, "utf8")).toBe("atomic-sftp-roundtrip-ok");
+      } finally {
+        await fs.rm(localTmpDir, { recursive: true, force: true });
+      }
+    } finally {
+      unsub();
+      await tr.closeSession(sid).catch(() => {});
+      tr.dispose();
+    }
+
+    // 3. Isolated server: reg rate-limit persists across success, X-Real-IP ignored, case-insensitive bearer, PUT /api/vault Zod, ETag 304
+    const prevTrust = process.env.TERMINVOX_TRUST_PROXY;
+    const prevStatic = process.env.TERMINVOX_STATIC_DIR;
+    const prevProxyHeader = process.env.TERMINVOX_PROXY_IP_HEADER;
+    const isoDir = await fs.mkdtemp(path.join(os.tmpdir(), "terminvox-s2-iso-"));
+    const staticDir = path.join(isoDir, "static");
+    await fs.mkdir(staticDir, { recursive: true });
+    await fs.writeFile(path.join(staticDir, "index.html"), "<html>ok</html>", "utf8");
+    process.env.TERMINVOX_TRUST_PROXY = "1";
+    delete process.env.TERMINVOX_PROXY_IP_HEADER;
+    process.env.TERMINVOX_STATIC_DIR = staticDir;
+    const gwIso = await createGatewayServer(isoDir);
+    await new Promise<void>((resolve) => gwIso.server.listen(0, "127.0.0.1", resolve));
+    const isoPort = (gwIso.server.address() as net.AddressInfo).port;
+    const isoUrl = `http://127.0.0.1:${isoPort}`;
+    try {
+      // Static ETag -> 304 Not Modified
+      const st1 = await fetch(`${isoUrl}/`);
+      expect(st1.status).toBe(200);
+      const etag = st1.headers.get("etag");
+      expect(etag).toBeTruthy();
+      const st2 = await fetch(`${isoUrl}/`, { headers: { "If-None-Match": etag! } });
+      expect(st2.status).toBe(304);
+
+      // PUT /api/vault rejects malformed blob
+      const badVault = await fetch(`${isoUrl}/api/vault`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ saltB64: "short", blob: { bogus: true } }),
+      });
+      expect(badVault.status).toBe(400);
+
+      // Spoofed X-Real-IP is ignored by default when TERMINVOX_PROXY_IP_HEADER is unset; 11th register hits 429
+      let firstToken = "";
+      let hit429 = false;
+      for (let i = 0; i < 12; i++) {
+        const reg = await fetch(`${isoUrl}/api/auth/register`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Real-IP": `203.0.113.${i + 1}`,
+            "X-Forwarded-For": "198.51.100.77",
+          },
+          body: JSON.stringify({
+            email: `user${i}@terminvox.dev`,
+            password: "ValidPassword#123",
+          }),
+        });
+        if (i === 0 && reg.status === 200) {
+          firstToken = ((await reg.json()) as { token: string }).token;
+        }
+        if (reg.status === 429) {
+          hit429 = true;
+          break;
+        }
+      }
+      expect(hit429).toBe(true);
+      expect(firstToken).toBeTruthy();
+
+      // Case-insensitive RFC 9110 `bearer <token>` scheme
+      const meRes = await fetch(`${isoUrl}/api/auth/me`, {
+        headers: { Authorization: `bearer ${firstToken}` },
+      });
+      expect(meRes.status).toBe(200);
+    } finally {
+      gwIso.server.closeAllConnections?.();
+      await gwIso.closeAll();
+      await fs.rm(isoDir, { recursive: true, force: true });
+      if (prevTrust === undefined) delete process.env.TERMINVOX_TRUST_PROXY;
+      else process.env.TERMINVOX_TRUST_PROXY = prevTrust;
+      if (prevStatic === undefined) delete process.env.TERMINVOX_STATIC_DIR;
+      else process.env.TERMINVOX_STATIC_DIR = prevStatic;
+      if (prevProxyHeader === undefined) delete process.env.TERMINVOX_PROXY_IP_HEADER;
+      else process.env.TERMINVOX_PROXY_IP_HEADER = prevProxyHeader;
     }
   });
 });

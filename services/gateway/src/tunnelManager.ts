@@ -29,13 +29,22 @@ function closeJumpList(clients: Client[]): void {
   }
 }
 
+const MAX_CONNECTIONS_PER_TUNNEL = 128;
+const TUNNEL_FORWARD_TIMEOUT_MS = 15_000;
+const HALF_CLOSE_GRACE_MS = 3_000;
+
 function attachSafeBridge(a: Duplex, b: Duplex, onClose: () => void): void {
   let closed = false;
   let aClosed = false;
   let bClosed = false;
+  let halfCloseTimer: NodeJS.Timeout | undefined;
   const finish = () => {
     if (closed) return;
     closed = true;
+    if (halfCloseTimer) {
+      clearTimeout(halfCloseTimer);
+      halfCloseTimer = undefined;
+    }
     try {
       a.destroy();
     } catch {
@@ -48,12 +57,18 @@ function attachSafeBridge(a: Duplex, b: Duplex, onClose: () => void): void {
     }
     onClose();
   };
+  const armHalfCloseTimer = () => {
+    if (halfCloseTimer || closed) return;
+    halfCloseTimer = setTimeout(finish, HALF_CLOSE_GRACE_MS);
+    halfCloseTimer.unref?.();
+  };
   a.on("error", finish);
   b.on("error", finish);
   a.on("close", () => {
     aClosed = true;
     if (bClosed) finish();
     else {
+      armHalfCloseTimer();
       try {
         b.end();
       } catch {
@@ -65,6 +80,7 @@ function attachSafeBridge(a: Duplex, b: Duplex, onClose: () => void): void {
     bClosed = true;
     if (aClosed) finish();
     else {
+      armHalfCloseTimer();
       try {
         a.end();
       } catch {
@@ -194,25 +210,40 @@ export class TunnelManager {
         closeJumpList(managed.jumpClients);
       };
 
+      let clientClosed = false;
       client.on("error", (err) => {
         managed.status = "error";
         managed.error = err.message;
       });
       client.on("close", () => {
+        clientClosed = true;
         teardownRuntime();
       });
 
       if (normalizedRule.direction === "local") {
         const server = net.createServer((socket) => {
+          if (managed.activeConnections >= MAX_CONNECTIONS_PER_TUNNEL) {
+            socket.destroy();
+            return;
+          }
           managed.sockets.add(socket);
           managed.activeConnections += 1;
           let decremented = false;
+          let fwdSettled = false;
           const release = () => {
+            clearTimeout(fwdTimer);
             managed.sockets.delete(socket);
             if (decremented) return;
             decremented = true;
             managed.activeConnections = Math.max(0, managed.activeConnections - 1);
           };
+          const fwdTimer = setTimeout(() => {
+            if (fwdSettled) return;
+            fwdSettled = true;
+            release();
+            socket.destroy();
+          }, TUNNEL_FORWARD_TIMEOUT_MS);
+          fwdTimer.unref?.();
           socket.on("error", release);
 
           client.forwardOut(
@@ -221,6 +252,18 @@ export class TunnelManager {
             normalizedRule.targetHost,
             normalizedRule.targetPort,
             (err, stream) => {
+              clearTimeout(fwdTimer);
+              if (fwdSettled) {
+                if (stream) {
+                  try {
+                    stream.destroy();
+                  } catch {
+                    // Ignore
+                  }
+                }
+                return;
+              }
+              fwdSettled = true;
               if (err || socket.destroyed) {
                 if (stream) {
                   try {
@@ -272,7 +315,11 @@ export class TunnelManager {
           throw err;
         });
 
-        client.on("tcp connection", (_info, accept) => {
+        client.on("tcp connection", (_info, accept, reject) => {
+          if (managed.activeConnections >= MAX_CONNECTIONS_PER_TUNNEL) {
+            reject();
+            return;
+          }
           const stream = accept();
           managed.activeConnections += 1;
           let decremented = false;
@@ -304,6 +351,10 @@ export class TunnelManager {
       } else {
         // Dynamic SOCKS5 RFC 1928 proxy with full bounds-checked packet assembly
         const server = net.createServer((socket) => {
+          if (managed.activeConnections >= MAX_CONNECTIONS_PER_TUNNEL) {
+            socket.destroy();
+            return;
+          }
           managed.sockets.add(socket);
           managed.activeConnections += 1;
           let decremented = false;
@@ -325,6 +376,13 @@ export class TunnelManager {
             clearTimeout(handshakeTimer);
             socket.destroy();
             release();
+          };
+
+          const failSocks = (reply: Buffer) => {
+            stage = "bridged";
+            clearTimeout(handshakeTimer);
+            socket.off("data", onData);
+            if (!socket.destroyed) socket.end(reply);
           };
 
           socket.on("error", abortSocket);
@@ -351,7 +409,7 @@ export class TunnelManager {
               if (buf.length < 2 + nMethods) return;
               const methods = buf.subarray(2, 2 + nMethods);
               if (!methods.includes(0x00)) {
-                socket.end(Buffer.from([0x05, 0xff]));
+                failSocks(Buffer.from([0x05, 0xff]));
                 return;
               }
               buf = buf.subarray(2 + nMethods);
@@ -363,7 +421,7 @@ export class TunnelManager {
             if (stage === "request") {
               if (buf.length < 4) return;
               if (buf[0] !== 0x05 || buf[1] !== 0x01) {
-                socket.end(Buffer.from([0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+                failSocks(Buffer.from([0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
                 return;
               }
 
@@ -390,11 +448,15 @@ export class TunnelManager {
                 destHost = parts.join(":");
                 portOffset = 20;
               } else {
-                socket.end(Buffer.from([0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+                failSocks(Buffer.from([0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
                 return;
               }
 
               const destPort = buf.readUInt16BE(portOffset);
+              if (destPort === 0) {
+                failSocks(Buffer.from([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+                return;
+              }
               const pipelinedData = buf.subarray(portOffset + 2);
               buf = Buffer.alloc(0);
               stage = "bridged";
@@ -402,7 +464,30 @@ export class TunnelManager {
               socket.off("data", onData);
               socket.pause();
 
+              let fwdSettled = false;
+              const fwdTimer = setTimeout(() => {
+                if (fwdSettled) return;
+                fwdSettled = true;
+                if (!socket.destroyed) {
+                  socket.end(Buffer.from([0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+                }
+                release();
+              }, TUNNEL_FORWARD_TIMEOUT_MS);
+              fwdTimer.unref?.();
+
               client.forwardOut("127.0.0.1", 0, destHost, destPort, (err, stream) => {
+                clearTimeout(fwdTimer);
+                if (fwdSettled) {
+                  if (stream) {
+                    try {
+                      stream.destroy();
+                    } catch {
+                      // Ignore
+                    }
+                  }
+                  return;
+                }
+                fwdSettled = true;
                 if (err || socket.destroyed) {
                   if (stream) {
                     try {
@@ -453,6 +538,27 @@ export class TunnelManager {
           managed.error = err.message;
         });
         managed.server = server;
+      }
+
+      if (clientClosed) {
+        if (managed.server) {
+          try {
+            managed.server.close();
+          } catch {
+            // Ignore
+          }
+          managed.server = undefined;
+        }
+        for (const sock of managed.sockets) {
+          try {
+            sock.destroy();
+          } catch {
+            // Ignore
+          }
+        }
+        managed.sockets.clear();
+        closeJumpList(jumpClients);
+        throw new Error("SSH connection closed while starting tunnel");
       }
 
       this.tunnels.set(normalizedRule.id, managed);

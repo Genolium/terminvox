@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { WebSocket, WebSocketServer } from "ws";
-import { parseSafeJson, SyncEnvelopeSchema, type SyncEnvelope } from "@terminvox/core";
+import { EncryptedBlobSchema, parseSafeJson, SyncEnvelopeSchema, type SyncEnvelope } from "@terminvox/core";
 import type {
   HostProbeResult,
   HostProbeTarget,
@@ -49,7 +49,37 @@ const MIME_TYPES: Record<string, string> = {
 };
 
 const MAX_WS_BUFFERED_BYTES = 8 * 1024 * 1024;
+const MAX_WS_CLIENTS = 256;
 const WS_HEARTBEAT_MS = 30_000;
+const WS_AUTH_DEADLINE_MS = 10_000;
+const MAX_ROUTE_RATE_BUCKETS = 10_000;
+const MAX_SSH_CONFIG_BYTES = 2 * 1024 * 1024;
+const MAX_AI_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+async function readBoundedText(res: Response, maxBytes: number): Promise<string> {
+  const body = res.body;
+  if (!body) return "";
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new HttpError(502, "Ответ VoxAI превышает допустимый размер");
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString("utf8");
+}
 
 function sha256Hex(raw: string): string {
   return crypto.createHash("sha256").update(raw, "utf8").digest("hex");
@@ -69,7 +99,7 @@ function isAllowedOrigin(origin: string | undefined, requestHost?: string): bool
     const parsed = new URL(origin);
     if (
       (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1")
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1" || parsed.hostname === "[::1]")
     ) {
       return true;
     }
@@ -133,8 +163,10 @@ function resolveClientIp(req: http.IncomingMessage): string {
   const peer = req.socket.remoteAddress || "local";
   const trustProxy = process.env.TERMINVOX_TRUST_PROXY === "1";
   if (trustProxy) {
-    const realIp = req.headers["x-real-ip"];
-    if (typeof realIp === "string" && realIp.trim()) return realIp.trim();
+    if (process.env.TERMINVOX_PROXY_IP_HEADER === "x-real-ip") {
+      const realIp = req.headers["x-real-ip"];
+      if (typeof realIp === "string" && realIp.trim()) return realIp.trim();
+    }
     const xff = req.headers["x-forwarded-for"];
     if (typeof xff === "string" && xff.trim()) {
       // Rightmost non-empty entry is appended by the trusted proxy; leftmost is client-spoofable
@@ -341,6 +373,10 @@ export async function createGatewayServer(dataDir?: string) {
         if (now >= v.resetAt) routeRateBuckets.delete(k);
       }
     }
+    if (routeRateBuckets.size >= MAX_ROUTE_RATE_BUCKETS) {
+      const oldestKey = routeRateBuckets.keys().next().value;
+      if (oldestKey !== undefined) routeRateBuckets.delete(oldestKey);
+    }
     const cur = routeRateBuckets.get(bucketKey);
     if (!cur || now >= cur.resetAt) {
       routeRateBuckets.set(bucketKey, { count: 1, resetAt: now + 60_000 });
@@ -377,7 +413,25 @@ export async function createGatewayServer(dataDir?: string) {
       sessionOwners.delete(ev.sessionId);
       sftpManager.invalidateSession(ev.sessionId);
       for (const closedRoomId of syncStore.removeRoomsForSession(ev.sessionId)) {
-        roomSubscribers.delete(closedRoomId);
+        const subs = roomSubscribers.get(closedRoomId);
+        if (subs) {
+          for (const sub of subs) {
+            if (sub.readyState === WebSocket.OPEN) {
+              try {
+                sub.send(
+                  JSON.stringify({
+                    type: "multiplayer-error",
+                    roomId: closedRoomId,
+                    message: "Сессия завершена",
+                  })
+                );
+              } catch {
+                // Ignore
+              }
+            }
+          }
+          roomSubscribers.delete(closedRoomId);
+        }
       }
     }
     if (ev.type === "data") {
@@ -403,6 +457,42 @@ export async function createGatewayServer(dataDir?: string) {
   const localManager = new LocalShellManager(broadcastEvent);
   const sftpManager = new SftpManager(sshManager, broadcastEvent);
   const tunnelManager = new TunnelManager({ bastionMode: disableHostLocal });
+
+  const teardownScopeResources = async (targetScope: string) => {
+    const ownedSids: string[] = [];
+    for (const [sid, entry] of sessionOwners.entries()) {
+      if (entry.scope === targetScope) ownedSids.push(sid);
+    }
+    for (const sid of ownedSids) {
+      sshManager.close(sid);
+      localManager.close(sid);
+      sftpManager.invalidateSession(sid);
+      sessionOwners.delete(sid);
+      for (const closedRoomId of syncStore.removeRoomsForSession(sid)) {
+        const subs = roomSubscribers.get(closedRoomId);
+        if (subs) {
+          for (const sub of subs) {
+            if (sub.readyState === WebSocket.OPEN) {
+              try {
+                sub.send(JSON.stringify({ type: "multiplayer-error", roomId: closedRoomId, message: "Владелец вышел из аккаунта" }));
+              } catch {
+                // Ignore
+              }
+            }
+          }
+          roomSubscribers.delete(closedRoomId);
+        }
+      }
+    }
+    const ownedTunnels: string[] = [];
+    for (const [tid, owner] of tunnelOwners.entries()) {
+      if (owner === targetScope) ownedTunnels.push(tid);
+    }
+    for (const tid of ownedTunnels) {
+      await tunnelManager.stop(tid).catch(() => {});
+      tunnelOwners.delete(tid);
+    }
+  };
 
   const assertSessionAccess = (sessionId: string, scopeKey: string, requireExisting = false) => {
     const owner = sessionOwners.get(sessionId);
@@ -453,7 +543,14 @@ export async function createGatewayServer(dataDir?: string) {
           sendJson(res, 404, { error: "Not found" }, origin);
           return;
         }
-        const relPath = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+        let decodedPathname: string;
+        try {
+          decodedPathname = decodeURIComponent(pathname);
+        } catch {
+          sendJson(res, 400, { error: "Malformed URL path" }, origin);
+          return;
+        }
+        const relPath = decodedPathname === "/" ? "index.html" : decodedPathname.replace(/^\/+/, "");
         const resolved = path.resolve(staticDir, relPath);
         const safeBase = staticDir.endsWith(path.sep) ? staticDir : staticDir + path.sep;
         if (resolved !== staticDir && !resolved.startsWith(safeBase)) {
@@ -465,7 +562,16 @@ export async function createGatewayServer(dataDir?: string) {
         let targetStat: Awaited<ReturnType<typeof fs.stat>> | null = null;
         try {
           const st = await fs.stat(targetFile);
-          if (st.isFile()) targetStat = st;
+          if (st.isFile()) {
+            const [realBase, realTarget] = await Promise.all([fs.realpath(staticDir), fs.realpath(targetFile)]);
+            const safeRealBase = realBase.endsWith(path.sep) ? realBase : realBase + path.sep;
+            if (realTarget !== realBase && !realTarget.startsWith(safeRealBase)) {
+              sendJson(res, 403, { error: "Forbidden path" }, origin);
+              return;
+            }
+            targetFile = realTarget;
+            targetStat = st;
+          }
         } catch {
           // Fallback to SPA index.html
         }
@@ -475,10 +581,12 @@ export async function createGatewayServer(dataDir?: string) {
         }
         try {
           const st = targetStat ?? (await fs.stat(targetFile));
-          const ext = path.extname(targetFile);
+          const ext = path.extname(targetFile).toLowerCase();
+          const etag = `W/"${st.size}-${Math.trunc(st.mtimeMs)}"`;
           const headers: Record<string, string> = {
             "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
             "Content-Length": String(st.size),
+            ETag: etag,
             "Cache-Control": targetFile.includes(`${path.sep}assets${path.sep}`)
               ? "public, max-age=31536000, immutable"
               : "no-cache",
@@ -487,6 +595,13 @@ export async function createGatewayServer(dataDir?: string) {
           if (isHtml) {
             headers["Content-Security-Policy"] =
               "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' http: https: ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+          } else if (ext === ".svg") {
+            headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'";
+          }
+          if (req.headers["if-none-match"] === etag) {
+            res.writeHead(304, headers);
+            res.end();
+            return;
           }
           if (req.method === "HEAD") {
             res.writeHead(200, headers);
@@ -534,11 +649,14 @@ export async function createGatewayServer(dataDir?: string) {
 
       if (req.method === "POST" && pathname === "/api/auth/register") {
         const b = await readJsonBody<{ email: string; password: string; displayName?: string; deviceName?: string }>(req);
-        const session = await authManager.register(b, clientIp);
+        const { evictedTokenHashes, ...session } = await authManager.register(b, clientIp);
+        if (evictedTokenHashes.length > 0) {
+          disconnectWebSocketsByHashes(new Set(evictedTokenHashes), "Session limit evicted");
+        }
         await syncStore.appendAudit(session.user.id, {
           actorEmail: session.user.email,
           action: "auth.register",
-          target: b.deviceName || "desktop",
+          target: typeof b.deviceName === "string" ? b.deviceName : "desktop",
         });
         sendJson(res, 200, session, origin);
         return;
@@ -546,11 +664,14 @@ export async function createGatewayServer(dataDir?: string) {
 
       if (req.method === "POST" && pathname === "/api/auth/login") {
         const b = await readJsonBody<{ email: string; password: string; deviceName?: string }>(req);
-        const session = await authManager.login(b, clientIp);
+        const { evictedTokenHashes, ...session } = await authManager.login(b, clientIp);
+        if (evictedTokenHashes.length > 0) {
+          disconnectWebSocketsByHashes(new Set(evictedTokenHashes), "Session limit evicted");
+        }
         await syncStore.appendAudit(session.user.id, {
           actorEmail: session.user.email,
           action: "auth.login",
-          target: b.deviceName || "desktop",
+          target: typeof b.deviceName === "string" ? b.deviceName : "desktop",
         });
         sendJson(res, 200, session, origin);
         return;
@@ -583,6 +704,9 @@ export async function createGatewayServer(dataDir?: string) {
           });
           await authManager.logout(authCtx.token);
           disconnectWebSocketsByHashes(new Set([revokedHash]), "Logged out");
+          if (!authManager.hasActiveSessionsForUser(authCtx.user.id)) {
+            await teardownScopeResources(authCtx.user.id);
+          }
         }
         sendJson(res, 200, { ok: true }, origin);
         return;
@@ -654,6 +778,7 @@ export async function createGatewayServer(dataDir?: string) {
       }
 
       if (req.method === "POST" && pathname === "/api/sessions/ssh") {
+        checkRouteRateLimit(`ssh:${scopeKey}:${clientIp}`, 60);
         const body = await readJsonBody<SshConnectRequest>(req);
         if (!body || typeof body.sessionId !== "string" || !body.sessionId.trim() || !body.host?.address) {
           throw new HttpError(400, "Укажите sessionId и адрес хоста");
@@ -851,7 +976,6 @@ export async function createGatewayServer(dataDir?: string) {
             throw new HttpError(429, `Превышен лимит активных туннелей на пользователя (${MAX_TUNNELS_PER_SCOPE})`);
           }
         }
-        const hadPrev = tunnelOwners.has(b.rule.id);
         tunnelOwners.set(b.rule.id, scopeKey);
         try {
           const started = await tunnelManager.start(b.rule, safeHost);
@@ -864,7 +988,9 @@ export async function createGatewayServer(dataDir?: string) {
             .catch(() => {});
           sendJson(res, 200, started, origin);
         } catch (err) {
-          if (!hadPrev) tunnelOwners.delete(b.rule.id);
+          if (!tunnelManager.list().some((t) => t.ruleId === b.rule.id)) {
+            tunnelOwners.delete(b.rule.id);
+          }
           throw err;
         }
         return;
@@ -892,6 +1018,7 @@ export async function createGatewayServer(dataDir?: string) {
         return;
       }
       if (req.method === "POST" && pathname === "/api/keys/copy-id") {
+        checkRouteRateLimit(`copy-id:${scopeKey}:${clientIp}`, 20);
         const b = await readJsonBody<{ host: SshConnectRequest["host"]; publicKey: string }>(req);
         if (!b?.host?.address || typeof b?.publicKey !== "string") {
           throw new HttpError(400, "Укажите host и publicKey");
@@ -919,8 +1046,13 @@ export async function createGatewayServer(dataDir?: string) {
         const cfgPath = path.join(os.homedir(), ".ssh", "config");
         let raw = "";
         try {
+          const st = await fs.stat(cfgPath);
+          if (!st.isFile() || st.size > MAX_SSH_CONFIG_BYTES) {
+            throw new HttpError(400, "Файл ~/.ssh/config не является обычным файлом или превышает 2 МБ");
+          }
           raw = await fs.readFile(cfgPath, "utf8");
-        } catch {
+        } catch (err) {
+          if (err instanceof HttpError) throw err;
           raw = "";
         }
         sendJson(res, 200, { raw, path: cfgPath }, origin);
@@ -928,6 +1060,7 @@ export async function createGatewayServer(dataDir?: string) {
       }
 
       if (req.method === "POST" && pathname === "/api/multiexec") {
+        checkRouteRateLimit(`multiexec:${scopeKey}:${clientIp}`, 20);
         const b = await readJsonBody<{
           targets: Array<{ hostId: string; label: string; host: SshConnectRequest["host"] }>;
           command: string;
@@ -971,10 +1104,17 @@ export async function createGatewayServer(dataDir?: string) {
       }
       if (req.method === "PUT" && pathname === "/api/vault") {
         const body = await readJsonBody<StoredVaultPayload>(req, 10 * 1024 * 1024);
-        if (!body || typeof body.saltB64 !== "string" || !body.blob || typeof body.blob !== "object") {
+        const validBlob = body?.blob ? EncryptedBlobSchema.safeParse(body.blob) : null;
+        if (
+          !body ||
+          typeof body.saltB64 !== "string" ||
+          body.saltB64.length < 4 ||
+          body.saltB64.length > 256 ||
+          !validBlob?.success
+        ) {
           throw new HttpError(400, "Некорректный формат зашифрованного сейфа");
         }
-        await syncStore.saveVault(body, scopeKey);
+        await syncStore.saveVault({ ...body, blob: validBlob.data }, scopeKey);
         sendJson(res, 200, { ok: true }, origin);
         return;
       }
@@ -1012,6 +1152,7 @@ export async function createGatewayServer(dataDir?: string) {
       }
 
       if (req.method === "POST" && pathname === "/api/multiplayer/rooms") {
+        checkRouteRateLimit(`mp-room:${scopeKey}:${clientIp}`, 30);
         const b = await readJsonBody<{ sessionId: string; mode: "read-only" | "read-write" }>(req);
         if (!b?.sessionId || (b.mode !== "read-only" && b.mode !== "read-write")) {
           throw new HttpError(400, "Укажите sessionId и корректный mode (read-only | read-write)");
@@ -1075,6 +1216,7 @@ export async function createGatewayServer(dataDir?: string) {
 
       sendJson(res, 404, { error: "Not found" }, origin);
     } catch (err) {
+      if (res.headersSent || res.writableEnded) return;
       if (err instanceof HttpError) {
         sendJson(res, err.status, { error: err.message }, origin);
         return;
@@ -1105,6 +1247,10 @@ export async function createGatewayServer(dataDir?: string) {
     path: "/ws",
     maxPayload: 2 * 1024 * 1024,
     verifyClient: (info, done) => {
+      if (wss.clients.size >= MAX_WS_CLIENTS) {
+        done(false, 503, "Too Many Connections");
+        return;
+      }
       const wsHost = typeof info.req.headers.host === "string" ? info.req.headers.host : undefined;
       if (!isAllowedOrigin(info.origin, wsHost)) {
         done(false, 403, "Forbidden Origin");
@@ -1133,6 +1279,21 @@ export async function createGatewayServer(dataDir?: string) {
   wss.on("connection", (ws) => {
     setClientScope(ws, requireAuth ? "__unauthenticated__" : "local");
     wsAlive.set(ws, true);
+    let authDeadline: ReturnType<typeof setTimeout> | undefined;
+    const clearAuthDeadline = () => {
+      if (authDeadline) {
+        clearTimeout(authDeadline);
+        authDeadline = undefined;
+      }
+    };
+    if (requireAuth) {
+      authDeadline = setTimeout(() => {
+        if ((clients.get(ws) ?? "__unauthenticated__") === "__unauthenticated__" && ws.readyState === WebSocket.OPEN) {
+          ws.close(4008, "Authentication timeout");
+        }
+      }, WS_AUTH_DEADLINE_MS);
+      authDeadline.unref?.();
+    }
 
     ws.on("pong", () => {
       wsAlive.set(ws, true);
@@ -1153,7 +1314,11 @@ export async function createGatewayServer(dataDir?: string) {
           | { type: "multiplayer-stdin"; roomId: string; data: string }
         >(String(raw));
 
+        if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
         if (msg.type === "auth") {
+          if (msg.token !== null && msg.token !== undefined && typeof msg.token !== "string") {
+            return;
+          }
           if (!msg.token) {
             wsTokenHashes.delete(ws);
             for (const [rid, subs] of roomSubscribers.entries()) {
@@ -1187,6 +1352,7 @@ export async function createGatewayServer(dataDir?: string) {
             }
             return;
           }
+          clearAuthDeadline();
           wsAuthFailures.set(ws, 0);
           setClientScope(ws, verified.user.id);
           wsTokenHashes.set(ws, sha256Hex(verified.token));
@@ -1194,6 +1360,7 @@ export async function createGatewayServer(dataDir?: string) {
             ws.send(JSON.stringify({ type: "auth-ok" }));
           }
         } else if (msg.type === "stdin") {
+          if (typeof msg.sessionId !== "string" || typeof msg.data !== "string") return;
           const wsScope = clients.get(ws) ?? "__unauthenticated__";
           if (requireAuth && wsScope === "__unauthenticated__") return;
           const entry = sessionOwners.get(msg.sessionId);
@@ -1202,12 +1369,22 @@ export async function createGatewayServer(dataDir?: string) {
             localManager.write(msg.sessionId, msg.data);
           }
         } else if (msg.type === "resize") {
+          if (
+            typeof msg.sessionId !== "string" ||
+            typeof msg.cols !== "number" ||
+            typeof msg.rows !== "number" ||
+            !Number.isFinite(msg.cols) ||
+            !Number.isFinite(msg.rows)
+          ) {
+            return;
+          }
           const wsScope = clients.get(ws) ?? "__unauthenticated__";
           if (requireAuth && wsScope === "__unauthenticated__") return;
           const entry = sessionOwners.get(msg.sessionId);
           if (!entry || entry.scope !== wsScope) return;
           sshManager.resize(msg.sessionId, msg.cols, msg.rows);
         } else if (msg.type === "multiplayer-join") {
+          if (typeof msg.roomId !== "string" || !msg.roomId) return;
           const wsScope = clients.get(ws) ?? "__unauthenticated__";
           if (requireAuth && wsScope === "__unauthenticated__") return;
           const room = syncStore.getRoom(msg.roomId);
@@ -1246,6 +1423,7 @@ export async function createGatewayServer(dataDir?: string) {
             if (subs.size === 0) roomSubscribers.delete(msg.roomId);
           }
         } else if (msg.type === "multiplayer-stdin") {
+          if (typeof msg.roomId !== "string" || typeof msg.data !== "string") return;
           const wsScope = clients.get(ws) ?? "__unauthenticated__";
           if (requireAuth && wsScope === "__unauthenticated__") return;
           const subs = roomSubscribers.get(msg.roomId);
@@ -1263,6 +1441,7 @@ export async function createGatewayServer(dataDir?: string) {
     });
 
     ws.on("close", () => {
+      clearAuthDeadline();
       deleteClientScope(ws);
       wsTokenHashes.delete(ws);
       wsAlive.delete(ws);
@@ -1395,12 +1574,23 @@ async function resolveVoxAi(
   },
   disableHostLocal = false
 ): Promise<{ command: string; explanation: string; risk: "safe" | "modifies" | "destructive" }> {
+  if (params.prompt.length > 16_000) {
+    throw new HttpError(400, "Запрос VoxAI превышает допустимый лимит (16 000 символов)");
+  }
   const sys = `You are VoxAI inside Terminvox SSH. Convert the user's request into a single exact shell command for ${params.osHint || "Linux"}. Reply strictly as JSON: {"command":"...","explanation":"...","risk":"safe|modifies|destructive"}.`;
   const cleanTail = typeof params.terminalTail === "string" ? params.terminalTail.trim().slice(-4000) : "";
   const userPrompt = cleanTail
     ? `Request: ${params.prompt}\n\nRecent terminal output:\n\`\`\`\n${cleanTail}\n\`\`\``
     : `Request: ${params.prompt}`;
   const timeoutSignal = AbortSignal.timeout(15_000);
+
+  const mapFetchError = (err: unknown, label: string): HttpError => {
+    if (err instanceof HttpError) return err;
+    if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+      return new HttpError(504, `VoxAI (${label}) превысил таймаут ответа`);
+    }
+    return new HttpError(502, `VoxAI (${label}) недоступен: ${err instanceof Error ? err.message : String(err)}`);
+  };
 
   if (params.provider === "ollama") {
     const base = normalizeVoxAiEndpoint(
@@ -1425,7 +1615,8 @@ async function resolveVoxAi(
           throw new HttpError(502, `VoxAI (Ollama) вернул HTTP ${res.status}`);
         }
       } else {
-        const json = (await res.json()) as { response?: string };
+        const rawText = await readBoundedText(res, MAX_AI_RESPONSE_BYTES);
+        const json = parseSafeJson<{ response?: string }>(rawText, undefined, MAX_AI_RESPONSE_BYTES);
         const parsed = json.response ? parseSafeAiJson(json.response) : null;
         if (parsed) return parsed;
         if (params.endpoint) {
@@ -1433,31 +1624,37 @@ async function resolveVoxAi(
         }
       }
     } catch (err) {
-      if (err instanceof HttpError || params.endpoint) throw err;
+      if (err instanceof HttpError || params.endpoint) throw mapFetchError(err, "Ollama");
     }
   }
 
   if (params.provider === "gemini" && params.apiKey) {
     const model = encodeURIComponent(params.model || "gemini-2.5-flash");
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": params.apiKey,
-      },
-      redirect: "error",
-      signal: timeoutSignal,
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: `${sys}\n${userPrompt}` }] }],
-        generationConfig: { responseMimeType: "application/json" },
-      }),
-    });
+    let res: Response;
+    try {
+      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": params.apiKey,
+        },
+        redirect: "error",
+        signal: timeoutSignal,
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: `${sys}\n${userPrompt}` }] }],
+          generationConfig: { responseMimeType: "application/json" },
+        }),
+      });
+    } catch (err) {
+      throw mapFetchError(err, "Gemini");
+    }
     if (!res.ok) {
       throw new HttpError(502, `VoxAI (Gemini) вернул HTTP ${res.status}`);
     }
-    const data = (await res.json()) as {
+    const rawText = await readBoundedText(res, MAX_AI_RESPONSE_BYTES);
+    const data = parseSafeJson<{
       candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
+    }>(rawText, undefined, MAX_AI_RESPONSE_BYTES);
     const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
     const parsed = text ? parseSafeAiJson(text) : null;
     if (parsed) return parsed;
@@ -1469,27 +1666,37 @@ async function resolveVoxAi(
       await assertValidEndpointUrl(params.endpoint || "https://api.openai.com/v1", disableHostLocal),
       ["/chat/completions"]
     );
-    const res = await fetch(`${base}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${params.apiKey}`,
-      },
-      redirect: "error",
-      signal: timeoutSignal,
-      body: JSON.stringify({
-        model: params.model || "gpt-4o-mini",
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: sys },
-          { role: "user", content: userPrompt },
-        ],
-      }),
-    });
+    let res: Response;
+    try {
+      res = await fetch(`${base}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${params.apiKey}`,
+        },
+        redirect: "error",
+        signal: timeoutSignal,
+        body: JSON.stringify({
+          model: params.model || "gpt-4o-mini",
+          response_format: { type: "json_object" },
+          messages: [
+            { role: "system", content: sys },
+            { role: "user", content: userPrompt },
+          ],
+        }),
+      });
+    } catch (err) {
+      throw mapFetchError(err, "OpenAI");
+    }
     if (!res.ok) {
       throw new HttpError(502, `VoxAI (OpenAI) вернул HTTP ${res.status}`);
     }
-    const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+    const rawText = await readBoundedText(res, MAX_AI_RESPONSE_BYTES);
+    const data = parseSafeJson<{ choices?: Array<{ message?: { content?: string } }> }>(
+      rawText,
+      undefined,
+      MAX_AI_RESPONSE_BYTES
+    );
     const text = data.choices?.[0]?.message?.content;
     const parsed = text ? parseSafeAiJson(text) : null;
     if (parsed) return parsed;
@@ -1651,7 +1858,12 @@ if (isMain) {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[terminvox-gateway] received ${sig}, shutting down cleanly...`);
-    void gw.closeAll().finally(() => process.exit(0));
+    const forceTimer = setTimeout(() => process.exit(1), 5000);
+    forceTimer.unref?.();
+    void gw.closeAll().finally(() => {
+      clearTimeout(forceTimer);
+      process.exit(0);
+    });
   };
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
