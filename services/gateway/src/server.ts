@@ -6,6 +6,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
@@ -946,6 +947,49 @@ export async function createGatewayServer(dataDir?: string) {
         assertSessionAccess(b.srcSessionId, scopeKey, true);
         assertSessionAccess(b.dstSessionId, scopeKey, true);
         sendJson(res, 200, await sftpManager.transferRemoteToRemote(b.srcSessionId, b.srcPath, b.dstSessionId, b.dstPath), origin);
+        return;
+      }
+      if (req.method === "GET" && pathname === "/api/sftp/download-stream") {
+        const sessionId = url.searchParams.get("sessionId") || "";
+        const remotePath = url.searchParams.get("path") || "";
+        assertSessionAccess(sessionId, scopeKey, true);
+        const { fileName, size, stream } = await sftpManager.openRemoteReadStream(sessionId, remotePath);
+        const safeFileName = fileName.replace(/[\r\n"\\]/g, "_");
+        const onClientClose = () => {
+          if (!res.writableEnded) {
+            stream.destroy();
+          }
+        };
+        req.once("close", onClientClose);
+        res.writeHead(200, {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(size),
+          "Content-Disposition": `attachment; filename="${safeFileName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+          "Cache-Control": "no-store",
+          ...securityHeaders(req, origin, reqHost, true),
+        });
+        try {
+          await pipeline(stream, res);
+        } catch {
+          if (!res.writableEnded) res.destroy();
+        } finally {
+          req.off("close", onClientClose);
+        }
+        return;
+      }
+      if (req.method === "POST" && pathname === "/api/sftp/upload-stream") {
+        const sessionId = url.searchParams.get("sessionId") || "";
+        const remotePath = url.searchParams.get("path") || "";
+        assertSessionAccess(sessionId, scopeKey, true);
+        const maxStreamBytes = 512 * 1024 * 1024;
+        const rawLen = Number.parseInt(String(req.headers["content-length"] ?? ""), 10);
+        if (Number.isFinite(rawLen) && rawLen > maxStreamBytes) {
+          req.resume();
+          throw new HttpError(413, `Upload exceeds ${maxStreamBytes} bytes`);
+        }
+        const expectedSize = Number.isFinite(rawLen) && rawLen >= 0 ? rawLen : undefined;
+        const result = await sftpManager.writeRemoteStream(sessionId, remotePath, req, expectedSize);
+        sendJson(res, 200, { ok: true, bytes: result.bytes }, origin);
         return;
       }
       if (req.method === "POST" && pathname === "/api/local-fs/list") {

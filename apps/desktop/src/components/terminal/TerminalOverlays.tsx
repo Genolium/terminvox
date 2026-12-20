@@ -1,9 +1,15 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Button, Checkbox, Dialog, Glass, Input, Modal, Progress, Select } from "glisse";
 import { X } from "lucide-react";
-import type { SshKeyRecord } from "@terminvox/core";
+import {
+  extractSnippetParams,
+  renderSnippet,
+  type HostConfig,
+  type SnippetRecord,
+  type SshKeyRecord,
+} from "@terminvox/core";
 import type { VoxPulseMetrics } from "@terminvox/transport";
-import type { LiveSession } from "../../store/useTerminvoxStore";
+import { useTerminvoxStore, type LiveSession } from "../../store/useTerminvoxStore";
 import type { AiSuggestionResult, SearchMatchState } from "./xtermHelpers";
 
 export function TerminalSearchBar({
@@ -383,6 +389,8 @@ export function InteractiveAuthOverlay({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const st = useTerminvoxStore.getState();
+      if (st.paletteOpen || st.settingsOpen || st.shortcutsOpen || st.hostModalOpen) return;
       if (e.key === "Escape") {
         e.preventDefault();
         onCancel();
@@ -626,5 +634,205 @@ export function ShareSessionModal({
         )}
       </div>
     </Modal>
+  );
+}
+
+export function InlineSnippetPicker({
+  snippets,
+  hostContext,
+  onInsert,
+  onClose,
+}: {
+  snippets: SnippetRecord[];
+  hostContext?: Partial<HostConfig> & { effectiveUsername?: string };
+  onInsert: (rendered: string, executeNow: boolean) => void;
+  onClose: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [selectedIdx, setSelectedIdx] = useState(0);
+  const [paramValues, setParamValues] = useState<Record<string, string>>({});
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return snippets
+      .filter((s) => !s.deleted)
+      .filter(
+        (s) =>
+          !q ||
+          s.name.toLowerCase().includes(q) ||
+          s.script.toLowerCase().includes(q) ||
+          s.tags.some((t) => t.toLowerCase().includes(q))
+      )
+      .slice(0, 12);
+  }, [snippets, query]);
+
+  const activeSnippet = filtered[Math.min(selectedIdx, Math.max(0, filtered.length - 1))] ?? null;
+  const params = useMemo(
+    () => (activeSnippet ? extractSnippetParams(activeSnippet.script) : []),
+    [activeSnippet]
+  );
+
+  useEffect(() => {
+    setParamValues({});
+  }, [activeSnippet?.id]);
+
+  const preview = useMemo(() => {
+    if (!activeSnippet) return "";
+    return renderSnippet(activeSnippet.script, paramValues, hostContext);
+  }, [activeSnippet, paramValues, hostContext]);
+
+  return (
+    <div
+      role="dialog"
+      aria-label="Быстрая вставка сниппета"
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          onClose();
+        } else if (e.key === "ArrowDown" && filtered.length > 0 && !(e.target instanceof HTMLInputElement && e.target.dataset.paramField)) {
+          e.preventDefault();
+          setSelectedIdx((i) => (i + 1) % filtered.length);
+        } else if (e.key === "ArrowUp" && filtered.length > 0 && !(e.target instanceof HTMLInputElement && e.target.dataset.paramField)) {
+          e.preventDefault();
+          setSelectedIdx((i) => (i - 1 + filtered.length) % filtered.length);
+        } else if (e.key === "Enter" && activeSnippet && !e.shiftKey) {
+          e.preventDefault();
+          onInsert(preview, e.ctrlKey || e.metaKey);
+        }
+      }}
+      style={{
+        position: "absolute",
+        top: 52,
+        left: 16,
+        right: 16,
+        maxWidth: 620,
+        zIndex: 26,
+      }}
+    >
+      <Glass
+        variant="regular"
+        style={{
+          borderRadius: 14,
+          padding: 12,
+          display: "flex",
+          flexDirection: "column",
+          gap: 10,
+          boxShadow: "0 14px 36px rgba(0, 0, 0, 0.4)",
+        }}
+      >
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <div style={{ flex: 1 }}>
+            <Input
+              aria-label="Поиск сниппетов"
+              size="sm"
+              autoFocus
+              value={query}
+              onValueChange={(v) => {
+                setQuery(v);
+                setSelectedIdx(0);
+              }}
+              placeholder="Найти сниппет по имени, тегу или команде (↑↓ выбор, Enter вставка)..."
+            />
+          </div>
+          <Button size="sm" aria-label="Закрыть сниппеты" onClick={onClose}>
+            Закрыть
+          </Button>
+        </div>
+
+        {filtered.length === 0 ? (
+          <div style={{ fontSize: 12.5, color: "var(--tvx-muted)", padding: "8px 4px" }}>
+            Сниппеты не найдены. Создайте шаблоны в разделе «Сниппеты».
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 170, overflowY: "auto" }}>
+            {filtered.map((snip, idx) => {
+              const selected = snip.id === activeSnippet?.id;
+              return (
+                <button
+                  key={snip.id}
+                  type="button"
+                  onClick={() => setSelectedIdx(idx)}
+                  style={{
+                    textAlign: "left",
+                    border: selected ? "1px solid var(--tvx-accent-border)" : "1px solid transparent",
+                    background: selected ? "var(--tvx-accent-soft)" : "var(--tvx-subtle)",
+                    borderRadius: 8,
+                    padding: "6px 10px",
+                    cursor: "pointer",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 8,
+                    color: "var(--tvx-text)",
+                  }}
+                >
+                  <span style={{ fontWeight: 600, fontSize: 12.5, whiteSpace: "nowrap" }}>{snip.name}</span>
+                  <span
+                    style={{
+                      fontFamily: "var(--tvx-mono)",
+                      fontSize: 11,
+                      color: "var(--tvx-muted)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {snip.script}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {activeSnippet && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, borderTop: "1px solid var(--tvx-border)", paddingTop: 8 }}>
+            {params.length > 0 && (
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 8 }}>
+                {params.map((p) => (
+                  <label key={p.name} style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5, color: "var(--tvx-muted)" }}>
+                    <span>{p.name}</span>
+                    <Input
+                      data-param-field="1"
+                      aria-label={`Параметр ${p.name}`}
+                      size="sm"
+                      value={paramValues[p.name] ?? p.defaultValue}
+                      onValueChange={(v) => setParamValues((prev) => ({ ...prev, [p.name]: v }))}
+                      placeholder={p.defaultValue || "значение"}
+                    />
+                  </label>
+                ))}
+              </div>
+            )}
+            <pre
+              style={{
+                margin: 0,
+                padding: "8px 10px",
+                borderRadius: 8,
+                background: "var(--tvx-bg)",
+                border: "1px solid var(--tvx-border)",
+                fontFamily: "var(--tvx-mono)",
+                fontSize: 12,
+                color: "var(--tvx-emerald)",
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-all",
+                maxHeight: 110,
+                overflowY: "auto",
+              }}
+            >
+              {preview}
+            </pre>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <Button size="sm" onClick={() => onInsert(preview, false)}>
+                Вставить в строку
+              </Button>
+              <Button size="sm" variant="filled" onClick={() => onInsert(preview, true)}>
+                Выполнить
+              </Button>
+            </div>
+          </div>
+        )}
+      </Glass>
+    </div>
   );
 }

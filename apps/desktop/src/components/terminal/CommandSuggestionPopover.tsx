@@ -22,7 +22,8 @@ export function CommandSuggestionPopover({
   onClearHistory: () => void;
   onDismiss: () => void;
 }) {
-  if (suggestions.length === 0) return null;
+  const isEmptyHistory = historyOpen && typedLine.trim().length === 0 && suggestions.length === 0;
+  if (suggestions.length === 0 && !isEmptyHistory) return null;
 
   return (
     <div
@@ -111,7 +112,11 @@ export function CommandSuggestionPopover({
         </div>
       </div>
 
-      {suggestions.map((item, idx) => {
+      {isEmptyHistory ? (
+        <div style={{ padding: "8px 6px", fontSize: 12, color: "var(--tvx-muted)" }}>
+          История команд пуста — выполненные команды появятся здесь автоматически.
+        </div>
+      ) : suggestions.map((item, idx) => {
         const active = idx === Math.min(selectedIdx, suggestions.length - 1);
         return (
           <div

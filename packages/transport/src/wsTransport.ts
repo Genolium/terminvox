@@ -796,6 +796,132 @@ export class WsBridgeTransport implements TerminvoxBackend {
     return this.request("/api/sftp/download-local", "POST", { sessionId, remotePath, localPath }, HTTP_LONG_TIMEOUT_MS);
   }
 
+  async sftpDownloadBlob(sessionId: string, remotePath: string): Promise<Blob> {
+    if (this.disposed) throw new Error("Transport disposed");
+    if (isMixedContentUrl(this.baseUrl)) {
+      const err = new Error(
+        "Блокировка Mixed Content: со страницы HTTPS браузер запрещает запросы к HTTP-шлюзу."
+      ) as Error & { code?: string };
+      err.code = "MIXED_CONTENT";
+      throw err;
+    }
+    const headers: Record<string, string> = {};
+    if (this.authToken) headers["Authorization"] = `Bearer ${this.authToken}`;
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    if (ctrl) this.activeControllers.add(ctrl);
+    let timedOut = false;
+    const timeoutMs = 300_000;
+    const timer = ctrl
+      ? setTimeout(() => {
+          timedOut = true;
+          try {
+            ctrl.abort();
+          } catch {
+            // Ignore
+          }
+        }, timeoutMs)
+      : null;
+    (timer as { unref?: () => void } | null)?.unref?.();
+    const qs = `sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(remotePath)}`;
+    try {
+      const res = await fetch(`${this.baseUrl}/api/sftp/download-stream?${qs}`, {
+        method: "GET",
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        signal: ctrl?.signal,
+      });
+      if (!res.ok) {
+        let msg = `HTTP ${res.status}${res.statusText ? `: ${res.statusText}` : ""}`;
+        try {
+          const parsed = parseSafeJson<{ error?: string }>(await res.text());
+          if (parsed && typeof parsed.error === "string" && parsed.error) msg = parsed.error;
+        } catch {
+          // Ignore non-JSON error
+        }
+        const err = new Error(msg) as Error & { status?: number };
+        err.status = res.status;
+        throw err;
+      }
+      return await res.blob();
+    } catch (err) {
+      if (timedOut) {
+        const timeoutErr = new Error(`Gateway download timed out after ${timeoutMs}ms`) as Error & { code?: string };
+        timeoutErr.code = "ETIMEDOUT";
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (ctrl) this.activeControllers.delete(ctrl);
+    }
+  }
+
+  async sftpUploadBlob(
+    sessionId: string,
+    remotePath: string,
+    data: Blob | ArrayBuffer | Uint8Array
+  ): Promise<{ bytes: number }> {
+    if (this.disposed) throw new Error("Transport disposed");
+    if (isMixedContentUrl(this.baseUrl)) {
+      const err = new Error(
+        "Блокировка Mixed Content: со страницы HTTPS браузер запрещает запросы к HTTP-шлюзу."
+      ) as Error & { code?: string };
+      err.code = "MIXED_CONTENT";
+      throw err;
+    }
+    const headers: Record<string, string> = { "Content-Type": "application/octet-stream" };
+    if (this.authToken) headers["Authorization"] = `Bearer ${this.authToken}`;
+    const body = data instanceof Uint8Array ? new Blob([new Uint8Array(data)]) : data;
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    if (ctrl) this.activeControllers.add(ctrl);
+    let timedOut = false;
+    const timeoutMs = 300_000;
+    const timer = ctrl
+      ? setTimeout(() => {
+          timedOut = true;
+          try {
+            ctrl.abort();
+          } catch {
+            // Ignore
+          }
+        }, timeoutMs)
+      : null;
+    (timer as { unref?: () => void } | null)?.unref?.();
+    const qs = `sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(remotePath)}`;
+    try {
+      const res = await fetch(`${this.baseUrl}/api/sftp/upload-stream?${qs}`, {
+        method: "POST",
+        headers,
+        body,
+        signal: ctrl?.signal,
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        let msg = `HTTP ${res.status}${res.statusText ? `: ${res.statusText}` : ""}`;
+        try {
+          const parsed = parseSafeJson<{ error?: string }>(text);
+          if (parsed && typeof parsed.error === "string" && parsed.error) msg = parsed.error;
+        } catch {
+          // Ignore non-JSON error
+        }
+        const err = new Error(msg) as Error & { status?: number };
+        err.status = res.status;
+        throw err;
+      }
+      const parsed = text ? parseSafeJson<{ bytes?: number }>(text) : {};
+      return { bytes: typeof parsed.bytes === "number" ? parsed.bytes : 0 };
+    } catch (err) {
+      if (timedOut) {
+        const timeoutErr = new Error(`Gateway upload timed out after ${timeoutMs}ms`) as Error & { code?: string };
+        timeoutErr.code = "ETIMEDOUT";
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (ctrl) this.activeControllers.delete(ctrl);
+    }
+  }
+
   sftpTransferRemoteToRemote(
     srcSessionId: string,
     srcPath: string,

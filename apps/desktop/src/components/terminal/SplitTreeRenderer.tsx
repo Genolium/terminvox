@@ -1,12 +1,9 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { useTerminvoxStore, type SplitNode } from "../../store/useTerminvoxStore";
 
-function findLeafByPaneId(
-  node: SplitNode,
-  paneId: string
-): Extract<SplitNode, { kind: "leaf" }> | null {
-  if (node.kind === "leaf") return node.paneId === paneId ? node : null;
-  return findLeafByPaneId(node.first, paneId) ?? findLeafByPaneId(node.second, paneId);
+function subtreeContainsPane(node: SplitNode, paneId: string): boolean {
+  if (node.kind === "leaf") return node.paneId === paneId;
+  return subtreeContainsPane(node.first, paneId) || subtreeContainsPane(node.second, paneId);
 }
 
 function SplitDivider({
@@ -140,25 +137,9 @@ export function SplitTreeRenderer({
 }) {
   const updateSplitRatio = useTerminvoxStore((s) => s.updateSplitRatio);
 
-  if (zoomedPaneId) {
-    const zoomedLeaf = findLeafByPaneId(node, zoomedPaneId);
-    if (zoomedLeaf) {
-      return (
-        <>
-          {renderPane({
-            tabId,
-            paneId: zoomedLeaf.paneId,
-            activePaneId,
-            sessionId: zoomedLeaf.sessionId,
-            isVisible,
-            isZoomed: true,
-          })}
-        </>
-      );
-    }
-  }
-
   if (node.kind === "leaf") {
+    const isLeafZoomed = zoomedPaneId === node.paneId;
+    const isLeafVisible = isVisible && (!zoomedPaneId || isLeafZoomed);
     return (
       <>
         {renderPane({
@@ -166,14 +147,19 @@ export function SplitTreeRenderer({
           paneId: node.paneId,
           activePaneId,
           sessionId: node.sessionId,
-          isVisible,
-          isZoomed: false,
+          isVisible: isLeafVisible,
+          isZoomed: isLeafZoomed,
         })}
       </>
     );
   }
 
   const isVertical = node.direction === "vertical";
+  const firstHasZoom = Boolean(zoomedPaneId && subtreeContainsPane(node.first, zoomedPaneId));
+  const secondHasZoom = Boolean(zoomedPaneId && subtreeContainsPane(node.second, zoomedPaneId));
+  const hideFirst = Boolean(zoomedPaneId && !firstHasZoom);
+  const hideSecond = Boolean(zoomedPaneId && !secondHasZoom);
+  const hideDivider = hideFirst || hideSecond;
 
   return (
     <div
@@ -186,28 +172,44 @@ export function SplitTreeRenderer({
         height: "100%",
       }}
     >
-      <div style={{ flex: node.ratio, display: "flex", minWidth: 0, minHeight: 0 }}>
+      <div
+        style={{
+          flex: firstHasZoom ? 1 : node.ratio,
+          display: hideFirst ? "none" : "flex",
+          minWidth: 0,
+          minHeight: 0,
+        }}
+      >
         <SplitTreeRenderer
           tabId={tabId}
           activePaneId={activePaneId}
           node={node.first}
-          isVisible={isVisible}
-          zoomedPaneId={null}
+          isVisible={isVisible && !hideFirst}
+          zoomedPaneId={zoomedPaneId}
           renderPane={renderPane}
         />
       </div>
-      <SplitDivider
-        isVertical={isVertical}
-        ratio={node.ratio}
-        onRatioChange={(r) => updateSplitRatio(tabId, node.id, r)}
-      />
-      <div style={{ flex: 1 - node.ratio, display: "flex", minWidth: 0, minHeight: 0 }}>
+      {!hideDivider && (
+        <SplitDivider
+          isVertical={isVertical}
+          ratio={node.ratio}
+          onRatioChange={(r) => updateSplitRatio(tabId, node.id, r)}
+        />
+      )}
+      <div
+        style={{
+          flex: secondHasZoom ? 1 : 1 - node.ratio,
+          display: hideSecond ? "none" : "flex",
+          minWidth: 0,
+          minHeight: 0,
+        }}
+      >
         <SplitTreeRenderer
           tabId={tabId}
           activePaneId={activePaneId}
           node={node.second}
-          isVisible={isVisible}
-          zoomedPaneId={null}
+          isVisible={isVisible && !hideSecond}
+          zoomedPaneId={zoomedPaneId}
           renderPane={renderPane}
         />
       </div>

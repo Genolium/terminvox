@@ -1607,4 +1607,58 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
       else process.env.TERMINVOX_PROXY_IP_HEADER = prevProxyHeader;
     }
   });
+
+  it("Sprint 4: streams binary SFTP uploads and downloads with safe headers and directory rejection", async () => {
+    const transport = new WsBridgeTransport(`http://127.0.0.1:${gatewayPort}`);
+    await transport.openSsh({
+      sessionId: "sftp-stream-1",
+      host: {
+        address: "127.0.0.1",
+        port: sshPort,
+        username: "deploy",
+        privateKeyPem: clientKeys.privateKeyPem,
+        trustOnFirstUse: true,
+      },
+    });
+    try {
+      const payload = Buffer.alloc(65536);
+      for (let i = 0; i < payload.length; i += 1) {
+        payload[i] = (i * 31 + 7) & 0xff;
+      }
+
+      const upRes = await transport.sftpUploadBlob("sftp-stream-1", "/stream-test.bin", payload);
+      expect(upRes.bytes).toBe(payload.length);
+
+      const dlBlob = await transport.sftpDownloadBlob("sftp-stream-1", "/stream-test.bin");
+      const dlBuf = Buffer.from(await dlBlob.arrayBuffer());
+      expect(dlBuf.equals(payload)).toBe(true);
+
+      // Verify response headers directly
+      const rawDl = await fetch(
+        `http://127.0.0.1:${gatewayPort}/api/sftp/download-stream?sessionId=sftp-stream-1&path=${encodeURIComponent("/stream-test.bin")}`
+      );
+      expect(rawDl.status).toBe(200);
+      expect(rawDl.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(rawDl.headers.get("content-disposition")).toContain("attachment;");
+      expect(rawDl.headers.get("content-disposition")).toContain("stream-test.bin");
+      await rawDl.arrayBuffer();
+
+      // Reject downloading a directory
+      const dirDl = await fetch(
+        `http://127.0.0.1:${gatewayPort}/api/sftp/download-stream?sessionId=sftp-stream-1&path=${encodeURIComponent("/")}`
+      );
+      expect(dirDl.status).toBeGreaterThanOrEqual(400);
+
+      // Unknown session -> 404
+      const missingDl = await fetch(
+        `http://127.0.0.1:${gatewayPort}/api/sftp/download-stream?sessionId=missing-sess&path=${encodeURIComponent("/stream-test.bin")}`
+      );
+      expect(missingDl.status).toBe(404);
+
+      await transport.sftpDelete("sftp-stream-1", "/stream-test.bin", false);
+    } finally {
+      await transport.closeSession("sftp-stream-1").catch(() => {});
+      transport.dispose();
+    }
+  });
 });

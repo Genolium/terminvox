@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import {
-  clampRemoteHlc,
+  compactVaultSnapshot,
   decryptPayload,
   deriveMasterKeyAsync,
   encryptPayload,
@@ -10,7 +10,6 @@ import {
   mergeVaultSnapshots,
   parseQuickConnect,
   parseSafeJson,
-  pruneTombstones,
   randomUuid,
   renderSnippet,
   resolveEffectiveHostConfig,
@@ -324,9 +323,13 @@ function emitBufferedChunkToListeners(sessionId: string, chunk: string): void {
 export function extractCwdFromTerminalData(chunk: string): string | null {
   if (!chunk || !chunk.includes("\x1b]")) return null;
   let latest: string | null = null;
-  const osc7 = /\x1b\]7;file:\/\/[^/\x07\x1b]*\/([^\x07\x1b]+)(?:\x07|\x1b\\)/g;
+  const osc7 = /\x1b\]7;file:\/\/[^/\x07\x1b]*\/([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
   for (const m of chunk.matchAll(osc7)) {
-    const raw = m[1];
+    const raw = m[1] ?? "";
+    if (!raw) {
+      latest = "/";
+      continue;
+    }
     try {
       const decoded = decodeURIComponent(raw);
       if (/^[A-Za-z]:/.test(decoded)) {
@@ -338,11 +341,12 @@ export function extractCwdFromTerminalData(chunk: string): string | null {
       latest = raw.startsWith("/") ? raw : `/${raw}`;
     }
   }
-  if (latest) return latest;
+  if (latest) return latest.replace(/[\x00-\x1f\x7f]/g, "") || null;
 
-  const oscTitle = /\x1b\][02];[^:\x07\x1b]+:\s*(~[^\x07\x1b]*|\/[^\x07\x1b]*)(?:\x07|\x1b\\)/g;
+  const oscTitle = /\x1b\][02];[^:\x07\x1b]+:\s*(~[^\x07\x1b]*|\/[^\x07\x1b]*|[A-Za-z]:\\[^\x07\x1b]*)(?:\x07|\x1b\\)/g;
   for (const m of chunk.matchAll(oscTitle)) {
-    if (m[1]?.trim()) latest = m[1].trim();
+    const cleaned = m[1]?.replace(/[\x00-\x1f\x7f]/g, "").trim();
+    if (cleaned) latest = cleaned;
   }
   return latest;
 }
@@ -556,6 +560,7 @@ export interface TerminvoxState {
   openHostInSftp: (hostId: string) => Promise<void>;
   clearSftpInitialHostId: () => void;
   openLocationInSftp: (sessionId: string) => void;
+  openSftpDirInTerminal: (sessionId: string, remotePath: string) => void;
 
   registerAccount: (email: string, password: string, displayName?: string) => Promise<void>;
   loginAccount: (email: string, password: string) => Promise<void>;
@@ -631,6 +636,8 @@ export interface TerminvoxState {
   setActivePane: (paneId: string) => void;
   updateSplitRatio: (tabId: string, splitId: string, ratio: number) => void;
   toggleBroadcast: () => void;
+  setBroadcastSessionIncluded: (sessionId: string, included: boolean) => void;
+  stopBroadcast: () => void;
   sendTerminalInput: (sessionId: string, data: string) => void;
   setSessionTheme: (sessionId: string, themeId: string) => void;
 
@@ -656,6 +663,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
   let persistQueue: Promise<void> = Promise.resolve();
   let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
   let commandPersistTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingCommandHistoryMeta: Record<string, string> = {};
   let healthCheckTimer: ReturnType<typeof setTimeout> | null = null;
   let localChangeSeq = 0;
   let lastSyncedChangeSeq = 0;
@@ -690,27 +698,43 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     eventUnsubscribed = true;
     backend.onEvent((ev: TerminalServerEvent) => {
       if (ev.type === "data") {
-        if (get().lifecycle === "ready") {
+        const st = get();
+        if (st.lifecycle === "ready") {
           appendSessionBuffer(ev.sessionId, ev.data);
         }
         const nextCwd = extractCwdFromTerminalData(ev.data);
-        set((s) => {
-          const cur = s.sessions[ev.sessionId];
-          const ownerTab = s.tabs.find((t) => collectLeafPanes(t.root).some((p) => p.sessionId === ev.sessionId));
-          const shouldMarkUnread =
-            s.lifecycle === "ready" &&
+        const cur = st.sessions[ev.sessionId];
+        const cwdChanged = Boolean(nextCwd && cur && cur.cwd !== nextCwd);
+        let ownerTab: WorkspaceTab | undefined;
+        let shouldMarkUnread = false;
+        if (st.lifecycle === "ready" && (st.section !== "shell" || st.tabs.length > 1)) {
+          ownerTab = st.tabs.find((t) => collectLeafPanes(t.root).some((p) => p.sessionId === ev.sessionId));
+          shouldMarkUnread = Boolean(
             ownerTab &&
-            (s.section !== "shell" || ownerTab.id !== s.activeTabId) &&
-            !s.unreadTabIds.includes(ownerTab.id);
-          const cwdChanged = Boolean(nextCwd && cur && cur.cwd !== nextCwd);
-          if (!cwdChanged && !shouldMarkUnread) return s;
-          return {
-            sessions: cwdChanged && cur
-              ? { ...s.sessions, [ev.sessionId]: { ...cur, cwd: nextCwd as string } }
-              : s.sessions,
-            unreadTabIds: shouldMarkUnread && ownerTab ? [...s.unreadTabIds, ownerTab.id] : s.unreadTabIds,
-          };
-        });
+              (st.section !== "shell" || ownerTab.id !== st.activeTabId) &&
+              !st.unreadTabIds.includes(ownerTab.id)
+          );
+        }
+        if (cwdChanged || shouldMarkUnread) {
+          set((s) => {
+            const liveCur = s.sessions[ev.sessionId];
+            const updateCwd = Boolean(nextCwd && liveCur && liveCur.cwd !== nextCwd);
+            const liveAddUnread = Boolean(
+              shouldMarkUnread &&
+                ownerTab &&
+                (s.section !== "shell" || ownerTab.id !== s.activeTabId) &&
+                !s.unreadTabIds.includes(ownerTab.id)
+            );
+            if (!updateCwd && !liveAddUnread) return s;
+            return {
+              sessions:
+                updateCwd && liveCur
+                  ? { ...s.sessions, [ev.sessionId]: { ...liveCur, cwd: nextCwd as string } }
+                  : s.sessions,
+              unreadTabIds: liveAddUnread && ownerTab ? [...s.unreadTabIds, ownerTab.id] : s.unreadTabIds,
+            };
+          });
+        }
         const subs = dataListeners.get(ev.sessionId);
         if (subs) {
           for (const cb of subs) {
@@ -1095,11 +1119,44 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const sess = get().sessions[sessionId];
       if (!sess) return;
       const source = sess.kind === "local" ? "local" : sess.id;
-      const targetPath = sess.cwd && sess.cwd !== "~" ? sess.cwd : sess.kind === "local" ? "" : ".";
+      let targetPath: string;
+      if (sess.kind === "local") {
+        targetPath = sess.cwd && sess.cwd !== "~" ? sess.cwd : "";
+      } else if (!sess.cwd || sess.cwd === "~") {
+        targetPath = ".";
+      } else if (sess.cwd.startsWith("~/")) {
+        targetPath = `./${sess.cwd.slice(2)}`;
+      } else {
+        targetPath = sess.cwd;
+      }
       set({
         sftpTarget: { source, path: targetPath, nonce: Date.now() },
         section: "sftp",
       });
+    },
+
+    openSftpDirInTerminal: (sessionId, remotePath) => {
+      const st = get();
+      const sess = st.sessions[sessionId];
+      if (!sess) return;
+      const ownerTab = st.tabs.find((t) => collectLeafPanes(t.root).some((p) => p.sessionId === sessionId));
+      const ownerLeaf = ownerTab ? collectLeafPanes(ownerTab.root).find((p) => p.sessionId === sessionId) : undefined;
+      set((s) => ({
+        section: "shell",
+        ...(ownerTab && ownerLeaf
+          ? {
+              activeTabId: ownerTab.id,
+              tabs: s.tabs.map((t) => (t.id === ownerTab.id ? { ...t, activePaneId: ownerLeaf.paneId } : t)),
+              unreadTabIds: s.unreadTabIds.filter((id) => id !== ownerTab.id),
+            }
+          : {}),
+      }));
+      if (sess.status === "connected" && remotePath) {
+        const cleanPath = remotePath.replace(/[\x00-\x1f\x7f]/g, "");
+        if (cleanPath && cleanPath !== ".") {
+          backend.writeTerminal(sessionId, `cd '${cleanPath.replace(/'/g, "'\\''")}'\r`);
+        }
+      }
     },
 
     registerAccount: async (email, password, displayName) => {
@@ -1357,6 +1414,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     lockVault: () => {
       clearAutoSyncTimer();
       clearCommandPersistTimer();
+      pendingCommandHistoryMeta = {};
       const key = get().masterKey;
       if (!key) return;
       zeroizeBytes(key);
@@ -1391,6 +1449,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     resetLocalVault: async () => {
       clearAutoSyncTimer();
       clearCommandPersistTimer();
+      pendingCommandHistoryMeta = {};
       if (healthCheckTimer) {
         clearTimeout(healthCheckTimer);
         healthCheckTimer = null;
@@ -1747,26 +1806,36 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     addCustomTheme: async (theme) => {
+      const now = Date.now();
       const snap = get().snapshot;
+      const existing = snap.customThemes.find((t) => t.id === theme.id);
+      const stamped: TerminalTheme = {
+        ...theme,
+        updatedAt: now,
+        hlc: tickHlc(existing?.hlc ?? `${now}:0:desktop`, now, "desktop"),
+        deleted: false,
+      };
       await get().persistSnapshot({
         ...snap,
-        customThemes: [theme, ...snap.customThemes.filter((t) => t.id !== theme.id)],
+        customThemes: [stamped, ...snap.customThemes.filter((t) => t.id !== theme.id)],
       });
     },
 
     setDefaultTheme: async (themeId) => {
+      const now = Date.now();
       const snap = get().snapshot;
+      const defaultThemeHlc = tickHlc(snap.defaultThemeHlc ?? `${now}:0:desktop`, now, "desktop");
       set((s) => {
         const nextSessions: Record<string, LiveSession> = {};
         for (const [sid, sess] of Object.entries(s.sessions)) {
           nextSessions[sid] = { ...sess, themeId };
         }
         return {
-          snapshot: { ...snap, defaultThemeId: themeId },
+          snapshot: { ...snap, defaultThemeId: themeId, defaultThemeHlc },
           sessions: nextSessions,
         };
       });
-      await get().persistSnapshot({ ...snap, defaultThemeId: themeId });
+      await get().persistSnapshot({ ...snap, defaultThemeId: themeId, defaultThemeHlc });
     },
 
     recordCommand: (rawCmd) => {
@@ -1786,13 +1855,31 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       if (!get().masterKey && !get().hasEncryptedVaultOnDisk) {
         safeStorageSet(CMD_HISTORY_KEY, JSON.stringify(next));
       }
+      const now = Date.now();
+      const prevMeta = get().snapshot.commandHistoryMeta ?? {};
+      pendingCommandHistoryMeta[cmd] = tickHlc(
+        pendingCommandHistoryMeta[cmd] ?? prevMeta[cmd] ?? `${now}:0:desktop`,
+        now,
+        "desktop"
+      );
       set({ commandHistory: next });
       clearCommandPersistTimer();
       commandPersistTimer = setTimeout(() => {
         commandPersistTimer = null;
         const cur = get();
         if (cur.lifecycle === "ready") {
-          const nextSnap = { ...cur.snapshot, commandHistory: cur.commandHistory };
+          const baseMeta = cur.snapshot.commandHistoryMeta ?? {};
+          const nextMeta: Record<string, string> = {};
+          for (const c of cur.commandHistory) {
+            const hlc = pendingCommandHistoryMeta[c] ?? baseMeta[c];
+            if (hlc) nextMeta[c] = hlc;
+          }
+          pendingCommandHistoryMeta = {};
+          const nextSnap = {
+            ...cur.snapshot,
+            commandHistory: cur.commandHistory,
+            commandHistoryMeta: nextMeta,
+          };
           void cur.persistSnapshot(nextSnap).catch(() => {});
         }
       }, 5000);
@@ -1800,8 +1887,9 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
 
     clearCommandHistory: () => {
       clearCommandPersistTimer();
+      pendingCommandHistoryMeta = {};
       safeStorageRemove(CMD_HISTORY_KEY);
-      const nextSnap = { ...get().snapshot, commandHistory: [] };
+      const nextSnap = { ...get().snapshot, commandHistory: [], commandHistoryMeta: {} };
       set({ commandHistory: [], snapshot: nextSnap });
       void get().persistSnapshot(nextSnap).catch(() => {});
     },
@@ -2119,16 +2207,30 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         oldSession?.hostConfig;
       if (!baseHost) return;
 
+      const effectiveKeyId = creds.keyId || baseHost.keyId;
+      const selectedKey = effectiveKeyId
+        ? snapshot.keys.find((k) => !k.deleted && k.id === effectiveKeyId)
+        : undefined;
+
+      if (selectedKey) {
+        let targetHost: HostConfig = { ...baseHost, keyId: selectedKey.id };
+        if (creds.saveToHost && snapshot.hosts.some((h) => h.id === baseHost.id)) {
+          targetHost = await get().upsertHost(targetHost);
+        }
+        await get().openHostSession(targetHost, {
+          targetPaneId: paneId,
+          oneTimePassphrase: creds.password || undefined,
+        });
+        return;
+      }
+
       let targetHost: HostConfig = {
         ...baseHost,
-        keyId: creds.keyId ?? baseHost.keyId,
         password: creds.password ?? baseHost.password,
       };
-
       if (creds.saveToHost && snapshot.hosts.some((h) => h.id === baseHost.id)) {
         targetHost = await get().upsertHost(targetHost);
       }
-
       await get().openHostSession(targetHost, {
         targetPaneId: paneId,
         oneTimePassword: creds.password,
@@ -2185,9 +2287,9 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const leaves = collectLeafPanes(tab.root);
       const closedIds = new Set(leaves.map((l) => l.sessionId));
       for (const leaf of leaves) {
-        await backend.closeSession(leaf.sessionId).catch(() => {});
         clearSessionBuffer(leaf.sessionId);
       }
+      // Optimistically remove tab and sessions so slow/offline gateways never block UI
       set((s) => {
         const nextTabs = s.tabs.filter((t) => t.id !== tabId);
         const nextSessions = { ...s.sessions };
@@ -2206,16 +2308,32 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           broadcastEnabled: nextBroadcastIds.length > 0 ? s.broadcastEnabled : false,
         };
       });
+      await Promise.allSettled(leaves.map((leaf) => backend.closeSession(leaf.sessionId).catch(() => {})));
     },
 
     splitPane: async (paneId, dir) => {
-      const activeTab = get().tabs.find((t) => t.id === get().activeTabId);
-      if (activeTab) {
+      const st = get();
+      const targetTab = st.tabs.find((t) => collectLeafPanes(t.root).some((p) => p.paneId === paneId));
+      const targetLeaf = targetTab
+        ? collectLeafPanes(targetTab.root).find((p) => p.paneId === paneId)
+        : undefined;
+      const oldSession = targetLeaf ? st.sessions[targetLeaf.sessionId] : undefined;
+      if (targetTab) {
         set((s) => ({
-          tabs: s.tabs.map((t) => (t.id === activeTab.id ? { ...t, activePaneId: paneId } : t)),
+          tabs: s.tabs.map((t) => (t.id === targetTab.id ? { ...t, activePaneId: paneId } : t)),
         }));
       }
-      await get().openLocalShell("auto", { inSplit: dir });
+      if (oldSession?.kind === "ssh") {
+        const liveHost =
+          (oldSession.hostId
+            ? st.snapshot.hosts.find((h) => h.id === oldSession.hostId && !h.deleted)
+            : undefined) ?? oldSession.hostConfig;
+        if (liveHost) {
+          await get().openHostSession(liveHost, { inSplit: dir });
+          return;
+        }
+      }
+      await get().openLocalShell(oldSession?.shellProfile ?? "auto", { inSplit: dir });
     },
 
     closePane: async (paneId) => {
@@ -2224,10 +2342,10 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
 
       const target = collectLeafPanes(initialTab.root).find((p) => p.paneId === paneId);
       if (target) {
-        await backend.closeSession(target.sessionId).catch(() => {});
         clearSessionBuffer(target.sessionId);
       }
 
+      // Optimistically update pane tree before waiting on gateway close
       set((s) => {
         const curTab = s.tabs.find((t) => collectLeafPanes(t.root).some((p) => p.paneId === paneId));
         if (!curTab) return s;
@@ -2269,6 +2387,9 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           broadcastEnabled: nextBroadcastIds.length > 0 ? s.broadcastEnabled : false,
         };
       });
+      if (target) {
+        await backend.closeSession(target.sessionId).catch(() => {});
+      }
     },
 
     setActivePane: (paneId) =>
@@ -2297,6 +2418,21 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           broadcastSessionIds: !s.broadcastEnabled ? targetIds : [],
         };
       }),
+
+    setBroadcastSessionIncluded: (sessionId, included) =>
+      set((s) => {
+        const nextIds = included
+          ? s.broadcastSessionIds.includes(sessionId)
+            ? s.broadcastSessionIds
+            : [...s.broadcastSessionIds, sessionId]
+          : s.broadcastSessionIds.filter((id) => id !== sessionId);
+        return {
+          broadcastSessionIds: nextIds,
+          broadcastEnabled: nextIds.length > 0 ? s.broadcastEnabled : false,
+        };
+      }),
+
+    stopBroadcast: () => set({ broadcastEnabled: false, broadcastSessionIds: [] }),
 
     sendTerminalInput: (sessionId, data) => {
       const { broadcastEnabled, broadcastSessionIds } = get();
@@ -2412,6 +2548,16 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           if (get().lifecycle !== "ready" || get().masterKey !== currentKey) return;
 
           let merged = get().snapshot;
+          if (Object.keys(pendingCommandHistoryMeta).length > 0) {
+            const curHistory = get().commandHistory;
+            const baseMeta = merged.commandHistoryMeta ?? {};
+            const nextMeta: Record<string, string> = {};
+            for (const c of curHistory) {
+              const hlc = pendingCommandHistoryMeta[c] ?? baseMeta[c];
+              if (hlc) nextMeta[c] = hlc;
+            }
+            merged = { ...merged, commandHistory: curHistory, commandHistoryMeta: nextMeta };
+          }
           let pulledAny = false;
           let latestRemoteSnap: VaultSnapshot | null = null;
           const nowMs = Date.now();
@@ -2432,43 +2578,20 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
                 );
               }
               const parsedSnap = VaultSnapshotSchema.parse(decrypted);
-              const clampList = <T extends { hlc?: string }>(items: T[]): T[] =>
-                items.map((item) => (item.hlc ? { ...item, hlc: clampRemoteHlc(item.hlc, nowMs) } : item));
-              const clampedSnap: VaultSnapshot = {
-                ...parsedSnap,
-                hosts: clampList(parsedSnap.hosts),
-                groups: clampList(parsedSnap.groups),
-                keys: clampList(parsedSnap.keys),
-                identities: clampList(parsedSnap.identities),
-                knownHosts: clampList(parsedSnap.knownHosts),
-                tunnels: clampList(parsedSnap.tunnels),
-                snippets: clampList(parsedSnap.snippets),
-                workspaces: clampList(parsedSnap.workspaces),
-                customThemes: parsedSnap.customThemes,
-              };
-              merged = mergeVaultSnapshots(merged, clampedSnap);
-              latestRemoteSnap = clampedSnap;
+              merged = mergeVaultSnapshots(merged, parsedSnap, nowMs);
+              latestRemoteSnap = parsedSnap;
               pulledAny = true;
             } catch {
               // Skip envelopes from other key epochs or invalid schemas
             }
           }
 
-          merged = {
-            ...merged,
-            hosts: pruneTombstones(merged.hosts),
-            groups: pruneTombstones(merged.groups),
-            keys: pruneTombstones(merged.keys),
-            identities: pruneTombstones(merged.identities),
-            knownHosts: pruneTombstones(merged.knownHosts),
-            tunnels: pruneTombstones(merged.tunnels),
-            snippets: pruneTombstones(merged.snippets),
-            workspaces: pruneTombstones(merged.workspaces),
-          };
+          merged = compactVaultSnapshot(merged, nowMs);
 
           let nextRev = Math.max(sinceRev, pulled.latestRevision);
           const mergedChangedFromRemote =
-            latestRemoteSnap !== null && JSON.stringify(merged) !== JSON.stringify(latestRemoteSnap);
+            latestRemoteSnap !== null &&
+            JSON.stringify(merged) !== JSON.stringify(compactVaultSnapshot(latestRemoteSnap, nowMs));
           const hasUnsyncedLocalChanges = startChangeSeq > lastSyncedChangeSeq;
           const shouldPush =
             hasUnsyncedLocalChanges ||
@@ -2495,20 +2618,14 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           lastSyncedChangeSeq = Math.max(lastSyncedChangeSeq, startChangeSeq);
           if (pulledAny) {
             const latestSnap = get().snapshot;
-            const crdtCombined = mergeVaultSnapshots(latestSnap, merged);
-            const finalMerged: VaultSnapshot = {
-              ...crdtCombined,
-              hosts: pruneTombstones(crdtCombined.hosts),
-              groups: pruneTombstones(crdtCombined.groups),
-              keys: pruneTombstones(crdtCombined.keys),
-              identities: pruneTombstones(crdtCombined.identities),
-              knownHosts: pruneTombstones(crdtCombined.knownHosts),
-              tunnels: pruneTombstones(crdtCombined.tunnels),
-              snippets: pruneTombstones(crdtCombined.snippets),
-              workspaces: pruneTombstones(crdtCombined.workspaces),
-            };
+            const finalMerged = compactVaultSnapshot(mergeVaultSnapshots(latestSnap, merged, nowMs), nowMs);
             await get().persistSnapshot(finalMerged, { skipAutoSync: true });
             if (get().lifecycle !== "ready" || get().masterKey !== currentKey) return;
+            const mergedHistory = finalMerged.commandHistory ?? [];
+            set({ commandHistory: mergedHistory });
+            if (!get().masterKey && !get().hasEncryptedVaultOnDisk) {
+              safeStorageSet(CMD_HISTORY_KEY, JSON.stringify(mergedHistory));
+            }
           }
 
           saveSyncRevision(current.authUser.id, nextRev);
@@ -2517,6 +2634,9 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
             syncRevision: nextRev,
             syncStatus: `Автосинхронизация · rev ${nextRev} (${timeStr})`,
           });
+          if (localChangeSeq > startChangeSeq) {
+            scheduleAutoSync(800);
+          }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const isAuthErr = /401|unauth|авториз|токен/i.test(msg);

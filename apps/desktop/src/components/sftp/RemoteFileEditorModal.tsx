@@ -7,6 +7,24 @@ import { Button, Dialog, Modal, Switch } from "glisse";
 import { backend } from "../../store/useTerminvoxStore";
 import { buildDiffSummary } from "../../utils/textHelpers";
 
+export function detectBinaryContent(text: string): boolean {
+  if (!text) return false;
+  if (text.includes("\0")) return true;
+  const sampleLen = Math.min(text.length, 8192);
+  let suspicious = 0;
+  for (let i = 0; i < sampleLen; i += 1) {
+    const c = text.charCodeAt(i);
+    if ((c >= 1 && c <= 8) || (c >= 14 && c <= 31) || c === 127) {
+      suspicious += 1;
+    }
+  }
+  return suspicious / sampleLen > 0.1;
+}
+
+export function detectLineEnding(text: string): "CRLF" | "LF" {
+  return text.includes("\r\n") ? "CRLF" : "LF";
+}
+
 export function RemoteFileEditorModal({
   target,
   isDark,
@@ -27,6 +45,9 @@ export function RemoteFileEditorModal({
   const [dirty, setDirty] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
+  const [lineEnding, setLineEnding] = useState<"CRLF" | "LF">(() => detectLineEnding(target?.content ?? ""));
+  const [binaryWarning, setBinaryWarning] = useState<boolean>(() => detectBinaryContent(target?.content ?? ""));
+  const [allowBinaryEdit, setAllowBinaryEdit] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editorHostNode, setEditorHostNode] = useState<HTMLDivElement | null>(null);
 
@@ -41,13 +62,16 @@ export function RemoteFileEditorModal({
   wordWrapRef.current = wordWrap;
   const isDarkRef = useRef(isDark);
   isDarkRef.current = isDark;
+  const lineEndingRef = useRef(lineEnding);
+  lineEndingRef.current = lineEnding;
 
   const handleSave = useCallback(async (closeAfter = false) => {
     if (!target || !editorViewRef.current || savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
     try {
-      const nextText = editorViewRef.current.state.doc.toString();
+      const rawText = editorViewRef.current.state.doc.toString();
+      const nextText = lineEndingRef.current === "CRLF" ? rawText.replace(/\r?\n/g, "\r\n") : rawText.replace(/\r\n/g, "\n");
       await backend.sftpWriteFile(target.sessionId, target.path, nextText, useSudoSave);
       savedContentRef.current = nextText;
       setDirty(false);
@@ -123,6 +147,9 @@ export function RemoteFileEditorModal({
     setUseSudoSave(false);
     setConfirmDiscardOpen(false);
     setShowDiffPreview(false);
+    setLineEnding(detectLineEnding(target.content));
+    setBinaryWarning(detectBinaryContent(target.content));
+    setAllowBinaryEdit(false);
 
     void (async () => {
       try {
@@ -242,6 +269,16 @@ export function RemoteFileEditorModal({
             </Button>
             <Button
               size="sm"
+              title="Переключить окончания строк (LF / CRLF)"
+              onClick={() => {
+                setLineEnding((prev) => (prev === "CRLF" ? "LF" : "CRLF"));
+                setDirty(true);
+              }}
+            >
+              {lineEnding}
+            </Button>
+            <Button
+              size="sm"
               onClick={() => {
                 if (!target || !editorViewRef.current) return;
                 setDiffText(buildDiffSummary(savedContentRef.current, editorViewRef.current.state.doc.toString()));
@@ -263,10 +300,39 @@ export function RemoteFileEditorModal({
         </div>
       }
     >
+      {binaryWarning && !allowBinaryEdit && (
+        <div
+          role="alert"
+          style={{
+            height: 400,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 12,
+            padding: 24,
+            textAlign: "center",
+            borderRadius: 10,
+            border: "1px solid var(--tvx-warning)",
+            background: "var(--tvx-bg)",
+          }}
+        >
+          <strong style={{ color: "var(--tvx-warning)", fontSize: 14 }}>Файл похож на бинарный</strong>
+          <span style={{ color: "var(--tvx-muted)", fontSize: 12.5, maxWidth: 420 }}>
+            Файл похож на бинарный — редактирование и сохранение может повредить его содержимое.
+          </span>
+          <div style={{ display: "flex", gap: 8 }}>
+            <Button onClick={attemptClose}>Закрыть</Button>
+            <Button variant="filled" destructive onClick={() => setAllowBinaryEdit(true)}>
+              Всё равно редактировать
+            </Button>
+          </div>
+        </div>
+      )}
       <div
         ref={setEditorHostNode}
         style={{
-          display: showDiffPreview ? "none" : "block",
+          display: showDiffPreview || (binaryWarning && !allowBinaryEdit) ? "none" : "block",
           height: 400,
           borderRadius: 10,
           overflow: "hidden",

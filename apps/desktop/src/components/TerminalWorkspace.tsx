@@ -1,13 +1,13 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "@xterm/xterm/css/xterm.css";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { Button, Select } from "glisse";
+import { Button, Checkbox, Select } from "glisse";
 import { TERMINVOX_THEMES, TerminalSyntaxHighlighter, getThemeById } from "@terminvox/core";
-import type { VoxPulseMetrics } from "@terminvox/transport";
+import { isTauriEnvironment, type VoxPulseMetrics } from "@terminvox/transport";
 import { useIsMobile } from "../hooks/useIsMobile";
 import {
   backend,
@@ -24,6 +24,7 @@ import { CommandSuggestionContainer, type SuggestionController } from "./termina
 import { SplitTreeRenderer } from "./terminal/SplitTreeRenderer";
 import {
   DangerousPasteDialog,
+  InlineSnippetPicker,
   InteractiveAuthOverlay,
   MitmVerificationDialog,
   ShareSessionModal,
@@ -32,6 +33,10 @@ import {
   VoxPulsePanel,
 } from "./terminal/TerminalOverlays";
 import { TerminalPaneToolbar } from "./terminal/TerminalPaneToolbar";
+
+const CastReplayModal = lazy(() =>
+  import("./terminal/CastReplayModal").then((m) => ({ default: m.CastReplayModal }))
+);
 import {
   extractTerminalTail,
   getSearchDecorations,
@@ -88,6 +93,7 @@ const TerminalPane = memo(function TerminalPane({
   const setSessionTheme = useTerminvoxStore((s) => s.setSessionTheme);
   const customThemes = useTerminvoxStore((s) => s.snapshot.customThemes);
   const keys = useTerminvoxStore((s) => s.snapshot.keys);
+  const snippets = useTerminvoxStore((s) => s.snapshot.snippets);
   const openHostSession = useTerminvoxStore((s) => s.openHostSession);
   const voxAiConfig = useTerminvoxStore((s) => s.voxAiConfig);
   const terminalFontSize = useTerminvoxStore((s) => s.terminalFontSize);
@@ -127,14 +133,33 @@ const TerminalPane = memo(function TerminalPane({
   const [authBusy, setAuthBusy] = useState(false);
 
   const [dangerousPaste, setDangerousPaste] = useState<string | null>(null);
+  const [snippetPickerOpen, setSnippetPickerOpen] = useState(false);
+  const [replayOpen, setReplayOpen] = useState(false);
+  const [lastCastText, setLastCastText] = useState<string | null>(null);
+  const [autoReconnectLeft, setAutoReconnectLeft] = useState<number | null>(null);
+  const aiReqSeqRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const [recording, setRecording] = useState(false);
   const castStartRef = useRef<number>(0);
-  const castEventsRef = useRef<Array<[number, "o", string]>>([]);
+  const castEventsRef = useRef<Array<[number, "o" | "r", string]>>([]);
   const castBytesRef = useRef(0);
   const recordingRef = useRef(false);
-  recordingRef.current = recording;
   const toggleRecordingRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Clear stale share room URL when session changes / reconnects
+  useEffect(() => {
+    setShareLink(null);
+    setShareError(null);
+    setAutoReconnectLeft(null);
+  }, [session.id]);
 
   const isMobileViewport = useIsMobile(860);
   const theme = useMemo(() => getThemeById(session.themeId, customThemes), [session.themeId, customThemes]);
@@ -259,24 +284,51 @@ const TerminalPane = memo(function TerminalPane({
 
       if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && !ev.altKey) {
         const lower = ev.key.toLowerCase();
-        if (lower === "c" && term.hasSelection()) {
+        if ((ev.code === "KeyC" || lower === "c") && term.hasSelection()) {
           ev.preventDefault();
           void navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
           return false;
         }
-        if (lower === "v") {
+        if (ev.code === "KeyV" || lower === "v") {
           ev.preventDefault();
           void handleClipboardPasteRef.current();
           return false;
         }
-        if (lower === "d" || lower === "e" || lower === "r" || lower === "w" || ev.key === "Enter") {
+        if (
+          ev.code === "KeyD" ||
+          ev.code === "KeyE" ||
+          ev.code === "KeyR" ||
+          ev.code === "KeyW" ||
+          ev.code === "KeyS" ||
+          lower === "d" ||
+          lower === "e" ||
+          lower === "r" ||
+          lower === "w" ||
+          lower === "s" ||
+          ev.key === "Enter"
+        ) {
           return false;
         }
       }
 
       if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey) {
         const lower = ev.key.toLowerCase();
-        if (lower === "f" || lower === "i" || ev.key === "=" || ev.key === "+" || ev.key === "-" || ev.key === "0") {
+        if (
+          ev.code === "KeyF" ||
+          ev.code === "KeyI" ||
+          ev.code === "Equal" ||
+          ev.code === "Minus" ||
+          ev.code === "Digit0" ||
+          ev.code === "NumpadAdd" ||
+          ev.code === "NumpadSubtract" ||
+          ev.code === "Numpad0" ||
+          lower === "f" ||
+          lower === "i" ||
+          ev.key === "=" ||
+          ev.key === "+" ||
+          ev.key === "-" ||
+          ev.key === "0"
+        ) {
           return false;
         }
       }
@@ -290,6 +342,10 @@ const TerminalPane = memo(function TerminalPane({
       if (prev && prev.cols === cols && prev.rows === rows) return;
       lastSentSizeRef.current = { cols, rows };
       backend.resizeTerminal(session.id, cols, rows);
+      if (recordingRef.current) {
+        const dt = (performance.now() - castStartRef.current) / 1000;
+        castEventsRef.current.push([Number(dt.toFixed(4)), "r", `${cols}x${rows}`]);
+      }
     };
 
     const dataSub = term.onData((rawData) => {
@@ -314,7 +370,13 @@ const TerminalPane = memo(function TerminalPane({
       const batch = pendingRaw;
       pendingRaw = "";
       const isAlt = term.buffer.active.type === "alternate";
-      const output = batch.length > 32_768 ? batch : highlighter.processChunk(batch, isAlt);
+      let output: string;
+      if (batch.length > 32_768) {
+        highlighter.reset();
+        output = batch;
+      } else {
+        output = highlighter.processChunk(batch, isAlt);
+      }
       term.write(output);
       if (recordingRef.current) {
         const dt = (performance.now() - castStartRef.current) / 1000;
@@ -504,34 +566,84 @@ const TerminalPane = memo(function TerminalPane({
     [searchCaseSensitive, searchRegex]
   );
 
-  // Focused pane keyboard shortcuts
+  // Force PTY geometry sync as soon as SSH session transitions to connected
+  useEffect(() => {
+    if (session.status !== "connected" || !isVisible || !fitRef.current || !termRef.current) return;
+    const raf = requestAnimationFrame(() => {
+      const el = containerRef.current;
+      const t = termRef.current;
+      if (!el || !t || el.clientWidth === 0 || el.clientHeight === 0) return;
+      try {
+        lastSentSizeRef.current = null;
+        fitRef.current?.fit();
+        lastSentSizeRef.current = { cols: t.cols, rows: t.rows };
+        backend.resizeTerminal(session.id, t.cols, t.rows);
+      } catch {
+        // Ignore transient layout tick
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [session.status, session.id, isVisible]);
+
+  // Countdown timer for optional smart auto-reconnect
+  useEffect(() => {
+    if (autoReconnectLeft === null) return;
+    if (autoReconnectLeft <= 0) {
+      setAutoReconnectLeft(null);
+      void reconnectSession(paneId);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setAutoReconnectLeft((prev) => (prev === null ? null : prev - 1));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [autoReconnectLeft, paneId, reconnectSession]);
+
+  // Focused pane keyboard shortcuts (physical e.code supports Russian/non-Latin layouts)
   useEffect(() => {
     if (!isFocused || !isVisible) return;
     const onKey = (e: KeyboardEvent) => {
+      const st = useTerminvoxStore.getState();
+      if (
+        st.paletteOpen ||
+        st.shortcutsOpen ||
+        st.hostModalOpen ||
+        st.settingsOpen ||
+        shareOpen ||
+        replayOpen ||
+        Boolean(dangerousPaste) ||
+        Boolean(session.pendingMitmCheck) ||
+        session.status === "awaiting-credentials"
+      ) {
+        return;
+      }
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       const lower = e.key.toLowerCase();
 
       if (e.shiftKey) {
-        if (e.key === "Enter") {
+        if (e.key === "Enter" || e.code === "Enter") {
           e.preventDefault();
           onToggleZoom(tabId, paneId);
-        } else if (lower === "d") {
+        } else if (e.code === "KeyD" || lower === "d") {
           e.preventDefault();
           void splitPane(paneId, "vertical");
-        } else if (lower === "e") {
+        } else if (e.code === "KeyE" || lower === "e") {
           e.preventDefault();
           void splitPane(paneId, "horizontal");
-        } else if (lower === "r") {
+        } else if (e.code === "KeyR" || lower === "r") {
           e.preventDefault();
           void reconnectSession(paneId);
-        } else if (lower === "w") {
+        } else if (e.code === "KeyW" || lower === "w") {
           e.preventDefault();
           void closePane(paneId);
+        } else if (e.code === "KeyS" || lower === "s") {
+          e.preventDefault();
+          setSnippetPickerOpen((v) => !v);
         }
         return;
       }
 
-      if (lower === "f") {
+      if (e.code === "KeyF" || lower === "f") {
         e.preventDefault();
         setSearchOpen((v) => {
           if (v) {
@@ -541,16 +653,16 @@ const TerminalPane = memo(function TerminalPane({
           }
           return !v;
         });
-      } else if (lower === "i") {
+      } else if (e.code === "KeyI" || lower === "i") {
         e.preventDefault();
         setAiOpen((v) => !v);
-      } else if (e.key === "=" || e.key === "+") {
+      } else if (e.code === "Equal" || e.code === "NumpadAdd" || e.key === "=" || e.key === "+") {
         e.preventDefault();
         setTerminalFontSize(useTerminvoxStore.getState().terminalFontSize + 1);
-      } else if (e.key === "-") {
+      } else if (e.code === "Minus" || e.code === "NumpadSubtract" || e.key === "-") {
         e.preventDefault();
         setTerminalFontSize(useTerminvoxStore.getState().terminalFontSize - 1);
-      } else if (e.key === "0") {
+      } else if (e.code === "Digit0" || e.code === "Numpad0" || e.key === "0") {
         e.preventDefault();
         setTerminalFontSize(14);
       }
@@ -559,12 +671,17 @@ const TerminalPane = memo(function TerminalPane({
     return () => window.removeEventListener("keydown", onKey);
   }, [
     closePane,
+    dangerousPaste,
     isFocused,
     isVisible,
     onToggleZoom,
     paneId,
     reconnectSession,
+    replayOpen,
+    session.pendingMitmCheck,
+    session.status,
     setTerminalFontSize,
+    shareOpen,
     splitPane,
     tabId,
   ]);
@@ -624,12 +741,14 @@ const TerminalPane = memo(function TerminalPane({
   }, [pulseOpen, isVisible, session.id, session.kind]);
 
   const toggleRecording = useCallback(() => {
-    if (!recording) {
+    if (!recordingRef.current) {
+      recordingRef.current = true;
       castStartRef.current = performance.now();
       castEventsRef.current = [];
       castBytesRef.current = 0;
       setRecording(true);
     } else {
+      recordingRef.current = false;
       setRecording(false);
       const cols = termRef.current?.cols ?? 120;
       const rows = termRef.current?.rows ?? 34;
@@ -643,13 +762,15 @@ const TerminalPane = memo(function TerminalPane({
       const lines = [header, ...castEventsRef.current.map((ev) => JSON.stringify(ev))].join("\n");
       castEventsRef.current = [];
       castBytesRef.current = 0;
+      setLastCastText(lines);
       downloadTextFile(`${session.title.replace(/[^a-zA-Z0-9_-]/g, "_")}.cast`, lines, "application/x-asciicast");
     }
-  }, [recording, session.title]);
+  }, [session.title]);
   toggleRecordingRef.current = toggleRecording;
 
   const runAiRequest = async (promptText: string) => {
     if (!promptText.trim()) return;
+    const reqId = (aiReqSeqRef.current += 1);
     setAiBusy(true);
     setAiError(null);
     try {
@@ -663,11 +784,17 @@ const TerminalPane = memo(function TerminalPane({
         osHint: session.osHint,
         terminalTail: tail || undefined,
       });
-      setAiResult(res);
+      if (mountedRef.current && reqId === aiReqSeqRef.current) {
+        setAiResult(res);
+      }
     } catch (err) {
-      setAiError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current && reqId === aiReqSeqRef.current) {
+        setAiError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setAiBusy(false);
+      if (mountedRef.current && reqId === aiReqSeqRef.current) {
+        setAiBusy(false);
+      }
     }
   };
 
@@ -675,7 +802,11 @@ const TerminalPane = memo(function TerminalPane({
     setShareError(null);
     try {
       const res = await backend.createMultiplayerRoom(session.id, mode);
-      setShareLink(`${window.location.origin}/?room=${encodeURIComponent(res.roomId)}`);
+      const basePath = (window.location.pathname || "").replace(/\/index\.html$/i, "").replace(/\/+$/, "");
+      const shareBase = isTauriEnvironment()
+        ? backend.getBaseUrl()
+        : `${window.location.origin}${basePath && basePath !== "/" ? basePath : ""}`;
+      setShareLink(`${shareBase}/?room=${encodeURIComponent(res.roomId)}`);
     } catch (err) {
       setShareError(err instanceof Error ? err.message : String(err));
     }
@@ -724,6 +855,8 @@ const TerminalPane = memo(function TerminalPane({
     termRef.current?.focus();
   }, [session.id]);
   const handleOpenShare = useCallback(() => setShareOpen(true), []);
+  const handleOpenSnippets = useCallback(() => setSnippetPickerOpen((v) => !v), []);
+  const handleOpenCastPlayer = useCallback(() => setReplayOpen(true), []);
   const handleSplitVertical = useCallback(() => void splitPane(paneId, "vertical"), [splitPane, paneId]);
   const handleSplitHorizontal = useCallback(() => void splitPane(paneId, "horizontal"), [splitPane, paneId]);
   const handleToggleTouchBar = useCallback(
@@ -792,6 +925,8 @@ const TerminalPane = memo(function TerminalPane({
         onExportLog={handleExportLog}
         onClearTerminal={handleClearTerminal}
         onOpenShare={handleOpenShare}
+        onOpenSnippets={handleOpenSnippets}
+        onOpenCastPlayer={handleOpenCastPlayer}
         onSplitVertical={handleSplitVertical}
         onSplitHorizontal={handleSplitHorizontal}
         onToggleBroadcast={toggleBroadcast}
@@ -832,10 +967,19 @@ const TerminalPane = memo(function TerminalPane({
           <span style={{ color: session.status === "error" ? "var(--tvx-danger)" : "var(--tvx-text-secondary)" }}>
             {session.status === "error" ? `Ошибка: ${session.errorMessage}` : "Сессия завершена."}
           </span>
-          <div style={{ display: "flex", gap: 6 }}>
-            <Button size="sm" variant="filled" onClick={() => void reconnectSession(paneId)}>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <Button size="sm" variant="filled" onClick={() => { setAutoReconnectLeft(null); void reconnectSession(paneId); }}>
               Переподключиться
             </Button>
+            {autoReconnectLeft !== null ? (
+              <Button size="sm" onClick={() => setAutoReconnectLeft(null)}>
+                Отменить ({autoReconnectLeft}с)
+              </Button>
+            ) : (
+              <Button size="sm" onClick={() => setAutoReconnectLeft(5)}>
+                Автоповтор (5с)
+              </Button>
+            )}
             {session.hostId && (
               <Button size="sm" onClick={() => openHostModal(session.hostId)}>
                 Изменить хост
@@ -928,11 +1072,13 @@ const TerminalPane = memo(function TerminalPane({
         termRef={termRef}
         isFocused={isFocused}
         isVisible={isVisible}
-        blockedByOverlay={aiOpen || searchOpen}
+        blockedByOverlay={aiOpen || searchOpen || snippetPickerOpen || replayOpen}
         historyOpen={historyOpen}
         isMobileViewport={isMobileViewport}
         touchBarForced={touchBarForced}
         terminalFontSize={terminalFontSize}
+        shellProfile={session.shellProfile}
+        osHint={session.osHint}
         sendTerminalInput={sendTerminalInput}
         onCloseHistory={handleCloseHistory}
       />
@@ -1022,6 +1168,49 @@ const TerminalPane = memo(function TerminalPane({
         onOpenChange={setShareOpen}
         onCreateShare={(mode) => void handleCreateShare(mode)}
       />
+
+      {snippetPickerOpen && (
+        <InlineSnippetPicker
+          snippets={snippets}
+          hostContext={
+            session.hostConfig
+              ? { ...session.hostConfig, effectiveUsername: session.title.split("@")[0] }
+              : undefined
+          }
+          onInsert={(rendered, executeNow) => {
+            setSnippetPickerOpen(false);
+            if (!rendered) return;
+            const cleaned = stripAnsi(rendered);
+            if (isDangerousPaste(executeNow ? `${cleaned}\n` : cleaned)) {
+              setDangerousPaste(cleaned);
+              return;
+            }
+            if (executeNow) {
+              sendTerminalInput(session.id, `${cleaned}\r`);
+            } else if (termRef.current) {
+              termRef.current.paste(cleaned);
+            } else {
+              sendTerminalInput(session.id, cleaned);
+            }
+            termRef.current?.focus();
+          }}
+          onClose={() => {
+            setSnippetPickerOpen(false);
+            termRef.current?.focus();
+          }}
+        />
+      )}
+
+      <Suspense fallback={null}>
+        {replayOpen && (
+          <CastReplayModal
+            open={replayOpen}
+            initialCastText={lastCastText}
+            theme={theme}
+            onClose={() => setReplayOpen(false)}
+          />
+        )}
+      </Suspense>
     </section>
   );
 });
@@ -1071,6 +1260,11 @@ export function TerminalWorkspace() {
   const setSection = useTerminvoxStore((s) => s.setSection);
   const setPaletteOpen = useTerminvoxStore((s) => s.setPaletteOpen);
   const saveWorkspacePreset = useTerminvoxStore((s) => s.saveWorkspacePreset);
+  const broadcastEnabled = useTerminvoxStore((s) => s.broadcastEnabled);
+  const broadcastSessionIds = useTerminvoxStore((s) => s.broadcastSessionIds);
+  const sessionsMap = useTerminvoxStore((s) => s.sessions);
+  const setBroadcastSessionIncluded = useTerminvoxStore((s) => s.setBroadcastSessionIncluded);
+  const stopBroadcast = useTerminvoxStore((s) => s.stopBroadcast);
 
   const [newShellChoice, setNewShellChoice] = useState<"auto" | "pwsh" | "cmd" | "wsl" | "bash" | "zsh">("auto");
   const [zoomedByTab, setZoomedByTab] = useState<Record<string, string | null>>({});
@@ -1312,6 +1506,61 @@ export function TerminalWorkspace() {
           </Button>
         )}
       </div>
+
+      {/* Tab-scoped Broadcast Safety Bar */}
+      {broadcastEnabled && activeTab && (
+        <div
+          role="region"
+          aria-label="Панель мультиввода"
+          style={{
+            padding: "5px 12px",
+            background: "var(--tvx-warning-soft, rgba(245, 158, 11, 0.12))",
+            borderBottom: "1px solid var(--tvx-warning)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            flexWrap: "wrap",
+            fontSize: 12,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <span style={{ color: "var(--tvx-warning)", fontWeight: 700 }}>
+              Мультиввод активен ({broadcastSessionIds.length}):
+            </span>
+            {collectLeafPanes(activeTab.root).map((leaf) => {
+              const s = sessionsMap[leaf.sessionId];
+              if (!s) return null;
+              const included = broadcastSessionIds.includes(leaf.sessionId);
+              return (
+                <label
+                  key={leaf.paneId}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 5,
+                    cursor: "pointer",
+                    color: s.environment === "prod" ? "var(--tvx-danger)" : "var(--tvx-text)",
+                    fontWeight: s.environment === "prod" ? 600 : 400,
+                  }}
+                >
+                  <Checkbox
+                    checked={included}
+                    onCheckedChange={(chk) => setBroadcastSessionIncluded(leaf.sessionId, Boolean(chk))}
+                  />
+                  <span>
+                    {s.environment === "prod" ? "[PROD] " : ""}
+                    {s.title}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+          <Button size="sm" destructive onClick={stopBroadcast}>
+            Остановить мультиввод
+          </Button>
+        </div>
+      )}
 
       {/* Keep-Alive Tab Canvases */}
       <div style={{ flex: 1, minHeight: 0, position: "relative" }}>

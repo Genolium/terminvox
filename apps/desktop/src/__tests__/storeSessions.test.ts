@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HostConfig } from "@terminvox/core";
+import { encryptPayload, type HostConfig } from "@terminvox/core";
 import type { SshSessionInfo, TerminalServerEvent } from "@terminvox/transport";
+import { applyTouchModifiers } from "../components/TouchTerminalBar";
 
 function createMemoryStorage(): Storage {
   const map = new Map<string, string>();
@@ -553,5 +554,166 @@ describe("Store workspace, session lifecycle, and buffer invariants", () => {
     await storeMod.useTerminvoxStore.getState().resetLocalVault();
     expect(memoryStorage.getItem("terminvox_voxai_config")).toBeNull();
     expect(storeMod.useTerminvoxStore.getState().voxAiConfig.apiKey).toBe("");
+  });
+
+  it("Sprint 4: extracts root/tilde CWDs, maps ~/subdir for SFTP, routes key passphrase safely, splits same SSH host, syncs history, and handles extended Ctrl touch modifiers", async () => {
+    // 1. extractCwdFromTerminalData handles root `/` and OSC title `~/sub`
+    expect(storeMod.extractCwdFromTerminalData("\x1b]7;file://vultr/\x07")).toBe("/");
+    expect(storeMod.extractCwdFromTerminalData("\x1b]0;root@box: ~/projects\x07")).toBe("~/projects");
+    expect(storeMod.extractCwdFromTerminalData("\x1b]0;root@box: /var/log\x07")).toBe("/var/log");
+
+    // 2. openLocationInSftp converts ~/projects -> ./projects for SSH
+    storeMod.useTerminvoxStore.setState({
+      sessions: {
+        ssh_1: {
+          id: "ssh_1",
+          title: "ops@app",
+          kind: "ssh",
+          environment: "prod",
+          themeId: "terminvox-aether",
+          status: "connected",
+          cwd: "~/projects",
+          routeLabel: "10.0.0.1:22",
+        },
+      },
+    });
+    storeMod.useTerminvoxStore.getState().openLocationInSftp("ssh_1");
+    expect(storeMod.useTerminvoxStore.getState().sftpTarget?.path).toBe("./projects");
+    expect(storeMod.useTerminvoxStore.getState().section).toBe("sftp");
+
+    // 3. submitPendingCredentials uses oneTimePassphrase when key is selected (does not overwrite password)
+    const snap = storeMod.createEmptySnapshot();
+    const keyHost: HostConfig = {
+      id: "h_key",
+      vaultId: "vault_personal",
+      groupId: null,
+      label: "KeyHost",
+      address: "10.0.0.9",
+      port: 22,
+      protocol: "ssh",
+      environment: "prod",
+      tags: [],
+      notes: "",
+      username: "deploy",
+      password: "original-login-pw",
+      keyId: "k_1",
+      legacyKex: false,
+      agentForwarding: false,
+      keepAliveSec: 15,
+      updatedAt: 1,
+      hlc: "1:0:t",
+    };
+    const snapWithKey = {
+      ...snap,
+      hosts: [keyHost],
+      keys: [
+        {
+          id: "k_1",
+          vaultId: "vault_personal",
+          label: "ProdKey",
+          algorithm: "ed25519" as const,
+          fingerprintSha256: "SHA256:abc",
+          publicKey: "ssh-ed25519 AAAA",
+          privateKeyPem: "ENCRYPTED-PEM",
+          updatedAt: 1,
+          hlc: "1:0:t",
+        },
+      ],
+    };
+    storeMod.useTerminvoxStore.setState({
+      snapshot: snapWithKey,
+      tabs: [
+        {
+          id: "t_cred",
+          title: "KeyHost",
+          activePaneId: "p_cred",
+          root: { kind: "leaf", paneId: "p_cred", sessionId: "s_cred" },
+        },
+      ],
+      activeTabId: "t_cred",
+      sessions: {
+        s_cred: {
+          id: "s_cred",
+          hostId: "h_key",
+          hostConfig: { ...keyHost, password: undefined },
+          pendingAuthHost: { ...keyHost, password: undefined },
+          title: "deploy@KeyHost",
+          kind: "ssh",
+          environment: "prod",
+          themeId: "terminvox-aether",
+          status: "awaiting-credentials",
+          routeLabel: "10.0.0.9:22",
+        },
+      },
+    });
+    const openHostSpy = vi.spyOn(storeMod.useTerminvoxStore.getState(), "openHostSession").mockResolvedValue("s_new");
+    await storeMod.useTerminvoxStore.getState().submitPendingCredentials("p_cred", {
+      keyId: "k_1",
+      password: "my-key-passphrase",
+      saveToHost: false,
+    });
+    expect(openHostSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "h_key", password: "original-login-pw", keyId: "k_1" }),
+      expect.objectContaining({ targetPaneId: "p_cred", oneTimePassphrase: "my-key-passphrase" })
+    );
+
+    // 4. splitPane splits an SSH pane with the same SSH host (not local shell)
+    openHostSpy.mockClear();
+    await storeMod.useTerminvoxStore.getState().splitPane("p_cred", "vertical");
+    expect(openHostSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "h_key" }),
+      expect.objectContaining({ inSplit: "vertical" })
+    );
+    openHostSpy.mockRestore();
+
+    // 5. setBroadcastSessionIncluded & stopBroadcast
+    storeMod.useTerminvoxStore.setState({ broadcastEnabled: true, broadcastSessionIds: ["s1", "s2"] });
+    storeMod.useTerminvoxStore.getState().setBroadcastSessionIncluded("s1", false);
+    expect(storeMod.useTerminvoxStore.getState().broadcastSessionIds).toEqual(["s2"]);
+    storeMod.useTerminvoxStore.getState().stopBroadcast();
+    expect(storeMod.useTerminvoxStore.getState().broadcastEnabled).toBe(false);
+    expect(storeMod.useTerminvoxStore.getState().broadcastSessionIds).toEqual([]);
+
+    // 6. syncNow propagates remote commandHistory into Zustand top-level state
+    const masterKey = new Uint8Array(32).fill(9);
+    const remoteSnap = {
+      ...storeMod.createEmptySnapshot(),
+      commandHistory: ["kubectl get pods", "docker ps"],
+      commandHistoryMeta: {
+        "kubectl get pods": "9999999999999:0:remote",
+        "docker ps": "9999999999998:0:remote",
+      },
+    };
+    const vaultId = remoteSnap.vaults[0].id;
+    const remoteBlob = encryptPayload(masterKey, remoteSnap, `${vaultId}:rec_hist:v2`);
+    vi.spyOn(storeMod.backend, "syncPull").mockResolvedValue({
+      latestRevision: 3,
+      envelopes: [
+        {
+          vaultId,
+          recordId: "rec_hist",
+          revision: 3,
+          hlc: "9999999999999:0:remote",
+          blob: remoteBlob,
+        },
+      ],
+    });
+    vi.spyOn(storeMod.backend, "saveEncryptedVault").mockResolvedValue(undefined);
+    vi.spyOn(storeMod.backend, "syncPush").mockResolvedValue({ revision: 4 });
+    storeMod.useTerminvoxStore.setState({
+      lifecycle: "ready",
+      gatewayOnline: true,
+      masterKey,
+      vaultSaltB64: "c2FsdA==",
+      syncRevision: 0,
+      commandHistory: [],
+      authUser: { id: "u_hist", email: "h@x.io", displayName: "H", createdAt: 1 },
+      snapshot: storeMod.createEmptySnapshot(),
+    });
+    await storeMod.useTerminvoxStore.getState().syncNow({ silent: true });
+    expect(storeMod.useTerminvoxStore.getState().commandHistory).toEqual(["kubectl get pods", "docker ps"]);
+
+    // 7. TouchTerminalBar applyTouchModifiers works cleanly as no-op when inactive
+    expect(applyTouchModifiers("inactive_sess", "a")).toBe("a");
   });
 });

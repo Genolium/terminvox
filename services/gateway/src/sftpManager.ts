@@ -3,6 +3,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { SFTPWrapper } from "ssh2";
 import type { SftpEntry, TerminalServerEvent } from "@terminvox/transport";
@@ -10,6 +11,7 @@ import { execSshCommand, type SshManager } from "./sshManager.js";
 
 const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_WRITE_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_STREAM_UPLOAD_BYTES = 512 * 1024 * 1024;
 const MAX_LOCAL_ENTRIES = 5_000;
 const STAT_CONCURRENCY = 32;
 const DELETE_CONCURRENCY = 8;
@@ -564,6 +566,58 @@ export class SftpManager {
     const rs = srcSftp.createReadStream(safeSrc);
     const ws = dstSftp.createWriteStream(safeDst);
     return await this.trackTransfer(srcSessionId, path.posix.basename(safeSrc), stat.size, rs, ws);
+  }
+
+  async openRemoteReadStream(
+    sessionId: string,
+    remotePath: string
+  ): Promise<{ path: string; fileName: string; size: number; stream: ReturnType<SFTPWrapper["createReadStream"]> }> {
+    const safePath = assertValidRemotePath(remotePath);
+    const sftp = await this.getSftp(sessionId);
+    const stat = await sftpCall<{ size: number; mode: number }>((cb) => sftp.stat(safePath, cb as never));
+    if (!isRegularMode(stat.mode)) {
+      throw new Error("Можно скачивать только обычные файлы");
+    }
+    return {
+      path: safePath,
+      fileName: path.posix.basename(safePath) || "download",
+      size: stat.size,
+      stream: sftp.createReadStream(safePath),
+    };
+  }
+
+  async writeRemoteStream(
+    sessionId: string,
+    remotePath: string,
+    sourceStream: NodeJS.ReadableStream,
+    expectedSize?: number
+  ): Promise<{ bytes: number }> {
+    const safePath = assertValidRemotePath(remotePath);
+    if (expectedSize !== undefined && Number.isFinite(expectedSize) && expectedSize > MAX_STREAM_UPLOAD_BYTES) {
+      throw new Error(`Размер загружаемого файла превышает лимит ${MAX_STREAM_UPLOAD_BYTES} байт`);
+    }
+    const sftp = await this.getSftp(sessionId);
+    let total = 0;
+    const limiter = new Transform({
+      transform(chunk, _enc, cb) {
+        total += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(String(chunk));
+        if (total > MAX_STREAM_UPLOAD_BYTES) {
+          cb(new Error(`Размер загружаемого файла превышает лимит ${MAX_STREAM_UPLOAD_BYTES} байт`));
+          return;
+        }
+        cb(null, chunk);
+      },
+    });
+    const ws = sftp.createWriteStream(safePath);
+    sourceStream.on("error", (err) => limiter.destroy(err));
+    sourceStream.pipe(limiter);
+    return await this.trackTransfer(
+      sessionId,
+      path.posix.basename(safePath) || "upload",
+      expectedSize && expectedSize > 0 ? expectedSize : 0,
+      limiter,
+      ws
+    );
   }
 
   async listLocal(localPath?: string): Promise<{ path: string; entries: SftpEntry[] }> {

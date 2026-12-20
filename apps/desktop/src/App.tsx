@@ -156,7 +156,7 @@ export function App() {
             target.isContentEditable)
       );
 
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.code === "KeyK" || e.key.toLowerCase() === "k")) {
         e.preventDefault();
         setPaletteOpen(!useTerminvoxStore.getState().paletteOpen);
         return;
@@ -167,7 +167,7 @@ export function App() {
         return;
       }
 
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === "/") {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.code === "Slash" || e.key === "/")) {
         e.preventDefault();
         setShortcutsOpen(!useTerminvoxStore.getState().shortcutsOpen);
         return;
@@ -180,7 +180,8 @@ export function App() {
       }
 
       if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-      const num = Number.parseInt(e.key, 10);
+      const digitMatch = /^Digit([1-6])$/.exec(e.code);
+      const num = digitMatch ? Number.parseInt(digitMatch[1], 10) : Number.parseInt(e.key, 10);
       if (num < 1 || num > sectionsOrder.length) return;
       if (inEditable) return;
       e.preventDefault();
@@ -245,7 +246,7 @@ export function App() {
     resetTimer(true);
     const onActivity = () => resetTimer(false);
     const heartbeat = window.setInterval(checkSleepExpiry, 15_000);
-    const events: Array<keyof WindowEventMap> = ["mousemove", "keydown", "mousedown", "touchstart"];
+    const events: Array<keyof WindowEventMap> = ["mousemove", "keydown", "mousedown", "touchstart", "wheel"];
     for (const ev of events) window.addEventListener(ev, onActivity, { passive: true });
     document.addEventListener("visibilitychange", checkSleepExpiry);
     window.addEventListener("focus", checkSleepExpiry);
@@ -334,48 +335,58 @@ export function App() {
         <>
           <DynamicVoxCapsule />
           <main style={{ position: "relative", width: "100%", height: "100%" }}>
-            <WorkspaceErrorBoundary>
             {mountedSections.has("hosts") && (
               <div style={{ width: "100%", height: "100%", display: section === "hosts" ? "block" : "none" }}>
-                <HostsVaultView />
+                <WorkspaceErrorBoundary>
+                  <HostsVaultView />
+                </WorkspaceErrorBoundary>
               </div>
             )}
             {mountedSections.has("shell") && (
               <div style={{ width: "100%", height: "100%", display: section === "shell" ? "block" : "none" }}>
-                <Suspense fallback={<ViewFallback />}>
-                  <TerminalWorkspace />
-                </Suspense>
+                <WorkspaceErrorBoundary>
+                  <Suspense fallback={<ViewFallback />}>
+                    <TerminalWorkspace />
+                  </Suspense>
+                </WorkspaceErrorBoundary>
               </div>
             )}
             {mountedSections.has("sftp") && (
               <div style={{ width: "100%", height: "100%", display: section === "sftp" ? "block" : "none" }}>
-                <Suspense fallback={<ViewFallback />}>
-                  <DualPaneSftpView />
-                </Suspense>
+                <WorkspaceErrorBoundary>
+                  <Suspense fallback={<ViewFallback />}>
+                    <DualPaneSftpView />
+                  </Suspense>
+                </WorkspaceErrorBoundary>
               </div>
             )}
             {mountedSections.has("tunnels") && (
               <div style={{ width: "100%", height: "100%", display: section === "tunnels" ? "block" : "none" }}>
-                <Suspense fallback={<ViewFallback />}>
-                  <TunnelStudioView />
-                </Suspense>
+                <WorkspaceErrorBoundary>
+                  <Suspense fallback={<ViewFallback />}>
+                    <TunnelStudioView />
+                  </Suspense>
+                </WorkspaceErrorBoundary>
               </div>
             )}
             {mountedSections.has("keychain") && (
               <div style={{ width: "100%", height: "100%", display: section === "keychain" ? "block" : "none" }}>
-                <Suspense fallback={<ViewFallback />}>
-                  <KeychainSecurityView />
-                </Suspense>
+                <WorkspaceErrorBoundary>
+                  <Suspense fallback={<ViewFallback />}>
+                    <KeychainSecurityView />
+                  </Suspense>
+                </WorkspaceErrorBoundary>
               </div>
             )}
             {mountedSections.has("snippets") && (
               <div style={{ width: "100%", height: "100%", display: section === "snippets" ? "block" : "none" }}>
-                <Suspense fallback={<ViewFallback />}>
-                  <SnippetsMultiExecView />
-                </Suspense>
+                <WorkspaceErrorBoundary>
+                  <Suspense fallback={<ViewFallback />}>
+                    <SnippetsMultiExecView />
+                  </Suspense>
+                </WorkspaceErrorBoundary>
               </div>
             )}
-            </WorkspaceErrorBoundary>
           </main>
           <Suspense fallback={null}>
             {paletteOpen && <CommandPalette />}

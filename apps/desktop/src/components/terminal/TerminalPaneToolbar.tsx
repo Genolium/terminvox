@@ -12,10 +12,12 @@ import {
   Maximize2,
   Minimize2,
   MoreHorizontal,
+  PlayCircle,
   Radio,
   RefreshCw,
   Search,
   Share2,
+  TerminalSquare,
 } from "lucide-react";
 import { useIsMobile } from "../../hooks/useIsMobile";
 import type { LiveSession } from "../../store/useTerminvoxStore";
@@ -51,6 +53,8 @@ export const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   onExportLog,
   onClearTerminal,
   onOpenShare,
+  onOpenSnippets,
+  onOpenCastPlayer,
   onSplitVertical,
   onSplitHorizontal,
   onToggleBroadcast,
@@ -90,6 +94,8 @@ export const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   onExportLog: () => void;
   onClearTerminal: () => void;
   onOpenShare: () => void;
+  onOpenSnippets: () => void;
+  onOpenCastPlayer: () => void;
   onSplitVertical: () => void;
   onSplitHorizontal: () => void;
   onToggleBroadcast: () => void;
@@ -313,6 +319,16 @@ export const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
               icon: <CircleDot size={13} strokeWidth={1.7} />,
               destructive: recording,
               onSelect: onToggleRecording,
+            },
+            {
+              label: "Плеер записей (.cast)",
+              icon: <PlayCircle size={13} strokeWidth={1.7} />,
+              onSelect: onOpenCastPlayer,
+            },
+            {
+              label: "Сниппеты (Ctrl+Shift+S)",
+              icon: <TerminalSquare size={13} strokeWidth={1.7} />,
+              onSelect: onOpenSnippets,
             },
             {
               label: "Скачать текстовый лог (.log)",

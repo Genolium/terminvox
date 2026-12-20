@@ -35,6 +35,8 @@ export function CommandSuggestionContainer({
   isMobileViewport,
   touchBarForced,
   terminalFontSize,
+  shellProfile,
+  osHint,
   sendTerminalInput,
   onCloseHistory,
 }: {
@@ -50,6 +52,8 @@ export function CommandSuggestionContainer({
   isMobileViewport: boolean;
   touchBarForced: boolean;
   terminalFontSize: number;
+  shellProfile?: "auto" | "pwsh" | "cmd" | "wsl" | "bash" | "zsh";
+  osHint?: string;
   sendTerminalInput: (sessionId: string, data: string) => void;
   onCloseHistory: () => void;
 }) {
@@ -156,11 +160,19 @@ export function CommandSuggestionContainer({
     return combined;
   }, [commandHistory, renderedSnippets, typedLine, historyOpen]);
 
-  const showSuggestionPopup =
+  const showEmptyHistory =
     isFocused &&
-    suggestions.length > 0 &&
-    !blockedByOverlay &&
-    (historyOpen || (!isAltBuffer && typedLine.trim().length > 0 && dismissedPrefix !== typedLine));
+    historyOpen &&
+    typedLine.trim().length === 0 &&
+    suggestions.length === 0 &&
+    !blockedByOverlay;
+
+  const showSuggestionPopup =
+    showEmptyHistory ||
+    (isFocused &&
+      suggestions.length > 0 &&
+      !blockedByOverlay &&
+      (historyOpen || (!isAltBuffer && typedLine.trim().length > 0 && dismissedPrefix !== typedLine)));
 
   const recomputeAnchor = useCallback(() => {
     const paneEl = paneRef.current;
@@ -253,6 +265,11 @@ export function CommandSuggestionContainer({
     recomputeAnchor,
   ]);
 
+  const isWindowsShell =
+    shellProfile === "cmd" ||
+    shellProfile === "pwsh" ||
+    (shellProfile === "auto" && /win32|windows/i.test(osHint ?? ""));
+
   const applySuggestion = useCallback(
     (cmd: string, executeNow: boolean) => {
       const cur = currentLineRef.current;
@@ -260,7 +277,13 @@ export function CommandSuggestionContainer({
       if (cmd.startsWith(cur)) {
         sendTerminalInput(sessionId, cmd.slice(cur.length) + suffix);
       } else {
-        sendTerminalInput(sessionId, "\x15" + cmd + suffix);
+        const clearSeq =
+          shellProfile === "cmd"
+            ? "\b".repeat(cur.length)
+            : isWindowsShell
+              ? "\x1b"
+              : "\x15";
+        sendTerminalInput(sessionId, clearSeq + cmd + suffix);
       }
 
       if (executeNow) {
@@ -283,7 +306,7 @@ export function CommandSuggestionContainer({
       hasMovedSelectionRef.current = false;
       termRef.current?.focus();
     },
-    [onCloseHistory, sendTerminalInput, sessionId, termRef]
+    [isWindowsShell, onCloseHistory, sendTerminalInput, sessionId, shellProfile, termRef]
   );
 
   suggestionsRef.current = suggestions;
@@ -299,10 +322,20 @@ export function CommandSuggestionContainer({
         if (!visible) return true;
 
         if (ev.key === "Tab" && !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
-          ev.preventDefault();
           const item = list[Math.min(selectedIdxRef.current, list.length - 1)];
-          if (item) applySuggestion(item.cmd, false);
-          return false;
+          const cur = currentLineRef.current;
+          // Preserve native shell path completion when user types paths (e.g. /etc/ng<Tab>)
+          const shouldAccept =
+            Boolean(item) &&
+            (hasMovedSelectionRef.current ||
+              historyOpenRef.current ||
+              (item.cmd.startsWith(cur) && !/[\\/]/.test(cur)));
+          if (shouldAccept && item) {
+            ev.preventDefault();
+            applySuggestion(item.cmd, false);
+            return false;
+          }
+          return true;
         }
         if (ev.key === "ArrowRight" && !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
           const item = list[Math.min(selectedIdxRef.current, list.length - 1)];

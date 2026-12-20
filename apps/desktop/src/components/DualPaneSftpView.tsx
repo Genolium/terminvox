@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { Button, Checkbox, Dialog, Input, Modal, Progress, SegmentedControl, Select, Switch } from "glisse";
-import { fromBase64, getThemeById, toBase64 } from "@terminvox/core";
+import { getThemeById, toBase64 } from "@terminvox/core";
 import { isTauriEnvironment, type SftpEntry } from "@terminvox/transport";
 import { useIsMobile } from "../hooks/useIsMobile";
 import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
@@ -11,8 +11,36 @@ const RemoteFileEditorModal = lazy(() =>
   import("./sftp/RemoteFileEditorModal").then((m) => ({ default: m.RemoteFileEditorModal }))
 );
 
-const MAX_BROWSER_UPLOAD_BYTES = 15 * 1024 * 1024;
+const MAX_BROWSER_UPLOAD_BYTES = 512 * 1024 * 1024;
 const MAX_IMAGE_PREVIEW_BYTES = 5 * 1024 * 1024;
+const SFTP_BOOKMARKS_KEY = "terminvox_sftp_bookmarks_v1";
+const MAX_BOOKMARKS_PER_SOURCE = 12;
+
+function loadSftpBookmarks(): Record<string, string[]> {
+  try {
+    const raw = localStorage.getItem(SFTP_BOOKMARKS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (Array.isArray(v)) {
+        out[k] = v.filter((x): x is string => typeof x === "string" && x.length > 0).slice(0, MAX_BOOKMARKS_PER_SOURCE);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveSftpBookmarks(map: Record<string, string[]>): void {
+  try {
+    localStorage.setItem(SFTP_BOOKMARKS_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg)$/i;
 const OCTAL_MODE_RE = /^[0-7]{3,4}$/;
 const SFTP_DRAG_MIME = "application/x-terminvox-sftp";
@@ -151,6 +179,7 @@ export function DualPaneSftpView() {
   const transfers = useTerminvoxStore((s) => s.transfers);
   const openHostSession = useTerminvoxStore((s) => s.openHostSession);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
+  const openSftpDirInTerminal = useTerminvoxStore((s) => s.openSftpDirInTerminal);
   const sftpInitialHostId = useTerminvoxStore((s) => s.sftpInitialHostId);
   const clearSftpInitialHostId = useTerminvoxStore((s) => s.clearSftpInitialHostId);
   const sftpTarget = useTerminvoxStore((s) => s.sftpTarget);
@@ -163,10 +192,19 @@ export function DualPaneSftpView() {
     [snapHosts]
   );
 
-  const [leftSource, setLeftSource] = useState<string>("local");
-  const [rightSource, setRightSource] = useState<string>(sshSessions[0]?.id || "");
-  const [leftPath, setLeftPath] = useState<string>("");
-  const [rightPath, setRightPath] = useState<string>(".");
+  const [leftSource, setLeftSource] = useState<string>(() =>
+    sftpTarget?.source === "local" ? "local" : "local"
+  );
+  const [rightSource, setRightSource] = useState<string>(() =>
+    sftpTarget && sftpTarget.source !== "local" ? sftpTarget.source : sshSessions[0]?.id || ""
+  );
+  const [leftPath, setLeftPath] = useState<string>(() =>
+    sftpTarget?.source === "local" ? sftpTarget.path : ""
+  );
+  const [rightPath, setRightPath] = useState<string>(() =>
+    sftpTarget && sftpTarget.source !== "local" ? sftpTarget.path : "."
+  );
+  const [bookmarksBySource, setBookmarksBySource] = useState<Record<string, string[]>>(() => loadSftpBookmarks());
   const [leftEntries, setLeftEntries] = useState<SftpEntry[]>([]);
   const [rightEntries, setRightEntries] = useState<SftpEntry[]>([]);
   const [leftFilter, setLeftFilter] = useState("");
@@ -230,17 +268,39 @@ export function DualPaneSftpView() {
     }
   };
 
+  const getBookmarkKey = (source: string): string => {
+    if (source === "local") return "local";
+    const sess = sshSessions.find((s) => s.id === source);
+    return sess?.hostId ? `host:${sess.hostId}` : source;
+  };
+
+  const toggleBookmark = (source: string, pathVal: string) => {
+    const clean = pathVal.trim();
+    if (!source || !clean) return;
+    const key = getBookmarkKey(source);
+    setBookmarksBySource((prev) => {
+      const cur = prev[key] ?? [];
+      const nextList = cur.includes(clean)
+        ? cur.filter((p) => p !== clean)
+        : [clean, ...cur].slice(0, MAX_BOOKMARKS_PER_SOURCE);
+      const nextMap = { ...prev, [key]: nextList };
+      saveSftpBookmarks(nextMap);
+      return nextMap;
+    });
+  };
+
   const applyPaneSource = (side: "left" | "right", nextSource: string) => {
     const prevSource = side === "left" ? leftSource : rightSource;
-    const prevWasLocal = prevSource === "local";
     const nextIsLocal = nextSource === "local";
-    if (prevWasLocal !== nextIsLocal) {
+    if (prevSource !== nextSource) {
       if (side === "left") {
         setLeftPath(nextIsLocal ? "" : ".");
         setLeftEntries([]);
+        setSelectedLeft(new Set());
       } else {
         setRightPath(nextIsLocal ? "" : ".");
         setRightEntries([]);
+        setSelectedRight(new Set());
       }
     }
     if (side === "left") setLeftSource(nextSource);
@@ -330,12 +390,12 @@ export function DualPaneSftpView() {
   useEffect(() => {
     if (!sftpTarget) return;
     if (sftpTarget.source === "local") {
-      if (leftSource !== "local") skipAutoLoadRef.current.left = true;
+      skipAutoLoadRef.current.left = true;
       setLeftSource("local");
       setLeftPath(sftpTarget.path);
       void loadPane("left", "local", sftpTarget.path);
     } else {
-      if (rightSource !== sftpTarget.source) skipAutoLoadRef.current.right = true;
+      skipAutoLoadRef.current.right = true;
       setRightSource(sftpTarget.source);
       setRightPath(sftpTarget.path);
       void loadPane("right", sftpTarget.source, sftpTarget.path);
@@ -396,13 +456,11 @@ export function DualPaneSftpView() {
       let uploaded = 0;
       for (const file of Array.from(files)) {
         if (file.size > MAX_BROWSER_UPLOAD_BYTES) {
-          throw new Error(`Файл "${file.name}" превышает лимит загрузки браузера (15 МБ). Используйте локальный SFTP или приложение для больших файлов.`);
+          throw new Error(`Файл "${file.name}" превышает лимит потоковой загрузки (512 МБ).`);
         }
         const safeName = sanitizeFileName(file.name);
-        const buf = new Uint8Array(await file.arrayBuffer());
-        const b64 = toBase64(buf);
         const target = dirPath.endsWith("/") ? `${dirPath}${safeName}` : `${dirPath}/${safeName}`;
-        await backend.sftpWriteFile(source, target, b64, false, "base64");
+        await backend.sftpUploadBlob(source, target, file);
         uploaded += 1;
       }
       reportStatus(`Загружено файлов: ${uploaded}`);
@@ -410,13 +468,6 @@ export function DualPaneSftpView() {
     } catch (err) {
       reportStatus(err instanceof Error ? err.message : String(err), true);
     }
-  };
-
-  const triggerBrowserDownload = (fileName: string, bytes: Uint8Array) => {
-    const safeName = sanitizeFileName(fileName);
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
-    downloadBlobFile(safeName, new Blob([copy]));
   };
 
   const handleTransfer = async (fromSide: "left" | "right", entry: SftpEntry) => {
@@ -450,10 +501,8 @@ export function DualPaneSftpView() {
           reportStatus(`Скачан локально: ${targetPath}`);
           void loadPane(toSide, dst, dstDir);
         } else if (localFsCloudDisabled || !dst) {
-          const file = await backend.sftpReadFile(src, entry.path, "base64");
-          const bytes =
-            file.encoding === "base64" ? fromBase64(file.content) : new TextEncoder().encode(file.content);
-          triggerBrowserDownload(safeName, bytes);
+          const blob = await backend.sftpDownloadBlob(src, entry.path);
+          downloadBlobFile(safeName, blob);
           reportStatus(`Скачивание начато: ${safeName}`);
         } else {
           const sep = dstDir.includes("\\") ? "\\" : "/";
@@ -529,10 +578,24 @@ export function DualPaneSftpView() {
   };
 
   useEffect(() => {
-    if (section !== "sftp" || editorTarget || mkdirTarget || renameTarget || deleteTarget || batchDeleteTarget || previewTarget) {
+    if (
+      section !== "sftp" ||
+      editorTarget ||
+      mkdirTarget ||
+      newFileTarget ||
+      renameTarget ||
+      deleteTarget ||
+      batchDeleteTarget ||
+      chmodTarget ||
+      previewTarget
+    ) {
       return;
     }
     const onKey = (e: KeyboardEvent) => {
+      const stStore = useTerminvoxStore.getState();
+      if (stStore.paletteOpen || stStore.shortcutsOpen || stStore.hostModalOpen || stStore.settingsOpen) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -607,17 +670,19 @@ export function DualPaneSftpView() {
       <div
         onMouseDown={() => setActiveSide(side)}
         onDragEnter={(e) => {
-          if (!isDropZone) return;
+          const hasCrossDrag = Array.from(e.dataTransfer.types).includes(SFTP_DRAG_MIME);
+          if (!isDropZone && !hasCrossDrag) return;
           e.preventDefault();
           dragDepthRef.current[side] += 1;
           setDragHoverSide(side);
         }}
         onDragOver={(e) => {
-          if (!isDropZone) return;
+          const hasCrossDrag = Array.from(e.dataTransfer.types).includes(SFTP_DRAG_MIME);
+          if (!isDropZone && !hasCrossDrag) return;
           e.preventDefault();
         }}
         onDragLeave={() => {
-          if (!isDropZone) return;
+          if (dragDepthRef.current[side] === 0) return;
           dragDepthRef.current[side] = Math.max(0, dragDepthRef.current[side] - 1);
           if (dragDepthRef.current[side] === 0) {
             setDragHoverSide((cur) => (cur === side ? null : cur));
@@ -703,12 +768,30 @@ export function DualPaneSftpView() {
               Вверх
             </Button>
             {source && (
-              <Button size="sm" onClick={() => void loadPane(side, source, pathVal)}>
-                Обновить
-              </Button>
+              <>
+                <Button
+                  size="sm"
+                  variant={(bookmarksBySource[getBookmarkKey(source)] ?? []).includes(pathVal.trim()) ? "filled" : "glass"}
+                  title="Закладка текущей папки"
+                  aria-label="Закладка текущей папки"
+                  onClick={() => toggleBookmark(source, pathVal)}
+                >
+                  ★
+                </Button>
+                <Button size="sm" onClick={() => void loadPane(side, source, pathVal)}>
+                  Обновить
+                </Button>
+              </>
             )}
             {source && source !== "local" && (
               <>
+                <Button
+                  size="sm"
+                  title="Открыть текущую папку в терминале (cd)"
+                  onClick={() => openSftpDirInTerminal(source, pathVal)}
+                >
+                  В терминал
+                </Button>
                 <Button
                   size="sm"
                   onClick={() => {
@@ -730,6 +813,31 @@ export function DualPaneSftpView() {
               </>
             )}
           </div>
+          {source && (bookmarksBySource[getBookmarkKey(source)] ?? []).length > 0 && (
+            <div className="tvx-no-scrollbar" style={{ display: "flex", alignItems: "center", gap: 6, overflowX: "auto" }}>
+              <span style={{ fontSize: 11, color: "var(--tvx-muted)", flexShrink: 0 }}>Закладки:</span>
+              {(bookmarksBySource[getBookmarkKey(source)] ?? []).map((bm) => (
+                <button
+                  key={bm}
+                  type="button"
+                  onClick={() => void loadPane(side, source, bm)}
+                  style={{
+                    border: "1px solid var(--tvx-border)",
+                    background: pathVal === bm ? "var(--tvx-accent-soft)" : "var(--tvx-subtle)",
+                    color: pathVal === bm ? "var(--tvx-accent)" : "var(--tvx-text-secondary)",
+                    fontFamily: "var(--tvx-mono)",
+                    fontSize: 11,
+                    padding: "1px 7px",
+                    borderRadius: 6,
+                    cursor: "pointer",
+                    flexShrink: 0,
+                  }}
+                >
+                  {bm}
+                </button>
+              ))}
+            </div>
+          )}
           {source && !(source === "local" && localFsCloudDisabled) && (
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
               <div className="tvx-no-scrollbar" style={{ display: "flex", alignItems: "center", gap: 4, overflowX: "auto", minWidth: 0, flex: 1 }}>
@@ -1200,6 +1308,25 @@ export function DualPaneSftpView() {
           size="md"
           footer={
             <div style={{ display: "flex", gap: 8 }}>
+              {previewTarget.source !== "local" &&
+                !previewTarget.entry.isDirectory &&
+                /\.svg$/i.test(previewTarget.entry.name) && (
+                  <Button
+                    variant="filled"
+                    onClick={async () => {
+                      const pt = previewTarget;
+                      setPreviewTarget(null);
+                      try {
+                        const file = await backend.sftpReadFile(pt.source, pt.entry.path, "utf8");
+                        setEditorTarget({ sessionId: pt.source, path: file.path, content: file.content });
+                      } catch (err) {
+                        reportStatus(err instanceof Error ? err.message : String(err), true);
+                      }
+                    }}
+                  >
+                    Открыть в редакторе
+                  </Button>
+                )}
               {previewTarget.source !== "local" && (
                 <Button
                   onClick={() => {

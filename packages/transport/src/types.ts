@@ -228,6 +228,12 @@ export interface TerminvoxBackend {
   sftpChmod(sessionId: string, remotePath: string, octalMode: string): Promise<void>;
   sftpUploadLocal(sessionId: string, localPath: string, remotePath: string): Promise<{ bytes: number }>;
   sftpDownloadLocal(sessionId: string, remotePath: string, localPath: string): Promise<{ bytes: number }>;
+  sftpDownloadBlob(sessionId: string, remotePath: string): Promise<Blob>;
+  sftpUploadBlob(
+    sessionId: string,
+    remotePath: string,
+    data: Blob | ArrayBuffer | Uint8Array
+  ): Promise<{ bytes: number }>;
   sftpTransferRemoteToRemote(
     srcSessionId: string,
     srcPath: string,
