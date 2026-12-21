@@ -4,9 +4,9 @@
 
 ---
 
-## [Unreleased]
+## `v2.10.1` — Mobile Settings 2×2 Grid, SFTP 3-Stage Pipeline, PowerShell `|ps` & Gateway Hardening
 
-### Улучшения и укрепления после `v2.10.0` (Sprints 17–21)
+### Исправления и укрепления (`@terminvox/core`, `@terminvox/transport`, `@terminvox/gateway`, `@terminvox/desktop`)
 - **Журнал аудита и блокировки аккаунта (`SettingsAuditPanel.tsx`, `SettingsAccountModal.tsx`):** журнал аудита вынесен в `apps/desktop/src/components/settings/SettingsAuditPanel.tsx` (с защитой от non-finite timestamp и busy-локом `Обновить`); в `SettingsAccountModal.tsx` добавлены блокировки повторных действий `busy`, `revokingId` и `revokingOthers`.
 - **Сниппеты, PowerShell-экранирование и декомпозиция (`template.ts`, `StarterPacksModal.tsx`, `SnippetsMultiExecView.tsx`):**
   - Фильтр `|ps` экранирует ASCII `'` и типографские одиночные кавычки PowerShell (`\u2018`, `\u2019`, `\u201a`, `\u201b`).
@@ -22,6 +22,13 @@
   - `tunnelManager.ts`: `try/catch` вокруг `client.forwardOut` (`-L`/`-D`) и записи SOCKS5, ограничение half-open сокетов `failSocks` (`finish` + `2s` guard), неблокирующий `stop()` с таймаутом `2s`.
   - `authManager.ts`: пропуск повреждённых записей в `users.json` и `auth-sessions.json` без потери валидных сессий.
   - `wsTransport.ts`: отложенное открытие WS при смене origin в `setBaseUrl()` до ответа `health()`, `unref()` таймеров переподключения/рукопожатия и срез `ArrayBuffer` без лишнего копирования в `sftpUploadBlob()`.
+
+### Верификация `v2.10.1`
+- `typecheck`: `0` ошибок (все 5 workspaces).
+- Автотесты: `@terminvox/core` (`27/27`), `@terminvox/transport` (`12/12`), `@terminvox/gateway` (`36/36`), `@terminvox/desktop` (`47/47`, 7 файлов), `@terminvox/cli` (`10/10`) — итого **132/132**.
+- Rust: `cargo clippy --all-targets -- -D warnings` (`0` замечаний) и `cargo test` (**17/17**).
+- `npm run build`, `npm run unslop` (`0` находок в `47` файлах), `npm audit --omit=dev --audit-level=high` (`0 vulnerabilities`).
+- Двухфазный `npm run test:e2e` (локальный + hardened Bastion, вкл. 4/4 мобильных вкладок настроек): **0 ошибок консоли/страницы/HTTP**.
 
 ---
 

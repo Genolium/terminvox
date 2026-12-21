@@ -1,4 +1,4 @@
-# Аудит надёжности и безопасности Terminvox (`v2.10.0`)
+# Аудит надёжности и безопасности Terminvox (`v2.10.1`)
 
 Документ фиксирует результаты помодульных аудитов (`v2.3.0` → `v2.4.0` → `v2.5.0` → `v2.6.0`) всех 6 компонентов (`@terminvox/core`, `@terminvox/transport`, `@terminvox/gateway`, `@terminvox/cli`, `@terminvox/desktop`, `src-tauri`) на гонки состояний, утечки ресурсов, необработанные исключения, проблемы с кодировками/часовыми поясами, производительность и уязвимости OWASP Top 10.
 
@@ -225,10 +225,10 @@
 
 ---
 
-## 11. Усиления седьмого этапа (после `v2.10.0`, Sprints 17–20)
+## 11. Усиления седьмого этапа и верификация (`v2.10.1`)
 
 - **Сниппеты и PowerShell (`template.ts`, `StarterPacksModal.tsx`, `SnippetsMultiExecView.tsx`):** фильтр `|ps` экранирует ASCII `'` и типографские одиночные кавычки PowerShell (`\u2018`, `\u2019`, `\u201a`, `\u201b`); выделена переиспользуемая `renderSnippetPartial()` для сохранения `{{host.*}}`; модалка библиотеки шаблонов вынесена в `StarterPacksModal.tsx`; добавлены re-entry блокировки `installingStarter` и `running`.
 - **SSH/SFTP/LocalShell (`sshManager.ts`, `sftpManager.ts`, `localShellManager.ts`):** `sanitizeShellEnv` (`<= 128`, отбрасывание `CR`/`LF`/`NUL`), выравнивание `keepAliveSec` (`0..3600`), уничтожение `sockStream` при ошибке подключения, 3-ступенчатый `pipeline(upstream, limiter, ws)` с очисткой всех потоков по idle-таймауту, `assertValidLocalPath` в `listLocal`, изоляция устаревшего `stdout`/`stderr` по ссылке `session` и безопасная запись `safeWrite`.
 - **TunnelManager и AuthManager (`tunnelManager.ts`, `authManager.ts`):** `try/catch` вокруг `client.forwardOut` (`-L`/`-D`) и записи SOCKS5, ограничение half-open сокетов `failSocks` (`finish` + `2s` guard), неблокирующий `stop()` (`2s`), фильтрация повреждённых/null записей в `users.json` и `auth-sessions.json`.
-- **Транспорт и мобильный UI (`wsTransport.ts`, `SettingsAccountModal.tsx`, `SettingsSecurityTab.tsx`, `app.css`):** отложенное открытие WS при смене origin до ответа `health()`, `unref()` таймеров, zero-extra-copy срез `ArrayBuffer` в `sftpUploadBlob()`, вынос `SettingsSecurityTab.tsx` (замена неопределённого токена `--tvx-surface-soft` → `--tvx-subtle`), 2×2 мобильная сетка вкладок (`44px`, `@media (hover: hover)`) и регрессионный E2E-контроль.
-- **Верификация:** `typecheck` exit `0`, **132/132 JS-тестов** (`core` `27/27`, `transport` `12/12`, `gateway` `36/36`, `desktop` `47/47`, `cli` `10/10`), `cargo clippy --all-targets -- -D warnings` (`0` замечаний), `cargo test` (**17/17**), `npm run build` exit `0`, `npm run unslop` (`0` находок в `46` файлах), `npm audit --omit=dev --audit-level=high` (`0 vulnerabilities`), двухфазный `npm run test:e2e` exit `0` (`0` ошибок консоли/страницы/HTTP).
+- **Транспорт и мобильный UI (`wsTransport.ts`, `SettingsAccountModal.tsx`, `SettingsAuditPanel.tsx`, `SettingsSecurityTab.tsx`, `app.css`):** отложенное открытие WS при смене origin до ответа `health()`, `unref()` таймеров, zero-extra-copy срез `ArrayBuffer` в `sftpUploadBlob()`, вынос `SettingsSecurityTab.tsx` (замена неопределённого токена `--tvx-surface-soft` → `--tvx-subtle`) и `SettingsAuditPanel.tsx` (защита от non-finite timestamp и busy-лок `Обновить`), блокировки `busy`/`revokingId`/`revokingOthers` в аккаунте, 2×2 мобильная сетка вкладок (`44px`, `@media (hover: hover)`) и регрессионный E2E-контроль.
+- **Верификация:** `typecheck` exit `0`, **132/132 JS-тестов** (`core` `27/27`, `transport` `12/12`, `gateway` `36/36`, `desktop` `47/47`, `cli` `10/10`), `cargo clippy --all-targets -- -D warnings` (`0` замечаний), `cargo test` (**17/17**), `npm run build` exit `0`, `npm run unslop` (`0` находок в `47` файлах), `npm audit --omit=dev --audit-level=high` (`0 vulnerabilities`), двухфазный `npm run test:e2e` exit `0` (`0` ошибок консоли/страницы/HTTP).
