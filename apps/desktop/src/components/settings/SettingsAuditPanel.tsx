@@ -104,7 +104,7 @@ export function SettingsAuditPanel() {
             size="sm"
             value={auditQuery}
             onValueChange={setAuditQuery}
-            placeholder="Действие, цель или email..."
+            placeholder="Поиск в аудите..."
           />
         </div>
         {(
