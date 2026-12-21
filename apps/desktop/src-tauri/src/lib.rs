@@ -76,7 +76,7 @@ const MAX_LOCAL_TRANSFER_BYTES: u64 = 7 * 1024 * 1024;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MAX_LOCAL_FS_ENTRIES: usize = 5_000;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-const MAX_LOCAL_BASE64_INPUT_BYTES: usize = ((MAX_LOCAL_TRANSFER_BYTES as usize + 2) / 3) * 4 + 1024;
+const MAX_LOCAL_BASE64_INPUT_BYTES: usize = (MAX_LOCAL_TRANSFER_BYTES as usize).div_ceil(3) * 4 + 1024;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn strip_windows_verbatim_prefix_str(raw: &str) -> String {
@@ -139,7 +139,7 @@ fn decode_utf8_streaming(pending: &mut Vec<u8>) -> String {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -167,12 +167,12 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     }
 
     let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if cleaned.len() % 4 != 0 {
+    if !cleaned.len().is_multiple_of(4) {
         return Err("Invalid base64 length".to_string());
     }
     let total_chunks = cleaned.len() / 4;
     let mut out = Vec::with_capacity(total_chunks * 3);
-    for (idx, chunk) in cleaned.chunks_exact(4).enumerate() {
+    for (idx, chunk) in cleaned.as_chunks::<4>().0.iter().enumerate() {
         let is_last = idx + 1 == total_chunks;
         if chunk[0] == b'=' || chunk[1] == b'=' {
             return Err("Invalid base64 padding".to_string());

@@ -10,9 +10,11 @@ import {
   clampRemoteHlc,
   compactVaultSnapshot,
   compareHlc,
+  computeOpenSshPubKeyFingerprint,
   decryptPayload,
   deriveMasterKey,
   deriveMasterKeyAsync,
+  detectPrivateKeyAlgorithm,
   encryptPayload,
   exportHostsToOpenSshConfig,
   extractSnippetParams,
@@ -1502,5 +1504,30 @@ Host * !bastion
 
     const longStr = `"${"a".repeat(220)}"`;
     expect(highlightTerminalLine(`{"payload":${longStr}}`)).toContain(`\x1b[32m${longStr}\x1b[`);
+  });
+
+  it("Sprint 5: computes OpenSSH SHA256 fingerprints in pure JS and detects private key algorithms", () => {
+    // Known synthetic blob "hello" -> SHA-256 base64 = "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ"
+    const pubHello = `ssh-ed25519 ${toBase64(new TextEncoder().encode("hello"))} ops@box`;
+    expect(computeOpenSshPubKeyFingerprint(pubHello)).toBe(
+      "SHA256:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ"
+    );
+    expect(computeOpenSshPubKeyFingerprint("ssh-ed25519")).toBeNull();
+    expect(computeOpenSshPubKeyFingerprint("")).toBeNull();
+    expect(computeOpenSshPubKeyFingerprint("ssh-ed25519 !!!invalid-b64!!!")).toBeNull();
+
+    expect(detectPrivateKeyAlgorithm("-----BEGIN RSA PRIVATE KEY-----\n...")).toBe("rsa");
+    expect(detectPrivateKeyAlgorithm("-----BEGIN EC PRIVATE KEY-----\n...")).toBe("ecdsa");
+    expect(detectPrivateKeyAlgorithm("-----BEGIN PRIVATE KEY-----\n...", "ssh-rsa AAAA test")).toBe("rsa");
+    expect(detectPrivateKeyAlgorithm("-----BEGIN PRIVATE KEY-----\n...", "ecdsa-sha2-nistp256 AAAA test")).toBe("ecdsa");
+
+    const enc = new TextEncoder();
+    const mkOpenSshKey = (algoStr: string) => {
+      const payload = enc.encode(`openssh-key-v1\0\0\0\0\x04none\0\0\0\0${algoStr}\0\0`);
+      return `-----BEGIN OPENSSH PRIVATE KEY-----\n${toBase64(payload)}\n-----END OPENSSH PRIVATE KEY-----`;
+    };
+    expect(detectPrivateKeyAlgorithm(mkOpenSshKey("ssh-rsa"))).toBe("rsa");
+    expect(detectPrivateKeyAlgorithm(mkOpenSshKey("ecdsa-sha2-nistp256"))).toBe("ecdsa");
+    expect(detectPrivateKeyAlgorithm(mkOpenSshKey("ssh-ed25519"))).toBe("ed25519");
   });
 });

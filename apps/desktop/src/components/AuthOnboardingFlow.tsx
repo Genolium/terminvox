@@ -249,7 +249,7 @@ export function AuthOnboardingFlow() {
                       <div style={{ flex: 1 }}>
                         <Input id="onb-srv" size="sm" style={{ width: "100%" }} value={syncServerUrl} onValueChange={setSyncServerUrl} />
                       </div>
-                      <Button size="sm" onClick={() => void refreshGatewayHealth()}>
+                      <Button type="button" size="sm" onClick={() => void refreshGatewayHealth()}>
                         Проверить
                       </Button>
                     </div>
@@ -365,25 +365,53 @@ export function AuthOnboardingFlow() {
                   />
                 </div>
 
-                <div style={{ display: "flex", gap: 4 }}>
-                  {[1, 2, 3, 4].map((lvl) => (
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <div style={{ display: "flex", gap: 4, flex: 1 }}>
+                    {[1, 2, 3, 4].map((lvl) => (
+                      <span
+                        key={lvl}
+                        style={{
+                          flex: 1,
+                          height: 4,
+                          borderRadius: 2,
+                          background:
+                            strengthScore >= lvl
+                              ? strengthScore <= 1
+                                ? "var(--tvx-danger)"
+                                : strengthScore <= 2
+                                  ? "var(--tvx-warning)"
+                                  : "var(--tvx-emerald)"
+                              : "var(--tvx-border)",
+                        }}
+                      />
+                    ))}
+                  </div>
+                  {masterPassword.length > 0 && (
                     <span
-                      key={lvl}
+                      role="status"
+                      aria-live="polite"
                       style={{
-                        flex: 1,
-                        height: 4,
-                        borderRadius: 2,
-                        background:
-                          strengthScore >= lvl
-                            ? strengthScore <= 1
-                              ? "var(--tvx-danger)"
-                              : strengthScore <= 2
-                                ? "var(--tvx-warning)"
-                                : "var(--tvx-emerald)"
-                            : "var(--tvx-border)",
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        minWidth: 72,
+                        textAlign: "right",
+                        color:
+                          strengthScore <= 1
+                            ? "var(--tvx-danger)"
+                            : strengthScore <= 2
+                              ? "var(--tvx-warning)"
+                              : "var(--tvx-emerald)",
                       }}
-                    />
-                  ))}
+                    >
+                      {strengthScore <= 1
+                        ? "Слабый"
+                        : strengthScore === 2
+                          ? "Средний"
+                          : strengthScore === 3
+                            ? "Хороший"
+                            : "Надёжный"}
+                    </span>
+                  )}
                 </div>
 
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -476,7 +504,7 @@ export function AuthOnboardingFlow() {
                 </div>
               )}
 
-              {error && <div style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{error}</div>}
+              {error && <div role="alert" style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>{error}</div>}
 
               <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                 <Button type="button" onClick={() => setStep(2)}>

@@ -402,3 +402,61 @@ export function verifyEnvelopeDigest(
     return false;
   }
 }
+
+/**
+ * Computes the standard OpenSSH SHA256 fingerprint synchronously using pure-JS @noble/hashes/sha256.
+ * Works identically across HTTP, HTTPS, Node, and native Tauri runtimes.
+ */
+export function computeOpenSshPubKeyFingerprint(publicKey: string): string | null {
+  const parts = publicKey.trim().split(/\s+/);
+  const b64 = parts.length >= 2 ? parts[1] : "";
+  if (!b64) return null;
+  try {
+    const bytes = fromBase64(b64);
+    if (bytes.length === 0) return null;
+    const digest = sha256(bytes);
+    return `SHA256:${toBase64(digest).replace(/=+$/, "")}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Detects OpenSSH key algorithm from an optional public key or PEM / openssh-key-v1 private key header.
+ */
+export function detectPrivateKeyAlgorithm(
+  privateKeyPem: string,
+  publicKey?: string
+): "ed25519" | "rsa" | "ecdsa" {
+  const pubTrimmed = (publicKey ?? "").trim();
+  if (pubTrimmed.includes("ssh-rsa")) return "rsa";
+  if (pubTrimmed.includes("ecdsa-sha2-")) return "ecdsa";
+  if (pubTrimmed.includes("ssh-ed25519")) return "ed25519";
+
+  const privTrimmed = privateKeyPem.trim();
+  if (privTrimmed.includes("RSA PRIVATE KEY")) return "rsa";
+  if (privTrimmed.includes("EC PRIVATE KEY")) return "ecdsa";
+
+  const opensshMatch = privTrimmed.match(
+    /-----BEGIN OPENSSH PRIVATE KEY-----([\s\S]*?)-----END OPENSSH PRIVATE KEY-----/
+  );
+  if (opensshMatch) {
+    try {
+      const b64 = opensshMatch[1].replace(/\s+/g, "");
+      const bytes = fromBase64(b64);
+      const limit = Math.min(bytes.length, 1024);
+      let ascii = "";
+      for (let i = 0; i < limit; i++) {
+        ascii += String.fromCharCode(bytes[i]);
+      }
+      if (ascii.startsWith("openssh-key-v1\0")) {
+        if (ascii.includes("ssh-rsa")) return "rsa";
+        if (ascii.includes("ecdsa-sha2-")) return "ecdsa";
+        if (ascii.includes("ssh-ed25519")) return "ed25519";
+      }
+    } catch {
+      // Fall back to default below on malformed base64
+    }
+  }
+  return "ed25519";
+}

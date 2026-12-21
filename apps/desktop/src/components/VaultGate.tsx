@@ -17,7 +17,7 @@ export function VaultGate() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!password) return;
+    if (!password || busy) return;
     setBusy(true);
     setError(null);
     try {
@@ -25,11 +25,14 @@ export function VaultGate() {
       setPassword("");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const isNetworkErr = /fetch|network|502|503|504|500|HTTP 5\d\d|ECONN|Failed to fetch/i.test(msg);
+      const isAuthErr = /401|403|unauthorized|токен|сесс/i.test(msg);
+      const isNetworkErr = /fetch|network|timeout|abort|502|503|504|500|HTTP 5\d\d|ECONN|Failed to fetch/i.test(msg);
       setError(
-        isNetworkErr
-          ? `Ошибка подключения к шлюзу: ${msg}`
-          : "Неверный мастер-пароль. Расшифровка XChaCha20-Poly1305 отклонена."
+        isAuthErr
+          ? "Сессия истекла или отозвана. Выполните сброс и войдите заново."
+          : isNetworkErr
+            ? `Ошибка подключения к шлюзу: ${msg}`
+            : "Неверный мастер-пароль. Расшифровка XChaCha20-Poly1305 отклонена."
       );
     } finally {
       setBusy(false);
@@ -101,7 +104,7 @@ export function VaultGate() {
               <Button type="button" destructive onClick={() => setConfirmResetOpen(true)}>
                 Сбросить / Выйти
               </Button>
-              <Button type="submit" variant="filled" loading={busy}>
+              <Button type="submit" variant="filled" loading={busy} disabled={busy || !password}>
                 Разблокировать
               </Button>
             </div>

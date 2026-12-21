@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { Button, Checkbox, Input, Modal, SearchField } from "glisse";
+import { Button, Checkbox, Dialog, Input, Modal, SearchField } from "glisse";
 import {
   extractSnippetParams,
   parseSafeJson,
@@ -8,11 +8,19 @@ import {
   renderSnippet,
   resolveEffectiveHostConfig,
   tickHlc,
+  type HostConfig,
   type SnippetRecord,
 } from "@terminvox/core";
 import type { MultiExecItemResult } from "@terminvox/transport";
 import { backend, buildSshHostConnectPayload, formatLocalDateStamp, getActiveTabSessionId, useTerminvoxStore } from "../store/useTerminvoxStore";
+import { copyTextSafe } from "../utils/clipboard";
 import { downloadTextFile } from "../utils/downloadBlob";
+import { buildDiffSummary, escapeMarkdownFence } from "../utils/textHelpers";
+import { isDangerousPaste } from "./terminal/xtermHelpers";
+
+const HOST_PLACEHOLDER_RE = /\{\{\s*host\./i;
+const MULTIEXEC_DANGER_RE =
+  /\b(?:reboot|shutdown|poweroff|halt|systemctl\s+(?:stop|restart|disable)|kill\s+-9|mkfs|dd\s+if=|rm\s+-[^\n]*r)\b/i;
 
 export function SnippetsMultiExecView() {
   const { snapHosts, snapSnippets, snapKnownHosts, defaultVaultId } = useTerminvoxStore(
@@ -64,7 +72,10 @@ export function SnippetsMultiExecView() {
   const [folderFilter, setFolderFilter] = useState("all");
   const [confirmDeleteSnippetId, setConfirmDeleteSnippetId] = useState<string | null>(null);
   const [paramSnippet, setParamSnippet] = useState<SnippetRecord | null>(null);
+  const [paramTarget, setParamTarget] = useState<"terminal" | "multiexec">("terminal");
   const [paramValues, setParamValues] = useState<Record<string, string>>({});
+  const [confirmMultiOpen, setConfirmMultiOpen] = useState(false);
+  const [showDiff, setShowDiff] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const { hostTemplateContext, resolvedHostForTemplate } = useMemo(() => {
@@ -125,16 +136,62 @@ export function SnippetsMultiExecView() {
     [snapKnownHosts]
   );
 
-  const handleRunMultiExec = async () => {
-    if (!multiCmd.trim() || activeSelectedIds.length === 0) return;
+  const selectedTargetHosts = useMemo(
+    () => hosts.filter((h) => activeSelectedIds.includes(h.id)),
+    [hosts, activeSelectedIds]
+  );
+
+  const prodSelectedHosts = useMemo(
+    () => selectedTargetHosts.filter((h) => h.environment === "prod"),
+    [selectedTargetHosts]
+  );
+
+  const isDestructiveMultiCmd = useMemo(
+    () => isDangerousPaste(multiCmd) || MULTIEXEC_DANGER_RE.test(multiCmd),
+    [multiCmd]
+  );
+
+  const executeMultiExec = async () => {
+    if (!multiCmd.trim() || selectedTargetHosts.length === 0) return;
     recordCommand(multiCmd);
     setMultiError(null);
     setRunning(true);
     try {
       const snap = useTerminvoxStore.getState().snapshot;
-      const targets = hosts
-        .filter((h) => activeSelectedIds.includes(h.id))
-        .map((h) => {
+      const gMap = new Map(snap.groups.map((g) => [g.id, g]));
+      const iMap = new Map(snap.identities.map((i) => [i.id, i]));
+      const kMap = new Map(snap.keys.map((k) => [k.id, k]));
+
+      if (HOST_PLACEHOLDER_RE.test(multiCmd)) {
+        // Group hosts by their individually rendered command so per-host {{host.*}} placeholders expand accurately
+        const grouped = new Map<string, Array<{ hostId: string; label: string; host: ReturnType<typeof buildSshHostConnectPayload> }>>();
+        for (const h of selectedTargetHosts) {
+          const eff = resolveEffectiveHostConfig(h, gMap, iMap, kMap, snap.defaultThemeId);
+          const resolvedHost: HostConfig = { ...h, username: eff.username || h.username };
+          const renderedCmd = renderSnippet(multiCmd, {}, resolvedHost);
+          const known = knownByEndpoint.get(`${h.address}:${h.port}`);
+          const target = {
+            hostId: h.id,
+            label: h.label,
+            host: buildSshHostConnectPayload(snap, h, !known),
+          };
+          const bucket = grouped.get(renderedCmd) ?? [];
+          bucket.push(target);
+          grouped.set(renderedCmd, bucket);
+        }
+        const batches = await Promise.all(
+          Array.from(grouped.entries()).map(([cmdStr, tgts]) => backend.runMultiExec(tgts, cmdStr))
+        );
+        const byHostId = new Map<string, MultiExecItemResult>();
+        for (const batch of batches) {
+          for (const item of batch) byHostId.set(item.hostId, item);
+        }
+        const ordered = selectedTargetHosts
+          .map((h) => byHostId.get(h.id))
+          .filter((r): r is MultiExecItemResult => Boolean(r));
+        setMultiResults(ordered);
+      } else {
+        const targets = selectedTargetHosts.map((h) => {
           const known = knownByEndpoint.get(`${h.address}:${h.port}`);
           return {
             hostId: h.id,
@@ -142,14 +199,42 @@ export function SnippetsMultiExecView() {
             host: buildSshHostConnectPayload(snap, h, !known),
           };
         });
-
-      const res = await backend.runMultiExec(targets, multiCmd);
-      setMultiResults(res);
+        const res = await backend.runMultiExec(targets, multiCmd);
+        setMultiResults(res);
+      }
+      setShowDiff(false);
     } catch (err) {
       setMultiError(err instanceof Error ? err.message : String(err));
     } finally {
       setRunning(false);
     }
+  };
+
+  const handleRunMultiExec = async () => {
+    if (!multiCmd.trim() || selectedTargetHosts.length === 0) return;
+    if (prodSelectedHosts.length > 0 || isDestructiveMultiCmd) {
+      setConfirmMultiOpen(true);
+      return;
+    }
+    await executeMultiExec();
+  };
+
+  const formatCombinedOutput = (r: MultiExecItemResult): string => {
+    if (r.stdout && r.stderr) return `${r.stdout}\n--- STDERR ---\n${r.stderr}`;
+    return r.stdout || r.stderr || r.error || "";
+  };
+
+  const sendSnippetToMultiExec = (snip: SnippetRecord) => {
+    const userParams = extractSnippetParams(snip.script).filter((p) => !HOST_PLACEHOLDER_RE.test(`{{${p.name}}}`));
+    if (userParams.length > 0) {
+      const defaults: Record<string, string> = {};
+      for (const p of userParams) defaults[p.name] = p.defaultValue;
+      setParamValues(defaults);
+      setParamTarget("multiexec");
+      setParamSnippet(snip);
+      return;
+    }
+    setMultiCmd(snip.script);
   };
 
   const launchSnippet = (snip: SnippetRecord) => {
@@ -160,6 +245,7 @@ export function SnippetsMultiExecView() {
       const defaults: Record<string, string> = {};
       for (const p of params) defaults[p.name] = p.defaultValue;
       setParamValues(defaults);
+      setParamTarget("terminal");
       setParamSnippet(snip);
       return;
     }
@@ -444,7 +530,7 @@ export function SnippetsMultiExecView() {
                   >
                     Изм.
                   </Button>
-                  <Button size="sm" onClick={() => setMultiCmd(renderSnippet(snip.script, hostTemplateContext, resolvedHostForTemplate))}>
+                  <Button size="sm" onClick={() => sendSnippetToMultiExec(snip)}>
                     В MultiExec
                   </Button>
                   <Button size="sm" variant="filled" onClick={() => launchSnippet(snip)}>
@@ -572,17 +658,29 @@ export function SnippetsMultiExecView() {
           </Button>
           {multiResults.length > 0 && (
             <>
+              {multiResults.length >= 2 && (
+                <Button
+                  size="sm"
+                  variant={showDiff ? "filled" : "glass"}
+                  onClick={() => setShowDiff((v) => !v)}
+                >
+                  Сравнить с базой (Diff)
+                </Button>
+              )}
               <Button
                 size="sm"
                 onClick={() => {
+                  const cmdFence = escapeMarkdownFence(multiCmd);
                   const md = [
                     `# Отчёт MultiExec (${formatLocalDateStamp()})`,
-                    `Команда: \`${multiCmd}\``,
+                    `Команда:\n${cmdFence}sh\n${multiCmd}\n${cmdFence}`,
                     "",
-                    ...multiResults.map(
-                      (r) =>
-                        `## ${r.label} (${r.error ? `Error: ${r.error}` : `exit ${r.exitCode}, ${r.durationMs} мс`})\n\`\`\`text\n${r.stdout || r.stderr || r.error || ""}\n\`\`\``
-                    ),
+                    ...multiResults.map((r) => {
+                      const body = formatCombinedOutput(r);
+                      const fence = escapeMarkdownFence(body);
+                      const header = r.error ? `Error: ${r.error}` : `exit ${r.exitCode}, ${r.durationMs} мс`;
+                      return `## ${r.label} (${header})\n${fence}text\n${body}\n${fence}`;
+                    }),
                   ].join("\n");
                   downloadTextFile(`multiexec-${formatLocalDateStamp()}.md`, md, "text/markdown");
                 }}
@@ -641,38 +739,94 @@ export function SnippetsMultiExecView() {
         )}
 
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {multiResults.map((r) => (
-            <div
-              key={r.hostId}
-              style={{
-                padding: 12,
-                borderRadius: 10,
-                border: "1px solid var(--tvx-border)",
-                background: "var(--tvx-bg)",
-                fontFamily: "var(--tvx-mono)",
-                fontSize: 12,
-              }}
-            >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 6 }}>
-                <span style={{ fontWeight: 600 }}>{r.label}</span>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span style={{ color: r.exitCode === 0 ? "var(--tvx-emerald)" : "var(--tvx-danger)" }}>
-                    {r.error ? `Error: ${r.error}` : `Exit ${r.exitCode} · ${r.durationMs} мс`}
-                  </span>
-                  <Button
-                    size="sm"
-                    onClick={() => {
-                      const text = r.stdout || r.stderr || r.error || "";
-                      void navigator.clipboard?.writeText(text).catch(() => {});
-                    }}
-                  >
-                    Копировать
-                  </Button>
+          {multiResults.map((r, idx) => {
+            const combined = formatCombinedOutput(r);
+            const baselineText = idx > 0 && multiResults[0] ? formatCombinedOutput(multiResults[0]) : "";
+            const isDiffMode = showDiff && multiResults.length >= 2 && idx > 0;
+            const diffSummary = isDiffMode ? buildDiffSummary(baselineText, combined) : "";
+            const isIdentical = isDiffMode && baselineText === combined;
+            return (
+              <div
+                key={r.hostId}
+                style={{
+                  padding: 12,
+                  borderRadius: 10,
+                  border: "1px solid var(--tvx-border)",
+                  background: "var(--tvx-bg)",
+                  fontFamily: "var(--tvx-mono)",
+                  fontSize: 12,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 6, flexWrap: "wrap" }}>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <span style={{ fontWeight: 600 }}>{r.label}</span>
+                    {showDiff && multiResults.length >= 2 && idx === 0 && (
+                      <span style={{ fontSize: 10.5, padding: "1px 6px", borderRadius: 5, background: "var(--tvx-accent-soft)", color: "var(--tvx-accent)" }}>
+                        База
+                      </span>
+                    )}
+                    {isIdentical && (
+                      <span style={{ fontSize: 10.5, padding: "1px 6px", borderRadius: 5, background: "var(--tvx-subtle)", color: "var(--tvx-emerald)" }}>
+                        Идентичен базе
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span style={{ color: r.exitCode === 0 && !r.error ? "var(--tvx-emerald)" : "var(--tvx-danger)" }}>
+                      {r.error ? `Error: ${r.error}` : `Exit ${r.exitCode} · ${r.durationMs} мс`}
+                    </span>
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        void copyTextSafe(isDiffMode ? diffSummary : combined);
+                      }}
+                    >
+                      Копировать
+                    </Button>
+                  </div>
                 </div>
+                {isDiffMode ? (
+                  isIdentical ? (
+                    <div style={{ fontSize: 11.5, color: "var(--tvx-emerald)" }}>Вывод полностью совпадает с «{multiResults[0].label}».</div>
+                  ) : (
+                    <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                      {diffSummary.split("\n").map((line, li) => (
+                        <div
+                          key={li}
+                          style={{
+                            color: line.startsWith("+")
+                              ? "var(--tvx-emerald)"
+                              : line.startsWith("-")
+                                ? "var(--tvx-danger)"
+                                : "var(--tvx-text-secondary)",
+                          }}
+                        >
+                          {line}
+                        </div>
+                      ))}
+                    </pre>
+                  )
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {(r.stdout || (!r.stderr && !r.error)) && (
+                      <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", color: "var(--tvx-text-secondary)" }}>
+                        {r.stdout || ""}
+                      </pre>
+                    )}
+                    {r.stderr && (
+                      <div>
+                        <div style={{ fontSize: 10.5, fontWeight: 700, color: "var(--tvx-danger)", marginBottom: 2 }}>STDERR</div>
+                        <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", color: "var(--tvx-danger)" }}>{r.stderr}</pre>
+                      </div>
+                    )}
+                    {!r.stdout && !r.stderr && r.error && (
+                      <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", color: "var(--tvx-danger)" }}>{r.error}</pre>
+                    )}
+                  </div>
+                )}
               </div>
-              <pre style={{ whiteSpace: "pre-wrap", color: "var(--tvx-text-secondary)" }}>{r.stdout || r.stderr || r.error}</pre>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 
@@ -691,6 +845,23 @@ export function SnippetsMultiExecView() {
               variant="filled"
               onClick={() => {
                 if (!paramSnippet) return;
+                if (paramTarget === "multiexec") {
+                  // Substitute only user params while leaving {{host.*}} placeholders intact for per-host MultiExec expansion
+                  const partial = paramSnippet.script.replace(
+                    /\{\{\s*([a-zA-Z0-9_.-]+)(?:\s*\|\s*(sh|ps|json|url))?(?:\s*=\s*([^}|]*))?(?:\s*\|\s*(sh|ps|json|url))?\s*\}\}/g,
+                    (full, name: string, f1?: string, defVal?: string, f2?: string) => {
+                      if (HOST_PLACEHOLDER_RE.test(`{{${name}}}`)) return full;
+                      const rawVal = Object.prototype.hasOwnProperty.call(paramValues, name)
+                        ? paramValues[name]
+                        : (defVal ?? "");
+                      const filter = f1 || f2;
+                      return renderSnippet(`{{v${filter ? `|${filter}` : ""}}}`, { v: rawVal });
+                    }
+                  );
+                  setParamSnippet(null);
+                  setMultiCmd(partial);
+                  return;
+                }
                 const rendered = renderSnippet(
                   paramSnippet.script,
                   { ...hostTemplateContext, ...paramValues },
@@ -705,7 +876,7 @@ export function SnippetsMultiExecView() {
                 }
               }}
             >
-              Выполнить команду
+              {paramTarget === "multiexec" ? "Подставить в MultiExec" : "Выполнить команду"}
             </Button>
           </div>
         }
@@ -713,7 +884,11 @@ export function SnippetsMultiExecView() {
         {paramSnippet && (
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {extractSnippetParams(paramSnippet.script)
-              .filter((p) => !Object.prototype.hasOwnProperty.call(hostTemplateContext, p.name))
+              .filter((p) =>
+                paramTarget === "multiexec"
+                  ? !HOST_PLACEHOLDER_RE.test(`{{${p.name}}}`)
+                  : !Object.prototype.hasOwnProperty.call(hostTemplateContext, p.name)
+              )
               .map((p) => (
               <div key={p.name} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                 <label htmlFor={`param-${p.name}`} style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
@@ -729,6 +904,38 @@ export function SnippetsMultiExecView() {
           </div>
         )}
       </Modal>
+
+      <Dialog
+        open={confirmMultiOpen}
+        onOpenChange={setConfirmMultiOpen}
+        title={`Выполнить команду на ${selectedTargetHosts.length} серв.?`}
+        description={
+          [
+            prodSelectedHosts.length > 0
+              ? `Затронуты PROD-хосты: ${prodSelectedHosts.map((h) => h.label).join(", ")}.`
+              : "",
+            isDestructiveMultiCmd ? "Внимание: команда похожа на потенциально разрушительную." : "",
+            `Команда: ${multiCmd}`,
+          ]
+            .filter(Boolean)
+            .join(" ")
+        }
+        actions={
+          <>
+            <Button onClick={() => setConfirmMultiOpen(false)}>Отмена</Button>
+            <Button
+              variant="filled"
+              destructive
+              onClick={() => {
+                setConfirmMultiOpen(false);
+                void executeMultiExec();
+              }}
+            >
+              Выполнить
+            </Button>
+          </>
+        }
+      />
     </div>
   );
 }

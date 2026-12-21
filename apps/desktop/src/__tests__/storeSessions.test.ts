@@ -2,6 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { encryptPayload, type HostConfig } from "@terminvox/core";
 import type { SshSessionInfo, TerminalServerEvent } from "@terminvox/transport";
 import { applyTouchModifiers } from "../components/TouchTerminalBar";
+import { buildSshCliCommand, buildTunnelCliCommand } from "../utils/sshCommand";
 
 function createMemoryStorage(): Storage {
   const map = new Map<string, string>();
@@ -715,5 +716,113 @@ describe("Store workspace, session lifecycle, and buffer invariants", () => {
 
     // 7. TouchTerminalBar applyTouchModifiers works cleanly as no-op when inactive
     expect(applyTouchModifiers("inactive_sess", "a")).toBe("a");
+  });
+
+  it("Sprint 5: explicit tunnel lifecycle, batch host ops, deleteGroup re-parenting, and SSH CLI builders", async () => {
+    const h1 = await storeMod.useTerminvoxStore.getState().upsertHost({
+      label: "bastion",
+      address: "2001:db8::1",
+      port: 2222,
+      username: "jump",
+    });
+    const h2 = await storeMod.useTerminvoxStore.getState().upsertHost({
+      label: "target",
+      address: "10.0.0.10",
+      port: 22,
+      username: "ops",
+      jumpHostId: h1.id,
+    });
+    const rule = await storeMod.useTerminvoxStore.getState().addTunnelRule({
+      vaultId: "vault_personal",
+      label: "PG",
+      hostId: h2.id,
+      direction: "local",
+      bindAddress: "127.0.0.1",
+      localPort: 15432,
+      targetHost: "127.0.0.1",
+      targetPort: 5432,
+      autoStart: false,
+    });
+
+    const callOrder: string[] = [];
+    vi.spyOn(storeMod.backend, "stopTunnel").mockImplementation(async () => {
+      callOrder.push("stop");
+    });
+    vi.spyOn(storeMod.backend, "startTunnel").mockImplementation(async () => {
+      callOrder.push("start");
+      return {
+        ruleId: rule.id,
+        label: rule.label,
+        hostId: rule.hostId,
+        direction: rule.direction,
+        bindAddress: rule.bindAddress,
+        localPort: rule.localPort,
+        targetHost: rule.targetHost,
+        targetPort: rule.targetPort,
+        status: "active",
+        activeConnections: 0,
+        bytesRx: 0,
+        bytesTx: 0,
+        startedAt: Date.now(),
+      };
+    });
+    vi.spyOn(storeMod.backend, "listTunnels").mockResolvedValue([]);
+
+    await storeMod.useTerminvoxStore.getState().startTunnel(rule);
+    await storeMod.useTerminvoxStore.getState().stopTunnel(rule.id);
+    callOrder.length = 0;
+    await storeMod.useTerminvoxStore.getState().restartTunnel(rule);
+    expect(callOrder).toEqual(["stop", "start"]);
+
+    await storeMod.useTerminvoxStore.getState().updateTunnelRule(rule.id, { autoStart: true });
+    expect(
+      storeMod.useTerminvoxStore.getState().snapshot.tunnels.find((t) => t.id === rule.id)?.autoStart
+    ).toBe(true);
+
+    // Nested group re-parenting on deleteGroup
+    const rootGrp = await storeMod.useTerminvoxStore.getState().upsertGroup({ name: "Root" });
+    const midGrp = await storeMod.useTerminvoxStore.getState().upsertGroup({
+      name: "Mid",
+      parentId: rootGrp.id,
+    });
+    const leafGrp = await storeMod.useTerminvoxStore.getState().upsertGroup({
+      name: "Leaf",
+      parentId: midGrp.id,
+    });
+    await storeMod.useTerminvoxStore.getState().batchMoveHostsToGroup([h1.id, h2.id], midGrp.id);
+    expect(
+      storeMod.useTerminvoxStore
+        .getState()
+        .snapshot.hosts.filter((h) => !h.deleted)
+        .every((h) => h.groupId === midGrp.id)
+    ).toBe(true);
+
+    await storeMod.useTerminvoxStore.getState().deleteGroup(midGrp.id);
+    const afterDelSnap = storeMod.useTerminvoxStore.getState().snapshot;
+    expect(afterDelSnap.groups.find((g) => g.id === leafGrp.id)?.parentId).toBe(rootGrp.id);
+    expect(afterDelSnap.hosts.find((h) => h.id === h1.id)?.groupId).toBe(rootGrp.id);
+
+    await storeMod.useTerminvoxStore.getState().batchDeleteHosts([h1.id, h2.id]);
+    expect(
+      storeMod.useTerminvoxStore.getState().snapshot.hosts.filter((h) => !h.deleted)
+    ).toHaveLength(0);
+
+    // CLI builders (IPv6 jump host + -L/-R/-D)
+    const hostsById = new Map([
+      [h1.id, h1],
+      [h2.id, h2],
+    ]);
+    expect(
+      buildSshCliCommand(h2, { username: "ops", jumpHostId: h1.id }, hostsById, new Map(), new Map(), new Map(), "dracula")
+    ).toBe("ssh -J jump@[2001:db8::1]:2222 ops@10.0.0.10");
+    expect(buildTunnelCliCommand(rule, h1, "jump")).toBe(
+      "ssh -N -p 2222 -L 127.0.0.1:15432:127.0.0.1:5432 jump@[2001:db8::1]"
+    );
+    expect(buildTunnelCliCommand({ ...rule, direction: "remote" }, h2, "ops")).toBe(
+      "ssh -N -R 127.0.0.1:15432:127.0.0.1:5432 ops@10.0.0.10"
+    );
+    expect(buildTunnelCliCommand({ ...rule, direction: "dynamic" }, h2, "ops")).toBe(
+      "ssh -N -D 127.0.0.1:15432 ops@10.0.0.10"
+    );
   });
 });

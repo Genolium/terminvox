@@ -1,7 +1,285 @@
+import { parseSafeJson, randomUuid, type HostConfig } from "@terminvox/core";
+
 export function csvSafeCell(val: unknown): string {
   const s = String(val ?? "");
-  const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  const safe = /^[\s\x00-\x1f]*[=+\-@]|^[\t\r\n]/.test(s) ? `'${s}` : s;
   return `"${safe.replace(/"/g, '""')}"`;
+}
+
+export function formatCsvWithBom(header: string[], rows: unknown[][]): string {
+  return (
+    "\uFEFF" +
+    [header.map(csvSafeCell).join(","), ...rows.map((r) => r.map(csvSafeCell).join(","))].join("\r\n")
+  );
+}
+
+export function escapeMarkdownFence(text: string): string {
+  let maxRun = 0;
+  for (const m of text.matchAll(/`+/g)) {
+    if (m[0].length > maxRun) maxRun = m[0].length;
+  }
+  return "`".repeat(Math.max(3, maxRun + 1));
+}
+
+function isValidInventoryAddress(addr: string): boolean {
+  const trimmed = addr.trim();
+  if (!trimmed || trimmed.length > 255) return false;
+  if (trimmed.startsWith("-")) return false;
+  if (/[\x00-\x1f\x7f-\x9f\u2028\u2029\s]/.test(trimmed)) return false;
+  return true;
+}
+
+function pushCloudHost(
+  out: HostConfig[],
+  seen: Set<string>,
+  vaultId: string,
+  now: number,
+  entry: {
+    label: string;
+    address: string;
+    port?: number;
+    username?: string;
+    osHint?: string;
+    environment?: HostConfig["environment"];
+    tags: string[];
+    notes: string;
+  }
+): void {
+  const cleanAddr = entry.address.trim();
+  if (!isValidInventoryAddress(cleanAddr)) return;
+  const port =
+    typeof entry.port === "number" && Number.isInteger(entry.port) && entry.port >= 1 && entry.port <= 65535
+      ? entry.port
+      : 22;
+  const dedupeKey = `${cleanAddr.toLowerCase()}:${port}`;
+  if (seen.has(dedupeKey)) return;
+  seen.add(dedupeKey);
+  out.push({
+    id: `host_${randomUuid().slice(0, 8)}`,
+    vaultId,
+    groupId: null,
+    label: (entry.label.trim() || cleanAddr).slice(0, 128),
+    address: cleanAddr,
+    port,
+    protocol: "ssh",
+    environment: entry.environment ?? "prod",
+    osHint: entry.osHint?.trim() || undefined,
+    tags: entry.tags.map((t) => t.trim()).filter(Boolean).slice(0, 20),
+    notes: entry.notes.trim().slice(0, 1024),
+    username: entry.username?.trim() || undefined,
+    legacyKex: false,
+    agentForwarding: false,
+    keepAliveSec: 15,
+    updatedAt: now,
+    hlc: `${now}:0:desktop`,
+  });
+}
+
+/**
+ * Parses Tailscale status JSON, Hetzner Cloud `servers`, DigitalOcean `droplets`,
+ * AWS EC2 `Reservations`, or generic JSON arrays into validated HostConfig records.
+ */
+export function parseCloudInventoryJson(raw: string, vaultId: string, now = Date.now()): HostConfig[] {
+  const parsed = parseSafeJson<unknown>(raw);
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Ожидается JSON-объект или массив инвентаря.");
+  }
+
+  const out: HostConfig[] = [];
+  const seen = new Set<string>();
+  const obj = Array.isArray(parsed) ? null : (parsed as Record<string, unknown>);
+
+  // 1. Tailscale `tailscale status --json`
+  if (obj && obj.Peer && typeof obj.Peer === "object" && !Array.isArray(obj.Peer)) {
+    for (const peerRaw of Object.values(obj.Peer as Record<string, unknown>)) {
+      if (!peerRaw || typeof peerRaw !== "object") continue;
+      const peer = peerRaw as Record<string, unknown>;
+      const ips = Array.isArray(peer.TailscaleIPs)
+        ? peer.TailscaleIPs.filter((v): v is string => typeof v === "string")
+        : [];
+      const dns = typeof peer.DNSName === "string" ? peer.DNSName.replace(/\.$/, "") : "";
+      const hostName = typeof peer.HostName === "string" ? peer.HostName : dns;
+      const addr = ips[0] || dns;
+      if (!addr) continue;
+      pushCloudHost(out, seen, vaultId, now, {
+        label: hostName || addr,
+        address: addr,
+        osHint: typeof peer.OS === "string" ? peer.OS : undefined,
+        environment: "dev",
+        tags: ["tailscale"],
+        notes: dns ? `Tailscale: ${dns}` : "",
+      });
+    }
+  }
+
+  // 2. Hetzner Cloud (`{ servers: [...] }`)
+  if (obj && Array.isArray(obj.servers)) {
+    for (const itemRaw of obj.servers) {
+      if (!itemRaw || typeof itemRaw !== "object") continue;
+      const item = itemRaw as Record<string, unknown>;
+      const pubNet = (item.public_net && typeof item.public_net === "object"
+        ? item.public_net
+        : null) as Record<string, Record<string, unknown> | undefined> | null;
+      const privNet = Array.isArray(item.private_net)
+        ? (item.private_net[0] as Record<string, unknown> | undefined)
+        : undefined;
+      const addr =
+        (typeof pubNet?.ipv4?.ip === "string" && pubNet.ipv4.ip) ||
+        (typeof pubNet?.ipv6?.ip === "string" && pubNet.ipv6.ip) ||
+        (typeof privNet?.ip === "string" && privNet.ip) ||
+        (typeof item.ip === "string" && item.ip) ||
+        (typeof item.address === "string" && item.address) ||
+        "";
+      if (!addr) continue;
+      const labels =
+        item.labels && typeof item.labels === "object" && !Array.isArray(item.labels)
+          ? Object.keys(item.labels as Record<string, unknown>)
+          : [];
+      const serverType = (item.server_type as Record<string, unknown> | undefined)?.name;
+      const dcName = (item.datacenter as Record<string, unknown> | undefined)?.name;
+      const notes = [
+        typeof serverType === "string" ? `type=${serverType}` : "",
+        typeof dcName === "string" ? `dc=${dcName}` : "",
+      ]
+        .filter(Boolean)
+        .join(", ");
+      pushCloudHost(out, seen, vaultId, now, {
+        label: (typeof item.name === "string" && item.name) || addr,
+        address: addr,
+        tags: ["hetzner", ...labels],
+        notes,
+      });
+    }
+  }
+
+  // 3. DigitalOcean (`{ droplets: [...] }`)
+  if (obj && Array.isArray(obj.droplets)) {
+    for (const itemRaw of obj.droplets) {
+      if (!itemRaw || typeof itemRaw !== "object") continue;
+      const item = itemRaw as Record<string, unknown>;
+      const networks =
+        item.networks && typeof item.networks === "object"
+          ? (item.networks as { v4?: unknown[]; v6?: unknown[] })
+          : undefined;
+      const v4List = Array.isArray(networks?.v4)
+        ? (networks.v4.filter((x) => x && typeof x === "object") as Array<Record<string, unknown>>)
+        : [];
+      const v6List = Array.isArray(networks?.v6)
+        ? (networks.v6.filter((x) => x && typeof x === "object") as Array<Record<string, unknown>>)
+        : [];
+      const pubV4 = v4List.find((n) => n.type === "public" && typeof n.ip_address === "string");
+      const firstV4 = v4List.find((n) => typeof n.ip_address === "string");
+      const firstV6 = v6List.find((n) => typeof n.ip_address === "string");
+      const addr =
+        (typeof pubV4?.ip_address === "string" && pubV4.ip_address) ||
+        (typeof firstV4?.ip_address === "string" && firstV4.ip_address) ||
+        (typeof firstV6?.ip_address === "string" && firstV6.ip_address) ||
+        (typeof item.ip === "string" && item.ip) ||
+        (typeof item.address === "string" && item.address) ||
+        "";
+      if (!addr) continue;
+      const doTags = Array.isArray(item.tags)
+        ? item.tags.filter((t): t is string => typeof t === "string")
+        : [];
+      const regionSlug = (item.region as Record<string, unknown> | undefined)?.slug;
+      const sizeSlug = typeof item.size_slug === "string" ? item.size_slug : "";
+      const notes = [typeof regionSlug === "string" ? `region=${regionSlug}` : "", sizeSlug ? `size=${sizeSlug}` : ""]
+        .filter(Boolean)
+        .join(", ");
+      pushCloudHost(out, seen, vaultId, now, {
+        label: (typeof item.name === "string" && item.name) || addr,
+        address: addr,
+        tags: ["digitalocean", ...doTags],
+        notes,
+      });
+    }
+  }
+
+  // 4. AWS EC2 (`{ Reservations: [{ Instances: [...] }] }`)
+  if (obj && Array.isArray(obj.Reservations)) {
+    const instances = obj.Reservations.flatMap((r) =>
+      r && typeof r === "object" && Array.isArray((r as Record<string, unknown>).Instances)
+        ? ((r as Record<string, unknown>).Instances as unknown[])
+        : []
+    );
+    for (const itemRaw of instances) {
+      if (!itemRaw || typeof itemRaw !== "object") continue;
+      const item = itemRaw as Record<string, unknown>;
+      const addr =
+        (typeof item.PublicIpAddress === "string" && item.PublicIpAddress) ||
+        (typeof item.PrivateIpAddress === "string" && item.PrivateIpAddress) ||
+        (typeof item.PublicDnsName === "string" && item.PublicDnsName) ||
+        "";
+      if (!addr) continue;
+      const awsTags = Array.isArray(item.Tags)
+        ? (item.Tags.filter((t) => t && typeof t === "object") as Array<Record<string, unknown>>)
+        : [];
+      const nameTag = awsTags.find((t) => t.Key === "Name" && typeof t.Value === "string");
+      const otherTagVals = awsTags
+        .filter((t) => t.Key !== "Name" && typeof t.Value === "string" && t.Value.trim())
+        .map((t) => String(t.Value));
+      const az = (item.Placement as Record<string, unknown> | undefined)?.AvailabilityZone;
+      const notes = [
+        typeof item.InstanceType === "string" ? `type=${item.InstanceType}` : "",
+        typeof az === "string" ? `az=${az}` : "",
+      ]
+        .filter(Boolean)
+        .join(", ");
+      pushCloudHost(out, seen, vaultId, now, {
+        label:
+          (typeof nameTag?.Value === "string" && nameTag.Value) ||
+          (typeof item.InstanceId === "string" && item.InstanceId) ||
+          addr,
+        address: addr,
+        tags: ["aws-ec2", ...otherTagVals],
+        notes,
+      });
+    }
+  }
+
+  // 5. Generic array (supports generic objects & direct EC2 instances)
+  if (Array.isArray(parsed)) {
+    for (const itemRaw of parsed) {
+      if (!itemRaw || typeof itemRaw !== "object") continue;
+      const item = itemRaw as Record<string, unknown>;
+      const addr =
+        (typeof item.PublicIpAddress === "string" && item.PublicIpAddress) ||
+        (typeof item.PrivateIpAddress === "string" && item.PrivateIpAddress) ||
+        (typeof item.PublicDnsName === "string" && item.PublicDnsName) ||
+        (typeof item.ip === "string" && item.ip) ||
+        (typeof item.address === "string" && item.address) ||
+        (typeof item.host === "string" && item.host) ||
+        "";
+      if (!addr) continue;
+      const awsTags = Array.isArray(item.Tags)
+        ? (item.Tags.filter((t) => t && typeof t === "object") as Array<Record<string, unknown>>)
+        : [];
+      const nameTag = awsTags.find((t) => t.Key === "Name" && typeof t.Value === "string");
+      const parsedPort =
+        typeof item.port === "number"
+          ? item.port
+          : typeof item.port === "string" && /^\d+$/.test(item.port.trim())
+            ? Number.parseInt(item.port, 10)
+            : 22;
+      pushCloudHost(out, seen, vaultId, now, {
+        label:
+          (typeof item.name === "string" && item.name) ||
+          (typeof item.label === "string" && item.label) ||
+          (typeof nameTag?.Value === "string" && nameTag.Value) ||
+          (typeof item.InstanceId === "string" && item.InstanceId) ||
+          addr,
+        address: addr,
+        port: parsedPort,
+        username: typeof item.username === "string" ? item.username : undefined,
+        tags: Array.isArray(item.tags)
+          ? ["cloud-import", ...item.tags.filter((t): t is string => typeof t === "string")]
+          : ["cloud-import"],
+        notes: typeof item.notes === "string" ? item.notes : "",
+      });
+    }
+  }
+
+  return out;
 }
 
 export function buildDiffSummary(original: string, updated: string): string {

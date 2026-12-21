@@ -585,6 +585,8 @@ export interface TerminvoxState {
   toggleHostPinned: (hostId: string) => Promise<void>;
   probeHosts: (hostIds?: string[]) => Promise<void>;
   deleteHost: (hostId: string) => Promise<void>;
+  batchMoveHostsToGroup: (hostIds: string[], groupId: string | null) => Promise<void>;
+  batchDeleteHosts: (hostIds: string[]) => Promise<void>;
   upsertGroup: (grp: Partial<HostGroup> & { name: string }) => Promise<HostGroup>;
   deleteGroup: (groupId: string) => Promise<void>;
   addKeyRecord: (key: SshKeyRecord) => Promise<void>;
@@ -592,6 +594,10 @@ export interface TerminvoxState {
   addIdentityRecord: (ident: IdentityRecord) => Promise<void>;
   deleteIdentityRecord: (identityId: string) => Promise<void>;
   addTunnelRule: (rule: Omit<PortForwardRule, "id" | "updatedAt" | "hlc">) => Promise<PortForwardRule>;
+  updateTunnelRule: (
+    ruleId: string,
+    patch: Partial<Omit<PortForwardRule, "id" | "updatedAt" | "hlc">>
+  ) => Promise<void>;
   deleteTunnelRule: (ruleId: string) => Promise<void>;
   addSnippet: (snip: Omit<SnippetRecord, "id" | "updatedAt" | "hlc">) => Promise<void>;
   upsertSnippet: (snip: Partial<SnippetRecord> & { name: string; script: string }) => Promise<void>;
@@ -641,6 +647,9 @@ export interface TerminvoxState {
   sendTerminalInput: (sessionId: string, data: string) => void;
   setSessionTheme: (sessionId: string, themeId: string) => void;
 
+  startTunnel: (rule: PortForwardRule) => Promise<void>;
+  stopTunnel: (ruleId: string) => Promise<void>;
+  restartTunnel: (rule: PortForwardRule) => Promise<void>;
   toggleTunnel: (rule: PortForwardRule) => Promise<void>;
   refreshTunnels: () => Promise<void>;
 
@@ -1626,6 +1635,38 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       await get().persistSnapshot({ ...snap, hosts });
     },
 
+    batchMoveHostsToGroup: async (hostIds, groupId) => {
+      if (hostIds.length === 0) return;
+      const targetSet = new Set(hostIds);
+      const now = Date.now();
+      const snap = get().snapshot;
+      let changed = false;
+      const hosts = snap.hosts.map((h) => {
+        if (!targetSet.has(h.id) || h.deleted) return h;
+        changed = true;
+        return { ...h, groupId, updatedAt: now, hlc: tickHlc(h.hlc, now, "desktop") };
+      });
+      if (changed) {
+        await get().persistSnapshot({ ...snap, hosts });
+      }
+    },
+
+    batchDeleteHosts: async (hostIds) => {
+      if (hostIds.length === 0) return;
+      const targetSet = new Set(hostIds);
+      const now = Date.now();
+      const snap = get().snapshot;
+      let changed = false;
+      const hosts = snap.hosts.map((h) => {
+        if (!targetSet.has(h.id) || h.deleted) return h;
+        changed = true;
+        return { ...h, deleted: true, updatedAt: now, hlc: tickHlc(h.hlc, now, "desktop") };
+      });
+      if (changed) {
+        await get().persistSnapshot({ ...snap, hosts });
+      }
+    },
+
     upsertGroup: async (partial) => {
       const now = Date.now();
       const snap = get().snapshot;
@@ -1661,12 +1702,20 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     deleteGroup: async (groupId) => {
       const now = Date.now();
       const snap = get().snapshot;
-      const groups = snap.groups.map((g) =>
-        g.id === groupId ? { ...g, deleted: true, updatedAt: now, hlc: tickHlc(g.hlc, now, "desktop") } : g
-      );
+      const deletedGrp = snap.groups.find((g) => g.id === groupId);
+      const fallbackParent = deletedGrp?.parentId ?? null;
+      const groups = snap.groups.map((g) => {
+        if (g.id === groupId) {
+          return { ...g, deleted: true, updatedAt: now, hlc: tickHlc(g.hlc, now, "desktop") };
+        }
+        if (g.parentId === groupId && !g.deleted) {
+          return { ...g, parentId: fallbackParent, updatedAt: now, hlc: tickHlc(g.hlc, now, "desktop") };
+        }
+        return g;
+      });
       const hosts = snap.hosts.map((h) =>
         h.groupId === groupId
-          ? { ...h, groupId: null, updatedAt: now, hlc: tickHlc(h.hlc, now, "desktop") }
+          ? { ...h, groupId: fallbackParent, updatedAt: now, hlc: tickHlc(h.hlc, now, "desktop") }
           : h
       );
       await get().persistSnapshot({ ...snap, groups, hosts });
@@ -1711,6 +1760,20 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       };
       await get().persistSnapshot({ ...snap, tunnels: [rule, ...snap.tunnels] });
       return rule;
+    },
+
+    updateTunnelRule: async (ruleId, patch) => {
+      const now = Date.now();
+      const snap = get().snapshot;
+      let changed = false;
+      const tunnels = snap.tunnels.map((t) => {
+        if (t.id !== ruleId) return t;
+        changed = true;
+        return { ...t, ...patch, id: t.id, updatedAt: now, hlc: tickHlc(t.hlc, now, "desktop") };
+      });
+      if (changed) {
+        await get().persistSnapshot({ ...snap, tunnels });
+      }
     },
 
     deleteTunnelRule: async (ruleId) => {
@@ -2455,18 +2518,32 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       });
     },
 
+    startTunnel: async (rule) => {
+      const snap = get().snapshot;
+      const host = snap.hosts.find((h) => h.id === rule.hostId && !h.deleted);
+      if (!host) throw new Error("Целевой хост для туннеля не найден");
+      const known = snap.knownHosts.find((k) => !k.deleted && k.host === host.address && k.port === host.port);
+      await backend.startTunnel(rule, buildSshHostPayload(host, !known));
+      await get().refreshTunnels();
+    },
+
+    stopTunnel: async (ruleId) => {
+      await backend.stopTunnel(ruleId);
+      await get().refreshTunnels();
+    },
+
+    restartTunnel: async (rule) => {
+      await backend.stopTunnel(rule.id).catch(() => {});
+      await get().startTunnel(rule);
+    },
+
     toggleTunnel: async (rule) => {
       const active = get().activeTunnels.find((t) => t.ruleId === rule.id);
       if (active) {
-        await backend.stopTunnel(rule.id);
+        await get().stopTunnel(rule.id);
       } else {
-        const snap = get().snapshot;
-        const host = snap.hosts.find((h) => h.id === rule.hostId);
-        if (!host) throw new Error("Целевой хост для туннеля не найден");
-        const known = snap.knownHosts.find((k) => !k.deleted && k.host === host.address && k.port === host.port);
-        await backend.startTunnel(rule, buildSshHostPayload(host, !known));
+        await get().startTunnel(rule);
       }
-      await get().refreshTunnels();
     },
 
     refreshTunnels: async () => {

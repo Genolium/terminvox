@@ -1,55 +1,22 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { randomUuid, tickHlc } from "@terminvox/core";
-
-async function computeOpenSshPubFingerprint(publicKey: string): Promise<string | null> {
-  const parts = publicKey.trim().split(/\s+/);
-  const b64 = parts.length >= 2 ? parts[1] : "";
-  if (!b64 || typeof crypto === "undefined" || !crypto.subtle) return null;
-  try {
-    const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const digest = await crypto.subtle.digest("SHA-256", bytes);
-    const arr = new Uint8Array(digest);
-    let out = "";
-    for (let i = 0; i < arr.length; i++) out += String.fromCharCode(arr[i]);
-    return `SHA256:${btoa(out).replace(/=+$/, "")}`;
-  } catch {
-    return null;
-  }
-}
-import { Button, Input, Modal, Select } from "glisse";
+import { Button, Input, Modal, SearchField, Select } from "glisse";
+import {
+  computeOpenSshPubKeyFingerprint,
+  detectPrivateKeyAlgorithm,
+  randomUuid,
+  tickHlc,
+} from "@terminvox/core";
 import { useIsMobile } from "../hooks/useIsMobile";
 import { backend, buildSshHostConnectPayload, formatLocalDateStamp, useTerminvoxStore } from "../store/useTerminvoxStore";
-
-function copyTextSafe(text: string): void {
-  if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-    void navigator.clipboard.writeText(text).catch(() => {});
-    return;
-  }
-  if (typeof document === "undefined") return;
-  const ta = document.createElement("textarea");
-  ta.value = text;
-  ta.setAttribute("readonly", "");
-  ta.style.position = "fixed";
-  ta.style.opacity = "0";
-  document.body.appendChild(ta);
-  ta.select();
-  try {
-    document.execCommand("copy");
-  } catch {
-    // Best-effort clipboard fallback for non-secure HTTP contexts
-  } finally {
-    document.body.removeChild(ta);
-  }
-}
+import { copyTextSafe } from "../utils/clipboard";
 
 export function KeychainSecurityView() {
   const isMobile = useIsMobile();
-  const { snapHosts, snapKeys, snapIdentities, snapKnownHosts, defaultVaultId } = useTerminvoxStore(
+  const { snapHosts, snapGroups, snapKeys, snapIdentities, snapKnownHosts, defaultVaultId } = useTerminvoxStore(
     useShallow((s) => ({
       snapHosts: s.snapshot.hosts,
+      snapGroups: s.snapshot.groups,
       snapKeys: s.snapshot.keys,
       snapIdentities: s.snapshot.identities,
       snapKnownHosts: s.snapshot.knownHosts,
@@ -63,9 +30,24 @@ export function KeychainSecurityView() {
   const persistSnapshot = useTerminvoxStore((s) => s.persistSnapshot);
 
   const activeHosts = useMemo(() => snapHosts.filter((h) => !h.deleted), [snapHosts]);
+  const activeGroups = useMemo(() => snapGroups.filter((g) => !g.deleted), [snapGroups]);
   const activeKeys = useMemo(() => snapKeys.filter((k) => !k.deleted), [snapKeys]);
   const activeIdentities = useMemo(() => snapIdentities.filter((i) => !i.deleted), [snapIdentities]);
   const activeKnownHosts = useMemo(() => snapKnownHosts.filter((k) => !k.deleted), [snapKnownHosts]);
+
+  const keyUsageMap = useMemo(() => {
+    const map = new Map<string, string[]>();
+    const add = (keyId: string | undefined, label: string) => {
+      if (!keyId) return;
+      const list = map.get(keyId) ?? [];
+      list.push(label);
+      map.set(keyId, list);
+    };
+    for (const h of activeHosts) add(h.keyId, `Хост: ${h.label}`);
+    for (const g of activeGroups) add(g.keyId, `Группа: ${g.name}`);
+    for (const i of activeIdentities) add(i.keyId, `Identity: ${i.label}`);
+    return map;
+  }, [activeHosts, activeGroups, activeIdentities]);
 
   const [keyLabel, setKeyLabel] = useState("");
   const [algo, setAlgo] = useState<"ed25519" | "rsa" | "ecdsa">("ed25519");
@@ -90,6 +72,33 @@ export function KeychainSecurityView() {
   const [importLabel, setImportLabel] = useState("");
   const [importPublic, setImportPublic] = useState("");
   const [importPrivate, setImportPrivate] = useState("");
+  const [importPassphrase, setImportPassphrase] = useState("");
+  const [importCertificate, setImportCertificate] = useState("");
+  const [importError, setImportError] = useState<string | null>(null);
+  const privFileRef = useRef<HTMLInputElement | null>(null);
+  const pubFileRef = useRef<HTMLInputElement | null>(null);
+
+  const [knownHostQuery, setKnownHostQuery] = useState("");
+  const filteredKnownHosts = useMemo(() => {
+    const q = knownHostQuery.trim().toLowerCase();
+    if (!q) return activeKnownHosts;
+    return activeKnownHosts.filter(
+      (kh) =>
+        kh.host.toLowerCase().includes(q) ||
+        kh.keyType.toLowerCase().includes(q) ||
+        kh.fingerprintSha256.toLowerCase().includes(q)
+    );
+  }, [activeKnownHosts, knownHostQuery]);
+
+  const closeImportModal = () => {
+    setImportOpen(false);
+    setImportLabel("");
+    setImportPublic("");
+    setImportPrivate("");
+    setImportPassphrase("");
+    setImportCertificate("");
+    setImportError(null);
+  };
 
   // New identity form
   const [idLabel, setIdLabel] = useState("");
@@ -126,25 +135,21 @@ export function KeychainSecurityView() {
 
   const handleImportKey = async () => {
     if (!importLabel.trim() || !importPrivate.trim()) {
-      setFeedback("Укажите название и содержимое приватного ключа (PEM / OpenSSH).", true);
+      setImportError("Укажите название и содержимое приватного ключа (PEM / OpenSSH).");
       return;
     }
     const privTrimmed = importPrivate.trim();
     if (!/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(privTrimmed)) {
-      setFeedback("Некорректный формат приватного ключа: ожидается PEM / OpenSSH заголовок.", true);
+      setImportError("Некорректный формат приватного ключа: ожидается PEM / OpenSSH заголовок.");
       return;
     }
     const pubTrimmed = importPublic.trim();
-    const detectedAlgo: "ed25519" | "rsa" | "ecdsa" =
-      pubTrimmed.includes("ssh-rsa") || privTrimmed.includes("RSA PRIVATE KEY")
-        ? "rsa"
-        : pubTrimmed.includes("ecdsa-sha2") || privTrimmed.includes("EC PRIVATE KEY")
-          ? "ecdsa"
-          : "ed25519";
+    const detectedAlgo = detectPrivateKeyAlgorithm(privTrimmed, pubTrimmed);
+    setImportError(null);
     setFeedback(null);
     try {
       const now = Date.now();
-      const computedFp = pubTrimmed ? await computeOpenSshPubFingerprint(pubTrimmed) : null;
+      const computedFp = pubTrimmed ? computeOpenSshPubKeyFingerprint(pubTrimmed) : null;
       await addKeyRecord({
         id: `key_${randomUuid().slice(0, 8)}`,
         vaultId: defaultVaultId,
@@ -153,16 +158,15 @@ export function KeychainSecurityView() {
         fingerprintSha256: computedFp || `SHA256:imported_${now.toString(36)}`,
         publicKey: pubTrimmed || "(imported private key)",
         privateKeyPem: privTrimmed,
+        certificate: importCertificate.trim() || undefined,
+        passphrase: importPassphrase || undefined,
         updatedAt: now,
         hlc: `${now}:0:desktop`,
       });
-      setImportLabel("");
-      setImportPublic("");
-      setImportPrivate("");
-      setImportOpen(false);
+      closeImportModal();
       setFeedback("Приватный ключ сохранён в зашифрованном Keychain.");
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : String(err), true);
+      setImportError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -313,7 +317,9 @@ export function KeychainSecurityView() {
           </div>
         ) : isMobile ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            {activeKeys.map((k) => (
+            {activeKeys.map((k) => {
+              const usages = keyUsageMap.get(k.id) ?? [];
+              return (
               <div
                 key={k.id}
                 style={{
@@ -333,12 +339,18 @@ export function KeychainSecurityView() {
                 <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-muted)", overflowWrap: "anywhere" }}>
                   {k.fingerprintSha256}
                 </div>
+                {usages.length > 0 && (
+                  <div style={{ fontSize: 11, color: "var(--tvx-text-secondary)" }} title={usages.join(", ")}>
+                    Используется: {usages.length} ({usages.slice(0, 2).join(", ")})
+                  </div>
+                )}
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   <Button
                     size="sm"
                     onClick={() => {
-                      copyTextSafe(k.publicKey);
-                      setFeedback("Публичный ключ скопирован");
+                      void copyTextSafe(k.publicKey).then((ok) =>
+                        setFeedback(ok ? "Публичный ключ скопирован" : "Не удалось скопировать ключ", !ok)
+                      );
                     }}
                   >
                     Копировать .pub
@@ -354,12 +366,13 @@ export function KeychainSecurityView() {
                         size="sm"
                         destructive
                         variant="filled"
+                        title={usages.length > 0 ? `Используется: ${usages.join(", ")}` : undefined}
                         onClick={() => {
                           setConfirmDeleteKeyId(null);
                           void deleteKeyRecord(k.id);
                         }}
                       >
-                        Удалить
+                        {usages.length > 0 ? `Удалить (${usages.length} связей)` : "Удалить"}
                       </Button>
                       <Button size="sm" onClick={() => setConfirmDeleteKeyId(null)}>
                         Отмена
@@ -372,33 +385,42 @@ export function KeychainSecurityView() {
                   )}
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         ) : (
+          <div className="tvx-table-wrap">
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
             <thead>
               <tr style={{ color: "var(--tvx-muted)", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
                 <th style={{ padding: "8px 6px", fontWeight: 500 }}>Имя</th>
                 <th style={{ padding: "8px 6px", fontWeight: 500 }}>Тип</th>
                 <th style={{ padding: "8px 6px", fontWeight: 500 }}>Отпечаток SHA256</th>
+                <th style={{ padding: "8px 6px", fontWeight: 500 }}>Используется</th>
                 <th style={{ padding: "8px 6px", fontWeight: 500, textAlign: "right" }}>Действия</th>
               </tr>
             </thead>
             <tbody>
-              {activeKeys.map((k) => (
+              {activeKeys.map((k) => {
+                const usages = keyUsageMap.get(k.id) ?? [];
+                return (
                 <tr key={k.id} style={{ borderBottom: "1px solid var(--tvx-border-soft)" }}>
                   <td style={{ padding: "9px 6px", fontWeight: 600 }}>{k.label}</td>
                   <td style={{ padding: "9px 6px", fontFamily: "var(--tvx-mono)" }}>{k.algorithm}</td>
                   <td style={{ padding: "9px 6px", fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)" }}>
                     {k.fingerprintSha256}
                   </td>
+                  <td style={{ padding: "9px 6px", fontSize: 12, color: usages.length > 0 ? "var(--tvx-text-secondary)" : "var(--tvx-muted)" }} title={usages.join("\n") || undefined}>
+                    {usages.length > 0 ? `${usages.length} связ.` : "—"}
+                  </td>
                   <td style={{ padding: "9px 6px", textAlign: "right" }}>
                     <div style={{ display: "inline-flex", gap: 6 }}>
                       <Button
                         size="sm"
                         onClick={() => {
-                          copyTextSafe(k.publicKey);
-                          setFeedback("Публичный ключ скопирован");
+                          void copyTextSafe(k.publicKey).then((ok) =>
+                            setFeedback(ok ? "Публичный ключ скопирован" : "Не удалось скопировать ключ", !ok)
+                          );
                         }}
                       >
                         Копировать .pub
@@ -414,12 +436,13 @@ export function KeychainSecurityView() {
                             size="sm"
                             destructive
                             variant="filled"
+                            title={usages.length > 0 ? `Используется: ${usages.join(", ")}` : undefined}
                             onClick={() => {
                               setConfirmDeleteKeyId(null);
                               void deleteKeyRecord(k.id);
                             }}
                           >
-                            Удалить
+                            {usages.length > 0 ? `Удалить (${usages.length})` : "Удалить"}
                           </Button>
                           <Button size="sm" onClick={() => setConfirmDeleteKeyId(null)}>
                             Отмена
@@ -433,9 +456,11 @@ export function KeychainSecurityView() {
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
+          </div>
         )}
       </div>
 
@@ -533,61 +558,103 @@ export function KeychainSecurityView() {
           }}
         >
           <h3 style={{ fontSize: 15, fontWeight: 600 }}>Known Hosts · Защита от MitM ({activeKnownHosts.length})</h3>
+          {activeKnownHosts.length > 0 && (
+            <SearchField
+              aria-label="Поиск по Known Hosts"
+              size="sm"
+              value={knownHostQuery}
+              onValueChange={setKnownHostQuery}
+              placeholder="Хост, тип ключа или SHA256..."
+            />
+          )}
           {activeKnownHosts.length === 0 ? (
             <div style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>
               Доверенные отпечатки SHA256 серверов появятся здесь автоматически после первого SSH-подключения.
             </div>
+          ) : filteredKnownHosts.length === 0 ? (
+            <div style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>По запросу записи не найдены.</div>
           ) : (
-            activeKnownHosts.map((kh) => (
+            filteredKnownHosts.map((kh) => (
               <div
                 key={kh.id}
                 style={{
                   display: "flex",
                   justifyContent: "space-between",
                   alignItems: "center",
+                  gap: 8,
+                  flexWrap: "wrap",
                   fontSize: 12,
-                  padding: "4px 0",
+                  padding: "6px 0",
                   borderBottom: "1px solid var(--tvx-border-soft)",
                 }}
               >
-                <span style={{ fontFamily: "var(--tvx-mono)" }}>
-                  {kh.host}:{kh.port} — {kh.fingerprintSha256.slice(0, 28)}...
-                </span>
-                {confirmDeleteKnownHostId === kh.id ? (
-                  <div style={{ display: "inline-flex", gap: 6 }}>
-                    <Button
-                      size="sm"
-                      destructive
-                      variant="filled"
-                      onClick={async () => {
-                        try {
-                          const now = Date.now();
-                          const nextHlc = tickHlc(kh.hlc, now, "desktop");
-                          const snap = useTerminvoxStore.getState().snapshot;
-                          await persistSnapshot({
-                            ...snap,
-                            knownHosts: snap.knownHosts.map((x) =>
-                              x.id === kh.id ? { ...x, deleted: true, updatedAt: now, hlc: nextHlc } : x
-                            ),
-                          });
-                          setConfirmDeleteKnownHostId(null);
-                          setFeedback(`Отпечаток ${kh.host}:${kh.port} отозван.`);
-                        } catch (err) {
-                          setFeedback(err instanceof Error ? err.message : String(err), true);
-                        }
-                      }}
-                    >
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
+                  <span style={{ fontFamily: "var(--tvx-mono)", fontWeight: 600 }}>
+                    {kh.host}:{kh.port}
+                  </span>
+                  <span
+                    style={{
+                      fontFamily: "var(--tvx-mono)",
+                      fontSize: 10.5,
+                      padding: "1px 6px",
+                      borderRadius: 5,
+                      background: "var(--tvx-subtle)",
+                      color: "var(--tvx-accent)",
+                    }}
+                  >
+                    {kh.keyType}
+                  </span>
+                  <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)" }} title={kh.fingerprintSha256}>
+                    {kh.fingerprintSha256.slice(0, 26)}...
+                  </span>
+                </div>
+                <div style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      void copyTextSafe(kh.fingerprintSha256).then((ok) =>
+                        setFeedback(ok ? "Отпечаток SHA256 скопирован" : "Не удалось скопировать", !ok)
+                      );
+                    }}
+                  >
+                    Копировать
+                  </Button>
+                  {confirmDeleteKnownHostId === kh.id ? (
+                    <div style={{ display: "inline-flex", gap: 6 }}>
+                      <Button
+                        size="sm"
+                        destructive
+                        variant="filled"
+                        onClick={async () => {
+                          try {
+                            const now = Date.now();
+                            const nextHlc = tickHlc(kh.hlc, now, "desktop");
+                            const snap = useTerminvoxStore.getState().snapshot;
+                            await persistSnapshot({
+                              ...snap,
+                              knownHosts: snap.knownHosts.map((x) =>
+                                x.id === kh.id ? { ...x, deleted: true, updatedAt: now, hlc: nextHlc } : x
+                              ),
+                            });
+                            setConfirmDeleteKnownHostId(null);
+                            setFeedback(`Отпечаток ${kh.host}:${kh.port} отозван.`);
+                          } catch (err) {
+                            setFeedback(err instanceof Error ? err.message : String(err), true);
+                          }
+                        }}
+                      >
+                        Отозвать
+                      </Button>
+                      <Button size="sm" onClick={() => setConfirmDeleteKnownHostId(null)}>
+                        Отмена
+                      </Button>
+                    </div>
+                  ) : (
+                    <Button size="sm" destructive onClick={() => setConfirmDeleteKnownHostId(kh.id)}>
                       Отозвать
                     </Button>
-                    <Button size="sm" onClick={() => setConfirmDeleteKnownHostId(null)}>
-                      Отмена
-                    </Button>
-                  </div>
-                ) : (
-                  <Button size="sm" destructive onClick={() => setConfirmDeleteKnownHostId(kh.id)}>
-                    Отозвать
-                  </Button>
-                )}
+                  )}
+                </div>
               </div>
             ))
           )}
@@ -597,12 +664,15 @@ export function KeychainSecurityView() {
       {/* Import Key Modal */}
       <Modal
         open={importOpen}
-        onOpenChange={setImportOpen}
+        onOpenChange={(o) => {
+          if (!o) closeImportModal();
+          else setImportOpen(true);
+        }}
         title="Импортировать существующий SSH-ключ"
         size="sm"
         footer={
           <div style={{ display: "flex", gap: 8 }}>
-            <Button onClick={() => setImportOpen(false)}>Отмена</Button>
+            <Button onClick={closeImportModal}>Отмена</Button>
             <Button variant="filled" onClick={() => void handleImportKey()}>
               Сохранить в Keychain
             </Button>
@@ -610,6 +680,50 @@ export function KeychainSecurityView() {
         }
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <input
+              ref={privFileRef}
+              type="file"
+              aria-label="Выбрать приватный ключ"
+              className="tvx-sr-only"
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                try {
+                  setImportPrivate(await file.text());
+                  if (!importLabel.trim()) setImportLabel(file.name.replace(/\.(pem|key)$/i, ""));
+                } catch {
+                  setImportError("Не удалось прочитать файл приватного ключа.");
+                } finally {
+                  e.target.value = "";
+                }
+              }}
+            />
+            <input
+              ref={pubFileRef}
+              type="file"
+              accept=".pub,text/plain"
+              aria-label="Выбрать публичный ключ"
+              className="tvx-sr-only"
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                try {
+                  setImportPublic(await file.text());
+                } catch {
+                  setImportError("Не удалось прочитать файл публичного ключа.");
+                } finally {
+                  e.target.value = "";
+                }
+              }}
+            />
+            <Button size="sm" onClick={() => privFileRef.current?.click()}>
+              Файл .pem / key
+            </Button>
+            <Button size="sm" onClick={() => pubFileRef.current?.click()}>
+              Файл .pub
+            </Button>
+          </div>
           <Input
             aria-label="Название импортируемого ключа"
             size="sm"
@@ -623,6 +737,21 @@ export function KeychainSecurityView() {
             value={importPublic}
             onValueChange={setImportPublic}
             placeholder="ssh-ed25519 AAAA... (необязательно)"
+          />
+          <Input
+            aria-label="Passphrase ключа"
+            type="password"
+            size="sm"
+            value={importPassphrase}
+            onValueChange={setImportPassphrase}
+            placeholder="Passphrase приватного ключа (необязательно)"
+          />
+          <Input
+            aria-label="OpenSSH сертификат (-cert.pub)"
+            size="sm"
+            value={importCertificate}
+            onValueChange={setImportCertificate}
+            placeholder="OpenSSH сертификат (необязательно)"
           />
           <textarea
             aria-label="Приватный ключ PEM / OpenSSH"
@@ -641,6 +770,11 @@ export function KeychainSecurityView() {
               fontSize: 12,
             }}
           />
+          {importError && (
+            <div role="alert" style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>
+              {importError}
+            </div>
+          )}
         </div>
       </Modal>
     </div>

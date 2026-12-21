@@ -80,9 +80,29 @@ export interface ComputedThemeTokens {
   mutedText: string;
   accent: string;
   onAccent: string;
+  onDanger: string;
+  destructiveFill: string;
   emerald: string;
   danger: string;
   warning: string;
+}
+
+function ensureReadableAgainstAll(
+  candidate: string,
+  bgs: string[],
+  fallback: string,
+  minRatio = 4.5
+): string {
+  if (bgs.every((b) => contrastRatio(candidate, b) >= minRatio)) return candidate;
+  let current = candidate;
+  for (const b of bgs) {
+    current = ensureReadableColor(current, b, fallback, minRatio);
+  }
+  if (bgs.every((b) => contrastRatio(current, b) >= minRatio)) return current;
+  for (const target of ["#FFFFFF", "#000000", fallback]) {
+    if (bgs.every((b) => contrastRatio(target, b) >= minRatio)) return target;
+  }
+  return fallback;
 }
 
 /**
@@ -91,7 +111,8 @@ export interface ComputedThemeTokens {
 export function computeThemeTokens(theme: TerminalTheme): ComputedThemeTokens {
   const isDark = theme.isDark;
   const bg = theme.background;
-  const fg = ensureReadableColor(theme.foreground, bg, isDark ? "#F4F4F5" : "#111827", 4.5);
+  const fgFallback = isDark ? "#F4F4F5" : "#111827";
+  let fg = ensureReadableColor(theme.foreground, bg, fgFallback, 4.5);
 
   const isMidLuminanceDark = isDark && relativeLuminance(bg) > 0.08;
   const isMidLuminanceLight = !isDark && relativeLuminance(bg) < 0.35;
@@ -106,26 +127,84 @@ export function computeThemeTokens(theme: TerminalTheme): ComputedThemeTokens {
       ? mixHex(bg, "#FFFFFF", 0.32)
       : mixHex(bg, fg, isDark ? 0.095 : 0.085);
 
+  // Ensure foreground remains >= 4.5:1 against bg, surface, and elevated
+  fg = ensureReadableAgainstAll(fg, [bg, surface, elevated], fgFallback, 4.5);
+
   const secondaryCandidate = mixHex(fg, bg, 0.16);
-  const secondaryText = ensureReadableColor(secondaryCandidate, surface, fg, 5.5);
+  let secondaryText = ensureReadableColor(secondaryCandidate, surface, fg, 5.5);
+  secondaryText = ensureReadableColor(secondaryText, bg, fg, 4.5);
 
   const mutedCandidate = mixHex(fg, bg, isDark ? 0.32 : 0.36);
   let mutedText = ensureReadableColor(mutedCandidate, surface, fg, 4.5);
-  mutedText = ensureReadableColor(mutedText, bg, fg, 4.5);
+  mutedText = ensureReadableAgainstAll(mutedText, [surface, bg], fg, 4.5);
 
+  const accentFallback = isDark ? "#38BDF8" : "#0369A1";
   const rawAccent =
     theme.id !== "terminvox-aether" && colorChroma(theme.cursor) >= 48
       ? theme.cursor
       : theme.brightCyan || theme.cyan || theme.blue;
-  let accent = ensureReadableColor(rawAccent, surface, isDark ? "#38BDF8" : "#0369A1", 4.5);
-  accent = ensureReadableColor(accent, bg, isDark ? "#38BDF8" : "#0369A1", 4.5);
-  const onAccent = contrastRatio("#FFFFFF", accent) >= 4.5 ? "#FFFFFF" : "#111318";
+  let accent = ensureReadableAgainstAll(rawAccent, [surface, bg], accentFallback, 4.5);
+  let onAccent =
+    contrastRatio("#FFFFFF", accent) >= contrastRatio("#111318", accent) ? "#FFFFFF" : "#111318";
+  if (contrastRatio(onAccent, accent) < 4.5) {
+    const nudgeTarget = onAccent === "#FFFFFF" ? "#000000" : "#FFFFFF";
+    let resolved = false;
+    for (let step = 0.05; step <= 0.95; step += 0.05) {
+      const adj = mixHex(accent, nudgeTarget, step);
+      if (
+        contrastRatio(onAccent, adj) >= 4.5 &&
+        contrastRatio(adj, surface) >= 4.5 &&
+        contrastRatio(adj, bg) >= 4.5
+      ) {
+        accent = adj;
+        resolved = true;
+        break;
+      }
+    }
+    if (!resolved) {
+      accent = ensureReadableAgainstAll(accentFallback, [surface, bg], fgFallback, 4.5);
+      onAccent =
+        contrastRatio("#FFFFFF", accent) >= contrastRatio("#111318", accent) ? "#FFFFFF" : "#111318";
+    }
+  }
 
-  const emerald = ensureReadableColor(theme.brightGreen || theme.green, surface, isDark ? "#34D399" : "#047857", 4.5);
-  const danger = ensureReadableColor(theme.brightRed || theme.red, surface, isDark ? "#FCA5A5" : "#B91C1C", 4.5);
-  const warning = ensureReadableColor(theme.brightYellow || theme.yellow, surface, isDark ? "#FBBF24" : "#92400E", 4.5);
+  const emerald = ensureReadableAgainstAll(
+    theme.brightGreen || theme.green,
+    [surface, bg],
+    isDark ? "#34D399" : "#047857",
+    4.5
+  );
+  const danger = ensureReadableAgainstAll(
+    theme.brightRed || theme.red,
+    [surface, bg],
+    isDark ? "#FCA5A5" : "#B91C1C",
+    4.5
+  );
+  const warning = ensureReadableAgainstAll(
+    theme.brightYellow || theme.yellow,
+    [surface, bg],
+    isDark ? "#FBBF24" : "#92400E",
+    4.5
+  );
+  const onDanger = "#FFFFFF";
+  const destructiveFill = "#DC2626";
 
-  return { isDark, bg, fg, surface, elevated, secondaryText, mutedText, accent, onAccent, emerald, danger, warning };
+  return {
+    isDark,
+    bg,
+    fg,
+    surface,
+    elevated,
+    secondaryText,
+    mutedText,
+    accent,
+    onAccent,
+    onDanger,
+    destructiveFill,
+    emerald,
+    danger,
+    warning,
+  };
 }
 
 /**
@@ -136,8 +215,22 @@ export function applyAppTheme(theme: TerminalTheme): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
   const tokens = computeThemeTokens(theme);
-  const { isDark, bg, fg, surface, elevated, secondaryText, mutedText, accent, onAccent, emerald, danger, warning } =
-    tokens;
+  const {
+    isDark,
+    bg,
+    fg,
+    surface,
+    elevated,
+    secondaryText,
+    mutedText,
+    accent,
+    onAccent,
+    onDanger,
+    destructiveFill,
+    emerald,
+    danger,
+    warning,
+  } = tokens;
 
   root.dataset.theme = isDark ? "dark" : "light";
   root.style.colorScheme = isDark ? "dark" : "light";
@@ -163,6 +256,8 @@ export function applyAppTheme(theme: TerminalTheme): void {
   root.style.setProperty("--tvx-accent-border", rgba(accent, isDark ? 0.45 : 0.40));
   root.style.setProperty("--tvx-emerald", emerald);
   root.style.setProperty("--tvx-danger", danger);
+  root.style.setProperty("--tvx-on-danger", onDanger);
+  root.style.setProperty("--lg-destructive", destructiveFill);
   root.style.setProperty("--tvx-danger-soft", rgba(danger, isDark ? 0.15 : 0.12));
   root.style.setProperty("--tvx-warning", warning);
   root.style.setProperty("--tvx-toolbar-bg", rgba(bg, isDark ? 0.84 : 0.88));

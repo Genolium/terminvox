@@ -8,17 +8,16 @@ import {
   mergeVaultSnapshots,
   parseItermColorsXml,
   parseSafeJson,
-  randomUuid,
   TERMINVOX_THEMES,
   VaultSnapshotSchema,
   zeroizeBytes,
-  type HostConfig,
   type TerminalTheme,
+  type VaultSnapshot,
 } from "@terminvox/core";
 import { normalizeGatewayUrl } from "@terminvox/transport";
 import { DEFAULT_VOXAI_MODELS, formatLocalDateStamp, isMixedContentBlocked, useTerminvoxStore, type SettingsTab } from "../store/useTerminvoxStore";
 import { downloadTextFile } from "../utils/downloadBlob";
-import { csvSafeCell } from "../utils/textHelpers";
+import { formatCsvWithBom, parseCloudInventoryJson } from "../utils/textHelpers";
 
 function formatAuditTimestamp(ts: number): string {
   try {
@@ -99,11 +98,25 @@ export function SettingsAccountModal() {
 
   // Security password form & refs
   const [newMasterPw, setNewMasterPw] = useState("");
+  const [confirmMasterPw, setConfirmMasterPw] = useState("");
   const [confirmReset, setConfirmReset] = useState(false);
+  const [confirmPlainExport, setConfirmPlainExport] = useState(false);
   const [pendingEncryptedBackup, setPendingEncryptedBackup] = useState<{
     saltB64: string;
     blob: Parameters<typeof decryptPayload>[1];
     fileName: string;
+  } | null>(null);
+  const [pendingBackupPreview, setPendingBackupPreview] = useState<{
+    fileName: string;
+    merged: VaultSnapshot;
+    stats: {
+      addedHosts: number;
+      updatedHosts: number;
+      addedGroups: number;
+      addedKeys: number;
+      addedTunnels: number;
+      addedSnippets: number;
+    };
   } | null>(null);
   const [backupDecryptPw, setBackupDecryptPw] = useState("");
   const [restoringBackup, setRestoringBackup] = useState(false);
@@ -128,6 +141,23 @@ export function SettingsAccountModal() {
     () => [...snapshot.customThemes, ...TERMINVOX_THEMES],
     [snapshot.customThemes]
   );
+
+  const filteredAudit = useMemo(() => {
+    const q = auditQuery.trim().toLowerCase();
+    return auditLogs.filter((log) => {
+      const act = log.action.toLowerCase();
+      if (auditCategory === "auth" && !act.startsWith("auth")) return false;
+      if (auditCategory === "ssh" && !act.startsWith("ssh") && !act.startsWith("multiexec") && !act.startsWith("key")) return false;
+      if (auditCategory === "sftp" && !act.startsWith("sftp")) return false;
+      if (auditCategory === "tunnel" && !act.startsWith("tunnel")) return false;
+      if (!q) return true;
+      return (
+        act.includes(q) ||
+        log.target.toLowerCase().includes(q) ||
+        log.actorEmail.toLowerCase().includes(q)
+      );
+    });
+  }, [auditLogs, auditCategory, auditQuery]);
 
   const filteredThemes = useMemo(() => {
     const q = themeQuery.trim().toLowerCase();
@@ -210,15 +240,45 @@ export function SettingsAccountModal() {
     setFeedback("Зашифрованная резервная копия (.tvx.json) сохранена.");
   };
 
+  const computeBackupPreview = (fileName: string, imported: VaultSnapshot) => {
+    const merged = mergeVaultSnapshots(snapshot, imported);
+    const curHosts = new Map(snapshot.hosts.map((h) => [h.id, h]));
+    let addedHosts = 0;
+    let updatedHosts = 0;
+    for (const h of merged.hosts) {
+      if (h.deleted) continue;
+      const prev = curHosts.get(h.id);
+      if (!prev || prev.deleted) addedHosts += 1;
+      else if (prev.hlc !== h.hlc) updatedHosts += 1;
+    }
+    const countAdded = <T extends { id: string; deleted?: boolean }>(cur: T[], next: T[]) => {
+      const curIds = new Set(cur.filter((x) => !x.deleted).map((x) => x.id));
+      return next.filter((x) => !x.deleted && !curIds.has(x.id)).length;
+    };
+    return {
+      fileName,
+      merged,
+      stats: {
+        addedHosts,
+        updatedHosts,
+        addedGroups: countAdded(snapshot.groups, merged.groups),
+        addedKeys: countAdded(snapshot.keys, merged.keys),
+        addedTunnels: countAdded(snapshot.tunnels, merged.tunnels),
+        addedSnippets: countAdded(snapshot.snippets, merged.snippets),
+      },
+    };
+  };
+
   const handleImportBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setPendingEncryptedBackup(null);
+    setPendingBackupPreview(null);
     setBackupDecryptPw("");
     try {
       const raw = await file.text();
       const rawObj = parseSafeJson<Record<string, unknown>>(raw);
-      let imported;
+      let imported: VaultSnapshot;
       if (rawObj && rawObj.format === "terminvox-encrypted-backup" && rawObj.blob) {
         const fileSalt = typeof rawObj.saltB64 === "string" ? rawObj.saltB64 : "";
         if (masterKey && fileSalt && fileSalt === vaultSaltB64) {
@@ -243,9 +303,8 @@ export function SettingsAccountModal() {
       } else {
         imported = VaultSnapshotSchema.parse(rawObj);
       }
-      const merged = mergeVaultSnapshots(snapshot, imported);
-      await persistSnapshot(merged);
-      setFeedback(`Резервная копия импортирована (хостов: ${merged.hosts.filter((h) => !h.deleted).length}).`);
+      setPendingBackupPreview(computeBackupPreview(file.name, imported));
+      setFeedback(`Файл «${file.name}» проверен. Подтвердите импорт после просмотра изменений.`);
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : "Неверный формат файла резервной копии.", true);
     } finally {
@@ -266,11 +325,11 @@ export function SettingsAccountModal() {
       );
       const dec = decryptPayload(derived, pendingEncryptedBackup.blob, "terminvox-backup:v1");
       const imported = VaultSnapshotSchema.parse(dec);
-      const merged = mergeVaultSnapshots(snapshot, imported);
-      await persistSnapshot(merged);
+      const preview = computeBackupPreview(pendingEncryptedBackup.fileName, imported);
       setPendingEncryptedBackup(null);
       setBackupDecryptPw("");
-      setFeedback(`Резервная копия импортирована (хостов: ${merged.hosts.filter((h) => !h.deleted).length}).`);
+      setPendingBackupPreview(preview);
+      setFeedback(`Копия «${preview.fileName}» расшифрована. Проверьте предпросмотр перед применением.`);
     } catch {
       setFeedback("Неверный мастер-пароль для расшифровки резервной копии.", true);
     } finally {
@@ -283,99 +342,51 @@ export function SettingsAccountModal() {
     setCloudMsg(null);
     if (!cloudJson.trim()) return;
     try {
-      const parsed = parseSafeJson<Record<string, unknown>>(cloudJson);
-      if (!parsed || typeof parsed !== "object") {
-        throw new Error("Ожидается JSON-объект или массив инвентаря.");
-      }
-      const now = Date.now();
-      const imported: HostConfig[] = [];
-
-      // Tailscale `tailscale status --json` format
-      if (parsed.Peer && typeof parsed.Peer === "object") {
-        for (const peer of Object.values(parsed.Peer as Record<string, Record<string, unknown>>)) {
-          const ips = Array.isArray(peer.TailscaleIPs) ? (peer.TailscaleIPs as string[]) : [];
-          const dns = typeof peer.DNSName === "string" ? peer.DNSName.replace(/\.$/, "") : "";
-          const hostName = typeof peer.HostName === "string" ? peer.HostName : dns;
-          if (ips[0] || dns) {
-            imported.push({
-              id: `host_${randomUuid().slice(0, 8)}`,
-              vaultId: snapshot.vaults[0]?.id ?? "vault_personal",
-              groupId: null,
-              label: hostName || ips[0],
-              address: ips[0] || dns,
-              port: 22,
-              protocol: "ssh",
-              environment: "dev",
-              osHint: typeof peer.OS === "string" ? peer.OS : undefined,
-              tags: ["tailscale"],
-              notes: dns ? `Tailscale: ${dns}` : "",
-              legacyKex: false,
-              agentForwarding: false,
-              keepAliveSec: 15,
-              updatedAt: now,
-              hlc: `${now}:0:desktop`,
-            });
-          }
-        }
-      }
-
-      // Generic array (AWS / DigitalOcean / Hetzner instances)
-      const list = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed.servers)
-          ? parsed.servers
-          : Array.isArray(parsed.droplets)
-            ? parsed.droplets
-            : Array.isArray(parsed.Reservations)
-              ? (parsed.Reservations as Array<{ Instances?: unknown[] }>).flatMap((r) => r.Instances ?? [])
-              : [];
-
-      for (const rawItem of list as Array<Record<string, unknown>>) {
-        const ip =
-          (typeof rawItem.PublicIpAddress === "string" && rawItem.PublicIpAddress) ||
-          (typeof rawItem.PrivateIpAddress === "string" && rawItem.PrivateIpAddress) ||
-          (typeof rawItem.ip === "string" && rawItem.ip) ||
-          (typeof rawItem.address === "string" && rawItem.address) ||
-          "";
-        const label =
-          (typeof rawItem.name === "string" && rawItem.name) ||
-          (typeof rawItem.InstanceId === "string" && rawItem.InstanceId) ||
-          ip;
-        if (ip) {
-          imported.push({
-            id: `host_${randomUuid().slice(0, 8)}`,
-            vaultId: snapshot.vaults[0]?.id ?? "vault_personal",
-            groupId: null,
-            label: String(label),
-            address: ip,
-            port: 22,
-            protocol: "ssh",
-            environment: "prod",
-            tags: ["cloud-import"],
-            notes: "",
-            legacyKex: false,
-            agentForwarding: false,
-            keepAliveSec: 15,
-            updatedAt: now,
-            hlc: `${now}:0:desktop`,
-          });
-        }
-      }
-
-      if (imported.length === 0) {
+      const parsedHosts = parseCloudInventoryJson(
+        cloudJson,
+        snapshot.vaults[0]?.id ?? "vault_personal"
+      );
+      if (parsedHosts.length === 0) {
         setCloudMsg({
           text: "Не найдено хостов в JSON (поддерживается Tailscale status --json, AWS EC2, Hetzner, DigitalOcean).",
           isError: true,
         });
         return;
       }
-
+      const existingKeys = new Set(
+        snapshot.hosts
+          .filter((h) => !h.deleted)
+          .map((h) => `${h.address.toLowerCase()}:${h.port}`)
+      );
+      const imported = parsedHosts.filter(
+        (h) => !existingKeys.has(`${h.address.toLowerCase()}:${h.port}`)
+      );
+      const skipped = parsedHosts.length - imported.length;
+      if (imported.length === 0) {
+        setCloudMsg({
+          text: `Все найденные хосты (${skipped}) уже присутствуют в сейфе.`,
+          isError: false,
+        });
+        return;
+      }
       await persistSnapshot({ ...snapshot, hosts: [...imported, ...snapshot.hosts] });
-      setCloudMsg({ text: `Импортировано облачных хостов: ${imported.length}`, isError: false });
+      const skipNote = skipped > 0 ? ` (пропущено дубликатов: ${skipped})` : "";
+      setCloudMsg({ text: `Импортировано облачных хостов: ${imported.length}${skipNote}`, isError: false });
       setCloudJson("");
-    } catch {
-      setCloudMsg({ text: "Некорректный JSON.", isError: true });
+    } catch (err) {
+      setCloudMsg({ text: err instanceof Error ? err.message : "Некорректный JSON.", isError: true });
     }
+  };
+
+  const handleCloseSettings = () => {
+    setNewMasterPw("");
+    setConfirmMasterPw("");
+    setConfirmPlainExport(false);
+    setConfirmReset(false);
+    setPendingBackupPreview(null);
+    setPendingEncryptedBackup(null);
+    setBackupDecryptPw("");
+    closeSettings();
   };
 
   const mixedContentBlocked = isMixedContentBlocked(syncServerUrl);
@@ -384,12 +395,12 @@ export function SettingsAccountModal() {
     <Modal
       open={settingsOpen}
       onOpenChange={(o) => {
-        if (!o) closeSettings();
+        if (!o) handleCloseSettings();
       }}
       title="Профиль, VoxSync и Настройки"
       size="lg"
       style={{ "--lg-modal-width": "640px" } as React.CSSProperties}
-      footer={<Button onClick={closeSettings}>Готово</Button>}
+      footer={<Button onClick={handleCloseSettings}>Готово</Button>}
     >
       <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
         <div className="tvx-no-scrollbar" style={{ display: "flex", overflowX: "auto", paddingBottom: 2 }}>
@@ -647,28 +658,31 @@ export function SettingsAccountModal() {
 
             <div style={{ borderTop: "1px solid var(--tvx-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <span style={{ fontSize: 13, fontWeight: 600 }}>Журнал аудита подключений ({auditLogs.length})</span>
+                <span style={{ fontSize: 13, fontWeight: 600 }}>
+                  Журнал аудита подключений ({filteredAudit.length} / {auditLogs.length})
+                </span>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   <Button
                     size="sm"
-                    disabled={auditLogs.length === 0}
+                    disabled={filteredAudit.length === 0}
                     onClick={() => {
-                      const header = ["Timestamp", "Actor", "Action", "Target"].map(csvSafeCell).join(",");
-                      const rows = auditLogs.map((l) =>
-                        [formatAuditTimestamp(l.timestamp), l.actorEmail, l.action, l.target].map(csvSafeCell).join(",")
+                      const csv = formatCsvWithBom(
+                        ["Timestamp", "Actor", "Action", "Target"],
+                        filteredAudit.map((l) => [formatAuditTimestamp(l.timestamp), l.actorEmail, l.action, l.target])
                       );
-                      downloadTextFile(`terminvox-audit-${formatLocalDateStamp()}.csv`, [header, ...rows].join("\n"));
+                      downloadTextFile(`terminvox-audit-${formatLocalDateStamp()}.csv`, csv, "text/csv;charset=utf-8");
                     }}
                   >
                     Экспорт .csv
                   </Button>
                   <Button
                     size="sm"
-                    disabled={auditLogs.length === 0}
+                    disabled={filteredAudit.length === 0}
                     onClick={() =>
                       downloadTextFile(
                         `terminvox-audit-${formatLocalDateStamp()}.json`,
-                        JSON.stringify(auditLogs, null, 2)
+                        JSON.stringify(filteredAudit, null, 2),
+                        "application/json"
                       )
                     }
                   >
@@ -721,20 +735,6 @@ export function SettingsAccountModal() {
                 }}
               >
                 {(() => {
-                  const q = auditQuery.trim().toLowerCase();
-                  const filteredAudit = auditLogs.filter((log) => {
-                    const act = log.action.toLowerCase();
-                    if (auditCategory === "auth" && !act.startsWith("auth")) return false;
-                    if (auditCategory === "ssh" && !act.startsWith("ssh") && !act.startsWith("multiexec") && !act.startsWith("key")) return false;
-                    if (auditCategory === "sftp" && !act.startsWith("sftp")) return false;
-                    if (auditCategory === "tunnel" && !act.startsWith("tunnel")) return false;
-                    if (!q) return true;
-                    return (
-                      act.includes(q) ||
-                      log.target.toLowerCase().includes(q) ||
-                      log.actorEmail.toLowerCase().includes(q)
-                    );
-                  });
                   if (filteredAudit.length === 0) {
                     return <div style={{ fontSize: 12, color: "var(--tvx-muted)", padding: "8px 0" }}>Нет записей по фильтру.</div>;
                   }
@@ -773,9 +773,9 @@ export function SettingsAccountModal() {
         {settingsTab === "security" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div style={{ display: "flex", gap: 8, alignItems: "end", flexWrap: "wrap" }}>
-              <div style={{ flex: "1 1 200px", minWidth: 0, display: "flex", flexDirection: "column", gap: 4 }}>
+              <div style={{ flex: "1 1 170px", minWidth: 0, display: "flex", flexDirection: "column", gap: 4 }}>
                 <label htmlFor="sec-master-pw" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
-                  {masterKey ? "Задать новый мастер-пароль E2EE" : "Установить мастер-пароль E2EE (Scrypt + XChaCha20)"}
+                  {masterKey ? "Новый мастер-пароль E2EE" : "Установить мастер-пароль E2EE (Scrypt + XChaCha20)"}
                 </label>
                 <Input
                   id="sec-master-pw"
@@ -786,6 +786,19 @@ export function SettingsAccountModal() {
                   placeholder="Минимум 6 символов"
                 />
               </div>
+              <div style={{ flex: "1 1 170px", minWidth: 0, display: "flex", flexDirection: "column", gap: 4 }}>
+                <label htmlFor="sec-master-pw-confirm" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
+                  Подтвердите пароль
+                </label>
+                <Input
+                  id="sec-master-pw-confirm"
+                  type="password"
+                  size="sm"
+                  value={confirmMasterPw}
+                  onValueChange={setConfirmMasterPw}
+                  placeholder="Повторите ввод"
+                />
+              </div>
               <Button
                 size="sm"
                 variant="filled"
@@ -794,9 +807,14 @@ export function SettingsAccountModal() {
                     setFeedback("Мастер-пароль должен содержать минимум 6 символов.", true);
                     return;
                   }
+                  if (newMasterPw !== confirmMasterPw) {
+                    setFeedback("Введённые мастер-пароли не совпадают.", true);
+                    return;
+                  }
                   try {
                     await initializeVaultWithPassword(newMasterPw);
                     setNewMasterPw("");
+                    setConfirmMasterPw("");
                     setFeedback("Сейф перешифрован новым мастер-паролем.");
                   } catch (err) {
                     setFeedback(err instanceof Error ? err.message : "Не удалось обновить мастер-пароль.", true);
@@ -827,9 +845,32 @@ export function SettingsAccountModal() {
               <Button size="sm" variant="filled" disabled={!masterKey || !vaultSaltB64} onClick={handleExportEncryptedBackup}>
                 Экспорт E2EE (.tvx.json)
               </Button>
-              <Button size="sm" onClick={handleExportPlainBackup} title="Внимание: файл содержит пароли/ключи в открытом JSON">
-                Экспорт Plain (.json)
-              </Button>
+              {confirmPlainExport ? (
+                <>
+                  <Button
+                    size="sm"
+                    destructive
+                    variant="filled"
+                    onClick={() => {
+                      setConfirmPlainExport(false);
+                      handleExportPlainBackup();
+                    }}
+                  >
+                    Подтвердить экспорт без шифрования
+                  </Button>
+                  <Button size="sm" onClick={() => setConfirmPlainExport(false)}>
+                    Отмена
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  size="sm"
+                  onClick={() => setConfirmPlainExport(true)}
+                  title="Внимание: файл содержит пароли/ключи в открытом JSON"
+                >
+                  Экспорт Plain (.json)
+                </Button>
+              )}
               <input
                 ref={backupInputRef}
                 type="file"
@@ -895,6 +936,45 @@ export function SettingsAccountModal() {
                   Отмена
                 </Button>
               </form>
+            )}
+
+            {pendingBackupPreview && (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                  padding: 12,
+                  borderRadius: 10,
+                  background: "var(--tvx-accent-soft)",
+                  border: "1px solid var(--tvx-accent-border)",
+                  fontSize: 12.5,
+                }}
+              >
+                <div style={{ fontWeight: 600 }}>Предпросмотр восстановления: {pendingBackupPreview.fileName}</div>
+                <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-text-secondary)" }}>
+                  {`Хостов +${pendingBackupPreview.stats.addedHosts} / ~${pendingBackupPreview.stats.updatedHosts} · Групп +${pendingBackupPreview.stats.addedGroups} · Ключей +${pendingBackupPreview.stats.addedKeys} · Туннелей +${pendingBackupPreview.stats.addedTunnels} · Сниппетов +${pendingBackupPreview.stats.addedSnippets}`}
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <Button
+                    size="sm"
+                    variant="filled"
+                    onClick={async () => {
+                      const { merged, fileName } = pendingBackupPreview;
+                      setPendingBackupPreview(null);
+                      await persistSnapshot(merged);
+                      setFeedback(
+                        `Резервная копия «${fileName}» применена (хостов: ${merged.hosts.filter((h) => !h.deleted).length}).`
+                      );
+                    }}
+                  >
+                    Применить импорт
+                  </Button>
+                  <Button size="sm" onClick={() => setPendingBackupPreview(null)}>
+                    Отмена
+                  </Button>
+                </div>
+              </div>
             )}
           </div>
         )}

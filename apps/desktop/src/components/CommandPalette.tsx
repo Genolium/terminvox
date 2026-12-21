@@ -13,22 +13,31 @@ import { useIsMobile } from "../hooks/useIsMobile";
 import { backend, getActiveTabSessionId, useTerminvoxStore } from "../store/useTerminvoxStore";
 
 function fuzzyMatch(text: string, query: string): { score: number; indices: number[] } | null {
-  const q = query.trim().toLowerCase();
-  if (!q) return { score: 0, indices: [] };
-  const hay = text.toLowerCase();
+  const qChars = Array.from(query.trim().toLowerCase());
+  if (qChars.length === 0) return { score: 0, indices: [] };
+  const hayChars = Array.from(text.toLowerCase());
 
-  const exactPos = hay.indexOf(q);
-  if (exactPos !== -1) {
-    const indices = Array.from({ length: q.length }, (_, i) => exactPos + i);
-    return { score: (exactPos === 0 ? 120 : 80) - exactPos, indices };
+  // Exact contiguous codepoint match
+  for (let start = 0; start <= hayChars.length - qChars.length; start++) {
+    let allEq = true;
+    for (let j = 0; j < qChars.length; j++) {
+      if (hayChars[start + j] !== qChars[j]) {
+        allEq = false;
+        break;
+      }
+    }
+    if (allEq) {
+      const indices = Array.from({ length: qChars.length }, (_, i) => start + i);
+      return { score: (start === 0 ? 120 : 80) - start, indices };
+    }
   }
 
   let qi = 0;
   let score = 0;
   let streak = 0;
   const indices: number[] = [];
-  for (let i = 0; i < hay.length && qi < q.length; i++) {
-    if (hay[i] === q[qi]) {
+  for (let i = 0; i < hayChars.length && qi < qChars.length; i++) {
+    if (hayChars[i] === qChars[qi]) {
       indices.push(i);
       streak += 1;
       score += 5 + streak * 3 + (i === 0 ? 10 : 0);
@@ -37,7 +46,7 @@ function fuzzyMatch(text: string, query: string): { score: number; indices: numb
       streak = 0;
     }
   }
-  return qi === q.length ? { score, indices } : null;
+  return qi === qChars.length ? { score, indices } : null;
 }
 
 function HighlightedText({ text, indices }: { text: string; indices?: number[] }) {
@@ -86,6 +95,10 @@ function CommandPaletteDialog() {
   const probeHosts = useTerminvoxStore((s) => s.probeHosts);
   const toggleTunnel = useTerminvoxStore((s) => s.toggleTunnel);
   const toggleBroadcast = useTerminvoxStore((s) => s.toggleBroadcast);
+  const lockVault = useTerminvoxStore((s) => s.lockVault);
+  const syncNow = useTerminvoxStore((s) => s.syncNow);
+  const masterKey = useTerminvoxStore((s) => s.masterKey);
+  const authUser = useTerminvoxStore((s) => s.authUser);
   const persistSnapshot = useTerminvoxStore((s) => s.persistSnapshot);
   const setSection = useTerminvoxStore((s) => s.setSection);
   const setActiveTab = useTerminvoxStore((s) => s.setActiveTab);
@@ -119,10 +132,24 @@ function CommandPaletteDialog() {
   const idsMap = useMemo(() => new Map(snapshot.identities.map((i) => [i.id, i])), [snapshot.identities]);
   const keysMap = useMemo(() => new Map(snapshot.keys.map((k) => [k.id, k])), [snapshot.keys]);
 
-  const quickParsed = useMemo(() => parseQuickConnect(query), [query]);
+  const trimmedQuery = query.trim();
+  const mode: "all" | "commands" | "tags" | "tunnels" = trimmedQuery.startsWith(">")
+    ? "commands"
+    : trimmedQuery.startsWith("#")
+      ? "tags"
+      : trimmedQuery.startsWith("@")
+        ? "tunnels"
+        : "all";
+  const effectiveQuery = mode === "all" ? trimmedQuery : trimmedQuery.slice(1).trim();
+
+  const quickParsed = useMemo(
+    () => (mode === "all" ? parseQuickConnect(trimmedQuery) : null),
+    [mode, trimmedQuery]
+  );
 
   const filteredTabs = useMemo(() => {
-    const q = query.trim();
+    if (mode !== "all") return [];
+    const q = effectiveQuery;
     if (!q) return tabs.slice(0, 3);
     return tabs
       .map((tab) => ({ tab, match: fuzzyMatch(tab.title, q) }))
@@ -132,11 +159,18 @@ function CommandPaletteDialog() {
       .sort((a, b) => b.match.score - a.match.score)
       .slice(0, 4)
       .map((x) => x.tab);
-  }, [tabs, query]);
+  }, [tabs, effectiveQuery, mode]);
 
   const filteredHosts = useMemo(() => {
-    const q = query.trim();
+    if (mode === "commands") return [];
+    const q = effectiveQuery;
     const active = snapshot.hosts.filter((h) => !h.deleted);
+    if (mode === "tags") {
+      return active
+        .filter((h) => (q ? h.tags.some((t) => Boolean(fuzzyMatch(t, q))) : h.tags.length > 0))
+        .slice(0, 8)
+        .map((host) => ({ host, labelIndices: undefined as number[] | undefined }));
+    }
     if (!q) {
       return [...active]
         .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0))
@@ -156,10 +190,29 @@ function CommandPaletteDialog() {
       )
       .sort((a, b) => b.score - a.score)
       .slice(0, 6);
-  }, [snapshot.hosts, query]);
+  }, [snapshot.hosts, effectiveQuery, mode]);
+
+  const filteredTunnels = useMemo(() => {
+    if (mode !== "all" && mode !== "tunnels") return [];
+    const active = snapshot.tunnels.filter((t) => !t.deleted);
+    const q = effectiveQuery;
+    if (!q) return active.slice(0, mode === "tunnels" ? 8 : 3);
+    return active
+      .map((t) => ({
+        t,
+        match: fuzzyMatch(t.label, q) ?? fuzzyMatch(`${t.localPort}:${t.targetHost}:${t.targetPort}`, q),
+      }))
+      .filter((x): x is { t: (typeof active)[number]; match: NonNullable<ReturnType<typeof fuzzyMatch>> } =>
+        Boolean(x.match)
+      )
+      .sort((a, b) => b.match.score - a.match.score)
+      .slice(0, 5)
+      .map((x) => x.t);
+  }, [snapshot.tunnels, effectiveQuery, mode]);
 
   const filteredSnippets = useMemo(() => {
-    const q = query.trim();
+    if (mode !== "all") return [];
+    const q = effectiveQuery;
     const active = snapshot.snippets.filter((s) => !s.deleted);
     if (!q) return active.slice(0, 2).map((snip) => ({ snip, nameIndices: undefined as number[] | undefined }));
     return active
@@ -174,10 +227,11 @@ function CommandPaletteDialog() {
       )
       .sort((a, b) => b.score - a.score)
       .slice(0, 3);
-  }, [snapshot.snippets, query]);
+  }, [snapshot.snippets, effectiveQuery, mode]);
 
   const filteredThemes = useMemo(() => {
-    const q = query.trim();
+    if (mode !== "all") return [];
+    const q = effectiveQuery;
     if (!q) return [];
     const all = [...snapshot.customThemes, ...TERMINVOX_THEMES];
     return all
@@ -188,10 +242,11 @@ function CommandPaletteDialog() {
       .sort((a, b) => b.match.score - a.match.score)
       .slice(0, 4)
       .map((x) => x.theme);
-  }, [snapshot.customThemes, query]);
+  }, [snapshot.customThemes, effectiveQuery, mode]);
 
   const filteredHistory = useMemo(() => {
-    const q = query.trim();
+    if (mode !== "all") return [];
+    const q = effectiveQuery;
     if (!q) return commandHistory.slice(0, 2);
     return commandHistory
       .map((cmd) => ({ cmd, match: fuzzyMatch(cmd, q) }))
@@ -199,10 +254,54 @@ function CommandPaletteDialog() {
       .sort((a, b) => b.match.score - a.match.score)
       .slice(0, 3)
       .map((x) => x.cmd);
-  }, [commandHistory, query]);
+  }, [commandHistory, effectiveQuery, mode]);
 
   const globalActions = useMemo(() => {
     const all = [
+      {
+        id: "action:local-shell",
+        label: "Новый локальный шелл",
+        hint: "Терминал",
+        run: async () => {
+          setPaletteOpen(false);
+          await openLocalShell("auto");
+        },
+      },
+      {
+        id: "action:sftp",
+        label: "Открыть SFTP-менеджер",
+        hint: "SFTP",
+        run: () => {
+          setPaletteOpen(false);
+          setSection("sftp");
+        },
+      },
+      ...(masterKey
+        ? [
+            {
+              id: "action:lock",
+              label: "Заблокировать сейф",
+              hint: "Безопасность",
+              run: () => {
+                setPaletteOpen(false);
+                lockVault();
+              },
+            },
+          ]
+        : []),
+      ...(authUser
+        ? [
+            {
+              id: "action:sync",
+              label: "Синхронизировать сейф сейчас",
+              hint: "VoxSync",
+              run: async () => {
+                setPaletteOpen(false);
+                await syncNow();
+              },
+            },
+          ]
+        : []),
       {
         id: "action:shortcuts",
         label: "Горячие клавиши Terminvox",
@@ -241,10 +340,25 @@ function CommandPaletteDialog() {
         },
       },
     ];
-    const q = query.trim();
-    if (!q) return [];
+    if (mode === "tags" || mode === "tunnels") return [];
+    const q = effectiveQuery;
+    if (!q) return mode === "commands" ? all : [];
     return all.filter((a) => Boolean(fuzzyMatch(a.label, q) || fuzzyMatch(a.hint, q)));
-  }, [openSettings, probeHosts, query, setPaletteOpen, setSection, setShortcutsOpen, toggleBroadcast]);
+  }, [
+    authUser,
+    effectiveQuery,
+    lockVault,
+    masterKey,
+    mode,
+    openLocalShell,
+    openSettings,
+    probeHosts,
+    setPaletteOpen,
+    setSection,
+    setShortcutsOpen,
+    syncNow,
+    toggleBroadcast,
+  ]);
 
   const activeLeafSessionId = getActiveTabSessionId(tabs, activeTabId);
   const activeSession = activeLeafSessionId ? sessions[activeLeafSessionId] : undefined;
@@ -285,6 +399,13 @@ function CommandPaletteDialog() {
       id: `host:${host.id}`,
       domId: `tvx-pal-host:${host.id}`,
       run: () => openHostSession(host),
+    });
+  }
+  for (const rule of filteredTunnels) {
+    selectableActions.push({
+      id: `tunnel:${rule.id}`,
+      domId: `tvx-pal-tunnel:${rule.id}`,
+      run: () => toggleTunnel(rule),
     });
   }
   for (const { snip } of filteredSnippets) {
@@ -421,13 +542,13 @@ function CommandPaletteDialog() {
                 aria-haspopup="listbox"
                 aria-label="Поиск хостов, вкладок, сниппетов или быстрый вход ssh"
                 aria-controls="tvx-palette-listbox"
-                aria-activedescendant={activeDomId}
+                aria-activedescendant={selectableActions.length > 0 ? activeDomId : undefined}
                 value={query}
                 onValueChange={(v) => {
                   setQuery(v);
                   setSelectedIdx(0);
                 }}
-                placeholder="Хост, вкладка, сниппет, тема или ssh user@host -p 2222..."
+                placeholder="Хост, >команда, #тег, @туннель или ssh user@host -p 2222..."
                 trailing={<kbd style={{ fontFamily: "var(--tvx-mono)", fontSize: 11 }}>Esc</kbd>}
                 onKeyDown={(e) => {
                   if (selectableActions.length === 0) return;
@@ -608,6 +729,63 @@ function CommandPaletteDialog() {
                   >
                     Изм.
                   </Button>
+                </div>
+              );
+            })}
+
+            {filteredTunnels.map((rule) => {
+              const id = `tunnel:${rule.id}`;
+              const isSelected = activeActionId === id;
+              const live = activeTunnels.find((a) => a.ruleId === rule.id);
+              return (
+                <div
+                  key={id}
+                  role="presentation"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    padding: "4px 6px",
+                    borderRadius: 12,
+                    background: isSelected ? "var(--tvx-accent-soft)" : "transparent",
+                    border: isSelected ? "1px solid var(--tvx-accent-border)" : "1px solid transparent",
+                  }}
+                >
+                  <button
+                    id={`tvx-pal-${id}`}
+                    role="option"
+                    aria-selected={isSelected}
+                    type="button"
+                    onClick={() => void runActionSafe(() => toggleTunnel(rule))}
+                    style={{
+                      flex: 1,
+                      textAlign: "left",
+                      padding: "6px 8px",
+                      border: "none",
+                      background: "transparent",
+                      color: "var(--tvx-text)",
+                      cursor: "pointer",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 12,
+                    }}
+                  >
+                    <span style={{ width: 64, fontSize: 11.5, color: live ? "var(--tvx-emerald)" : "var(--tvx-muted)", fontWeight: 600 }}>
+                      Туннель
+                    </span>
+                    <div>
+                      <div style={{ fontSize: 13, fontWeight: 500 }}>{rule.label}</div>
+                      <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-muted)" }}>
+                        {rule.bindAddress}:{rule.localPort}
+                        {rule.direction !== "dynamic" ? ` -> ${rule.targetHost}:${rule.targetPort}` : " SOCKS5"}
+                      </div>
+                    </div>
+                  </button>
+                  <Switch
+                    aria-label={`Переключить туннель ${rule.label}`}
+                    checked={Boolean(live)}
+                    onCheckedChange={() => void runActionSafe(() => toggleTunnel(rule))}
+                  />
                 </div>
               );
             })}
@@ -808,50 +986,12 @@ function CommandPaletteDialog() {
                 </button>
               );
             })}
+            {selectableActions.length === 0 && trimmedQuery && (
+              <div style={{ padding: "18px 12px", textAlign: "center", fontSize: 13, color: "var(--tvx-muted)" }}>
+                Ничего не найдено по запросу «{trimmedQuery}».
+              </div>
+            )}
           </div>
-
-          {snapshot.tunnels.filter((t) => !t.deleted).length > 0 && (
-            <div
-              style={{
-                paddingTop: 10,
-                borderTop: "1px solid var(--tvx-border)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 8,
-              }}
-            >
-              {snapshot.tunnels
-                .filter((t) => !t.deleted)
-                .slice(0, 3)
-                .map((rule) => {
-                  const live = activeTunnels.find((a) => a.ruleId === rule.id);
-                  return (
-                    <div
-                      key={rule.id}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        fontSize: 12.5,
-                      }}
-                    >
-                      <div>
-                        <span style={{ fontWeight: 500 }}>{rule.label}</span>
-                        <span style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-muted)", marginLeft: 10 }}>
-                          {rule.bindAddress}:{rule.localPort}
-                          {rule.direction !== "dynamic" ? ` -> ${rule.targetHost}:${rule.targetPort}` : " SOCKS5"}
-                        </span>
-                      </div>
-                      <Switch
-                        aria-label={`Переключить туннель ${rule.label}`}
-                        checked={Boolean(live)}
-                        onCheckedChange={() => void runActionSafe(() => toggleTunnel(rule))}
-                      />
-                    </div>
-                  );
-                })}
-            </div>
-          )}
 
           <div
             style={{

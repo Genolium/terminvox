@@ -4,7 +4,9 @@ import { LayoutGrid, List, Star, Wifi } from "lucide-react";
 import { exportHostsToOpenSshConfig, resolveEffectiveHostConfig, TERMINVOX_THEMES, type EnvironmentKind, type HostGroup } from "@terminvox/core";
 import { useIsMobile } from "../hooks/useIsMobile";
 import { useTerminvoxStore } from "../store/useTerminvoxStore";
+import { copyTextSafe } from "../utils/clipboard";
 import { downloadTextFile } from "../utils/downloadBlob";
+import { buildSshCliCommand } from "../utils/sshCommand";
 
 export function HostsVaultView() {
   const isMobile = useIsMobile();
@@ -18,7 +20,8 @@ export function HostsVaultView() {
   const hasTabs = useTerminvoxStore((s) => s.tabs.length > 0);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
   const upsertHost = useTerminvoxStore((s) => s.upsertHost);
-  const deleteHost = useTerminvoxStore((s) => s.deleteHost);
+  const batchMoveHostsToGroup = useTerminvoxStore((s) => s.batchMoveHostsToGroup);
+  const batchDeleteHosts = useTerminvoxStore((s) => s.batchDeleteHosts);
   const toggleHostPinned = useTerminvoxStore((s) => s.toggleHostPinned);
   const probeHosts = useTerminvoxStore((s) => s.probeHosts);
   const hostProbes = useTerminvoxStore((s) => s.hostProbes);
@@ -87,19 +90,24 @@ export function HostsVaultView() {
     }
   };
 
-  const copySshCommand = async (host: typeof activeHosts[number], username: string) => {
-    const portPart = host.port !== 22 ? ` -p ${host.port}` : "";
-    const cmd = `ssh${portPart} ${username ? `${username}@` : ""}${host.address}`;
-    try {
-      await navigator.clipboard?.writeText(cmd);
+  const copySshCommand = async (host: typeof activeHosts[number], eff: { username: string; jumpHostId?: string }) => {
+    const cmd = buildSshCliCommand(
+      host,
+      eff,
+      activeHostsById,
+      groupsMap,
+      idsMap,
+      keysMap,
+      defaultThemeId
+    );
+    const copied = await copyTextSafe(cmd);
+    if (copied) {
       setCopiedHostId(host.id);
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => {
         copyTimerRef.current = null;
         setCopiedHostId((cur) => (cur === host.id ? null : cur));
       }, 1600);
-    } catch {
-      // Clipboard unavailable in restricted context
     }
   };
 
@@ -107,6 +115,7 @@ export function HostsVaultView() {
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [editingGroup, setEditingGroup] = useState<HostGroup | null>(null);
   const [grpName, setGrpName] = useState("");
+  const [grpParentId, setGrpParentId] = useState("");
   const [grpUser, setGrpUser] = useState("");
   const [grpKeyId, setGrpKeyId] = useState("");
   const [grpJumpId, setGrpJumpId] = useState("");
@@ -138,6 +147,88 @@ export function HostsVaultView() {
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [activeHosts]);
 
+  const groupTree = useMemo(() => {
+    const childrenMap = new Map<string | null, HostGroup[]>();
+    for (const g of activeGroups) {
+      const parentKey = g.parentId && groupsMap.has(g.parentId) && g.parentId !== g.id ? g.parentId : null;
+      const list = childrenMap.get(parentKey) ?? [];
+      list.push(g);
+      childrenMap.set(parentKey, list);
+    }
+    for (const list of childrenMap.values()) {
+      list.sort((a, b) => a.name.localeCompare(b.name));
+    }
+
+    const result: Array<{ group: HostGroup; depth: number; descendantIds: Set<string> }> = [];
+    const visited = new Set<string>();
+    const visit = (grp: HostGroup, depth: number): Set<string> => {
+      visited.add(grp.id);
+      const ids = new Set<string>([grp.id]);
+      const idx = result.length;
+      result.push({ group: grp, depth, descendantIds: ids });
+      const children = childrenMap.get(grp.id) ?? [];
+      for (const child of children) {
+        if (visited.has(child.id)) continue;
+        const childIds = visit(child, Math.min(depth + 1, 6));
+        for (const cid of childIds) ids.add(cid);
+      }
+      result[idx].descendantIds = ids;
+      return ids;
+    };
+
+    for (const root of childrenMap.get(null) ?? []) {
+      if (!visited.has(root.id)) visit(root, 0);
+    }
+    for (const g of activeGroups) {
+      if (!visited.has(g.id)) visit(g, 0);
+    }
+    return result;
+  }, [activeGroups, groupsMap]);
+
+  const groupNodeById = useMemo(
+    () => new Map(groupTree.map((n) => [n.group.id, n])),
+    [groupTree]
+  );
+
+  const selectedGroupScope = useMemo(
+    () =>
+      selectedGroupId !== "all" && selectedGroupId !== "ungrouped"
+        ? groupNodeById.get(selectedGroupId)?.descendantIds ?? new Set([selectedGroupId])
+        : null,
+    [selectedGroupId, groupNodeById]
+  );
+
+  const parentGroupCandidates = useMemo(() => {
+    if (!editingGroup) return groupTree;
+    const excluded = groupNodeById.get(editingGroup.id)?.descendantIds ?? new Set([editingGroup.id]);
+    return groupTree.filter((n) => !excluded.has(n.group.id));
+  }, [editingGroup, groupTree, groupNodeById]);
+
+  const probeSummary = useMemo(() => {
+    const entries = activeHosts.map((h) => hostProbes[h.id]).filter(Boolean);
+    if (entries.length === 0) return null;
+    let reachable = 0;
+    let unreachable = 0;
+    let rttSum = 0;
+    let rttCount = 0;
+    for (const p of entries) {
+      if (p.reachable) {
+        reachable += 1;
+        if (typeof p.rttMs === "number" && Number.isFinite(p.rttMs)) {
+          rttSum += p.rttMs;
+          rttCount += 1;
+        }
+      } else {
+        unreachable += 1;
+      }
+    }
+    return {
+      reachable,
+      unreachable,
+      avgRttMs: rttCount > 0 ? Math.round(rttSum / rttCount) : null,
+    };
+  }, [activeHosts, hostProbes]);
+
   const filteredHosts = useMemo(() => {
     const q = query.trim().toLowerCase();
     return activeHosts
@@ -146,12 +237,13 @@ export function HostsVaultView() {
         if (envFilter !== "all" && h.environment !== envFilter) return false;
         if (tagFilter !== "all" && !h.tags.includes(tagFilter)) return false;
         if (selectedGroupId === "ungrouped" && h.groupId) return false;
-        if (selectedGroupId !== "all" && selectedGroupId !== "ungrouped" && h.groupId !== selectedGroupId) return false;
+        if (selectedGroupScope && (!h.groupId || !selectedGroupScope.has(h.groupId))) return false;
         if (!q) return true;
         return (
           h.label.toLowerCase().includes(q) ||
           h.address.toLowerCase().includes(q) ||
           h.tags.some((t) => t.toLowerCase().includes(q)) ||
+          (h.notes && h.notes.toLowerCase().includes(q)) ||
           (h.osHint && h.osHint.toLowerCase().includes(q))
         );
       })
@@ -169,7 +261,7 @@ export function HostsVaultView() {
         }
         return Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0);
       });
-  }, [activeHosts, pinnedOnly, envFilter, tagFilter, selectedGroupId, query, sortBy, hostProbes]);
+  }, [activeHosts, pinnedOnly, envFilter, tagFilter, selectedGroupId, selectedGroupScope, query, sortBy, hostProbes]);
 
   const groupHostCounts = useMemo(() => {
     const map = new Map<string, number>();
@@ -178,6 +270,14 @@ export function HostsVaultView() {
     }
     return map;
   }, [activeHosts]);
+
+  const getRecursiveGroupCount = (descendantIds: Set<string>): number => {
+    let total = 0;
+    for (const gid of descendantIds) {
+      total += groupHostCounts.get(gid) ?? 0;
+    }
+    return total;
+  };
 
   const recentHosts = useMemo(
     () =>
@@ -195,6 +295,7 @@ export function HostsVaultView() {
     setConfirmDeleteGroup(false);
     setVaultError(null);
     setGrpName(grp?.name ?? "");
+    setGrpParentId(grp?.parentId ?? "");
     setGrpUser(grp?.username ?? "");
     setGrpKeyId(grp?.keyId ?? "");
     setGrpJumpId(grp?.jumpHostId ?? "");
@@ -211,6 +312,7 @@ export function HostsVaultView() {
     try {
       await upsertGroup({
         id: editingGroup?.id,
+        parentId: grpParentId || null,
         name: grpName.trim(),
         username: grpUser.trim() || undefined,
         keyId: grpKeyId || undefined,
@@ -440,6 +542,42 @@ export function HostsVaultView() {
         </div>
       )}
 
+      {/* Probe Health Summary Bar */}
+      {probeSummary && (
+        <div
+          role="status"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 12,
+            flexWrap: "wrap",
+            fontSize: 12,
+            color: "var(--tvx-text-secondary)",
+            padding: "6px 12px",
+            borderRadius: 10,
+            border: "1px solid var(--tvx-border-soft)",
+            background: "var(--tvx-surface)",
+            flexShrink: 0,
+          }}
+        >
+          <span style={{ color: "var(--tvx-emerald)", fontWeight: 600 }}>Доступно: {probeSummary.reachable}</span>
+          <span style={{ color: probeSummary.unreachable > 0 ? "var(--tvx-danger)" : "var(--tvx-muted)", fontWeight: 600 }}>
+            Недоступно: {probeSummary.unreachable}
+          </span>
+          {probeSummary.avgRttMs !== null && (
+            <span style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)" }}>
+              Средний RTT: {probeSummary.avgRttMs} мс
+            </span>
+          )}
+        </div>
+      )}
+
+      {vaultError && !groupModalOpen && (
+        <div role="alert" style={{ fontSize: 12.5, color: "var(--tvx-danger)", flexShrink: 0 }}>
+          {vaultError}
+        </div>
+      )}
+
       {/* Multi-Select Batch Action Bar */}
       {selectedHosts.length > 0 && (
         <div
@@ -490,10 +628,16 @@ export function HostsVaultView() {
                 <Button
                   size="sm"
                   onClick={async () => {
-                    for (const h of selectedHosts) {
-                      await upsertHost({ ...h, groupId: batchGroupId || null });
+                    setVaultError(null);
+                    try {
+                      await batchMoveHostsToGroup(
+                        selectedHosts.map((h) => h.id),
+                        batchGroupId || null
+                      );
+                      setSelectedHostIds(new Set());
+                    } catch (err) {
+                      setVaultError(err instanceof Error ? err.message : String(err));
                     }
-                    setSelectedHostIds(new Set());
                   }}
                 >
                   В группу
@@ -547,16 +691,22 @@ export function HostsVaultView() {
               <Button size="sm" variant={selectedGroupId === "all" ? "filled" : "glass"} onClick={() => setSelectedGroupId("all")}>
                 Все ({activeHosts.length})
               </Button>
-              {activeGroups.map((g) => (
+              {groupTree.map(({ group: g, depth, descendantIds }) => (
                 <Button
                   key={g.id}
                   size="sm"
                   variant={selectedGroupId === g.id ? "filled" : "glass"}
                   onClick={() => setSelectedGroupId(g.id)}
                 >
-                  {g.name}
+                  {depth > 0 ? `${"·".repeat(depth)} ` : ""}
+                  {g.name} ({getRecursiveGroupCount(descendantIds)})
                 </Button>
               ))}
+              {selectedGroupId !== "all" && selectedGroupId !== "ungrouped" && groupsMap.get(selectedGroupId) && (
+                <Button size="sm" onClick={() => openGroupEditor(groupsMap.get(selectedGroupId)!)}>
+                  Изм. группу
+                </Button>
+              )}
               {activeWorkspaces.map((ws) => (
                 <Button key={ws.id} size="sm" onClick={() => void launchWorkspacePreset(ws)}>
                   ⊞ {ws.name}
@@ -668,7 +818,7 @@ export function HostsVaultView() {
                     <Button size="sm" onClick={() => void openHostInSftp(host.id)}>
                       SFTP
                     </Button>
-                    <Button size="sm" onClick={() => void copySshCommand(host, eff.username)}>
+                    <Button size="sm" onClick={() => void copySshCommand(host, eff)}>
                       {copiedHostId === host.id ? "Скопировано" : "ssh"}
                     </Button>
                     <Button size="sm" onClick={() => void handleDuplicateHost(host)} title="Дублировать хост">
@@ -759,13 +909,17 @@ export function HostsVaultView() {
                     Без группы ({ungroupedCount})
                   </button>
                 )}
-                {activeGroups.map((g) => (
-                  <div key={g.id} style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                {groupTree.map(({ group: g, depth, descendantIds }) => (
+                  <div
+                    key={g.id}
+                    style={{ display: "flex", alignItems: "center", gap: 4, paddingLeft: depth * 14 }}
+                  >
                     <button
                       type="button"
                       onClick={() => setSelectedGroupId(g.id)}
                       style={{
                         flex: 1,
+                        minWidth: 0,
                         textAlign: "left",
                         padding: "7px 10px",
                         borderRadius: 8,
@@ -779,7 +933,8 @@ export function HostsVaultView() {
                         whiteSpace: "nowrap",
                       }}
                     >
-                      {g.name} ({groupHostCounts.get(g.id) ?? 0})
+                      {depth > 0 ? "└ " : ""}
+                      {g.name} ({getRecursiveGroupCount(descendantIds)})
                     </button>
                     <Button size="sm" onClick={() => openGroupEditor(g)}>
                       Изм.
@@ -889,6 +1044,22 @@ export function HostsVaultView() {
                               {jumpChain.join(" ⟶ ")} ⟶ {host.label}
                             </div>
                           )}
+                          {host.notes.trim() && (
+                            <div
+                              title={host.notes}
+                              style={{
+                                fontSize: 11,
+                                color: "var(--tvx-muted)",
+                                marginTop: 2,
+                                maxWidth: 260,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {host.notes}
+                            </div>
+                          )}
                         </div>
                       </div>
                       <span
@@ -934,6 +1105,7 @@ export function HostsVaultView() {
             </div>
           ) : (
           <div
+            className="tvx-table-wrap"
             style={{
               flex: 1,
               borderRadius: 14,
@@ -1014,6 +1186,22 @@ export function HostsVaultView() {
                               {host.protocol.toUpperCase()}
                               {host.groupId && groupsMap.get(host.groupId) ? ` · ${groupsMap.get(host.groupId)?.name}` : ""}
                             </div>
+                            {host.notes.trim() && (
+                              <div
+                                title={host.notes}
+                                style={{
+                                  fontSize: 11,
+                                  color: "var(--tvx-muted)",
+                                  maxWidth: 260,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                  marginTop: 2,
+                                }}
+                              >
+                                {host.notes}
+                              </div>
+                            )}
                           </div>
                         </div>
                       </td>
@@ -1093,7 +1281,7 @@ export function HostsVaultView() {
                           <Button size="sm" onClick={() => void openHostInSftp(host.id)}>
                             SFTP
                           </Button>
-                          <Button size="sm" onClick={() => void copySshCommand(host, eff.username)}>
+                          <Button size="sm" onClick={() => void copySshCommand(host, eff)}>
                             {copiedHostId === host.id ? "Скопировано" : "ssh"}
                           </Button>
                           <Button size="sm" onClick={() => void handleDuplicateHost(host)} title="Дублировать хост">
@@ -1139,6 +1327,9 @@ export function HostsVaultView() {
                       setVaultError(null);
                       try {
                         await deleteGroup(editingGroup.id);
+                        if (selectedGroupId === editingGroup.id) {
+                          setSelectedGroupId("all");
+                        }
                         setConfirmDeleteGroup(false);
                         setGroupModalOpen(false);
                       } catch (err) {
@@ -1173,6 +1364,24 @@ export function HostsVaultView() {
               Название группы
             </label>
             <Input id="grp-name" value={grpName} onValueChange={setGrpName} placeholder="Production · EU" />
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <label htmlFor="grp-parent" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
+              Родительская группа (вложенное наследование)
+            </label>
+            <Select
+              id="grp-parent"
+              aria-label="Родительская группа"
+              value={grpParentId}
+              onValueChange={setGrpParentId}
+              items={[
+                { value: "", label: "Корневой уровень" },
+                ...parentGroupCandidates.map(({ group: pg, depth }) => ({
+                  value: pg.id,
+                  label: `${depth > 0 ? `${"— ".repeat(depth)}` : ""}${pg.name}`,
+                })),
+              ]}
+            />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <label htmlFor="grp-user" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
@@ -1246,11 +1455,14 @@ export function HostsVaultView() {
               variant="filled"
               destructive
               onClick={async () => {
-                for (const h of selectedHosts) {
-                  await deleteHost(h.id);
+                setVaultError(null);
+                try {
+                  await batchDeleteHosts(selectedHosts.map((h) => h.id));
+                  setSelectedHostIds(new Set());
+                  setBatchConfirmDelete(false);
+                } catch (err) {
+                  setVaultError(err instanceof Error ? err.message : String(err));
                 }
-                setSelectedHostIds(new Set());
-                setBatchConfirmDelete(false);
               }}
             >
               Удалить

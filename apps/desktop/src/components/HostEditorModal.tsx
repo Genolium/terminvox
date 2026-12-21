@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
-import { Button, Input, Modal, Select, Switch } from "glisse";
+import { Button, Checkbox, Input, Modal, Select, Switch } from "glisse";
 import {
   buildImportedEntities,
   getThemeById,
   parseOpenSshConfig,
   parsePuttyReg,
+  resolveEffectiveHostConfig,
   TERMINVOX_THEMES,
   type EnvironmentKind,
+  type HostConfig,
 } from "@terminvox/core";
 import { useTerminvoxStore } from "../store/useTerminvoxStore";
 
@@ -43,6 +45,7 @@ export function HostEditorModal() {
   const [agentForwarding, setAgentForwarding] = useState(false);
   const [importText, setImportText] = useState("");
   const [importResult, setImportResult] = useState<string | null>(null);
+  const [skipDuplicates, setSkipDuplicates] = useState(true);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
@@ -51,6 +54,8 @@ export function HostEditorModal() {
     setTab(existing ? "host" : hostModalInitialTab);
     setImportResult(null);
     setSaveError(null);
+    setConfirmDelete(false);
+    setSkipDuplicates(true);
     if (existing) {
       setLabel(existing.label);
       setAddress(existing.address);
@@ -90,28 +95,161 @@ export function HostEditorModal() {
     }
   }, [hostModalOpen, hostModalInitialTab, existing?.id]);
 
-  const selectedGroup = useMemo(
-    () => (groupId ? snapshot.groups.find((g) => g.id === groupId && !g.deleted) : undefined),
-    [groupId, snapshot.groups]
+  const groupsMap = useMemo(
+    () => new Map(snapshot.groups.filter((g) => !g.deleted).map((g) => [g.id, g])),
+    [snapshot.groups]
   );
-  const selectedIdentity = useMemo(
-    () => (identityId ? snapshot.identities.find((i) => i.id === identityId && !i.deleted) : undefined),
-    [identityId, snapshot.identities]
+  const idsMap = useMemo(
+    () => new Map(snapshot.identities.filter((i) => !i.deleted).map((i) => [i.id, i])),
+    [snapshot.identities]
   );
+  const keysMap = useMemo(
+    () => new Map(snapshot.keys.filter((k) => !k.deleted).map((k) => [k.id, k])),
+    [snapshot.keys]
+  );
+  const hostsMap = useMemo(
+    () => new Map(snapshot.hosts.filter((h) => !h.deleted).map((h) => [h.id, h])),
+    [snapshot.hosts]
+  );
+
+  const selectedGroup = groupId ? groupsMap.get(groupId) : undefined;
+  const selectedIdentity = identityId ? idsMap.get(identityId) : undefined;
   const resolvedThemePreview = useMemo(
     () => getThemeById(themeId || selectedGroup?.themeId || snapshot.defaultThemeId, snapshot.customThemes),
     [themeId, selectedGroup?.themeId, snapshot.defaultThemeId, snapshot.customThemes]
   );
 
+  const effectivePreview = useMemo(() => {
+    const vaultId = existing?.vaultId ?? snapshot.vaults[0]?.id ?? "vault_personal";
+    const parsedPort = /^\d+$/.test(port.trim()) ? Number.parseInt(port.trim(), 10) : 22;
+    const draftHost: HostConfig = {
+      id: existing?.id ?? "__draft__",
+      vaultId,
+      groupId: groupId || null,
+      label: label.trim() || "draft",
+      address: address.trim() || "host",
+      port: parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 22,
+      protocol: existing?.protocol ?? "ssh",
+      environment,
+      tags: [],
+      notes: "",
+      username: username.trim() || undefined,
+      password: password || undefined,
+      identityId: identityId || undefined,
+      keyId: keyId || undefined,
+      jumpHostId: jumpHostId || undefined,
+      themeId: themeId || undefined,
+      startupSnippetId: startupSnippetId || undefined,
+      legacyKex,
+      agentForwarding,
+      keepAliveSec: 15,
+      updatedAt: 0,
+      hlc: "0:0:desktop",
+    };
+    const eff = resolveEffectiveHostConfig(draftHost, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
+    const keyObj = eff.keyId ? keysMap.get(eff.keyId) : undefined;
+    const jumpObj = eff.jumpHostId ? hostsMap.get(eff.jumpHostId) : undefined;
+    const themeObj = getThemeById(eff.themeId, snapshot.customThemes);
+    const authLabel = keyObj
+      ? `Ключ: ${keyObj.label}${eff.inheritedFrom.keyId && eff.inheritedFrom.keyId !== "host" ? ` (из ${eff.inheritedFrom.keyId})` : ""}`
+      : eff.password
+        ? eff.inheritedFrom.identityId && !password
+          ? `Пароль Identity (${idsMap.get(eff.inheritedFrom.identityId)?.label ?? eff.inheritedFrom.identityId})`
+          : "Пароль"
+        : "Интерактивно / агент";
+    return {
+      endpoint: `${eff.username}@${draftHost.address}:${draftHost.port}`,
+      userSource:
+        eff.inheritedFrom.username && eff.inheritedFrom.username !== "host" ? eff.inheritedFrom.username : null,
+      authLabel,
+      jumpLabel: jumpObj?.label ?? null,
+      jumpSource:
+        eff.inheritedFrom.jumpHostId && eff.inheritedFrom.jumpHostId !== "host"
+          ? eff.inheritedFrom.jumpHostId
+          : null,
+      themeName: themeObj.name,
+    };
+  }, [
+    existing,
+    snapshot.vaults,
+    snapshot.defaultThemeId,
+    snapshot.customThemes,
+    groupId,
+    label,
+    address,
+    port,
+    environment,
+    username,
+    password,
+    identityId,
+    keyId,
+    jumpHostId,
+    themeId,
+    startupSnippetId,
+    legacyKex,
+    agentForwarding,
+    groupsMap,
+    idsMap,
+    keysMap,
+    hostsMap,
+  ]);
+
+  const parsedImportPreview = useMemo(() => {
+    const raw = importText.trim();
+    if (!raw) return null;
+    try {
+      const drafts = raw.includes("[HKEY_") ? parsePuttyReg(raw) : parseOpenSshConfig(raw);
+      const existingKeys = new Set(
+        snapshot.hosts
+          .filter((h) => !h.deleted)
+          .map((h) => `${h.address.toLowerCase()}:${h.port}`)
+      );
+      let duplicateCount = 0;
+      for (const d of drafts) {
+        if (existingKeys.has(`${d.address.toLowerCase()}:${d.port ?? 22}`)) {
+          duplicateCount += 1;
+        }
+      }
+      return { total: drafts.length, duplicateCount };
+    } catch {
+      return null;
+    }
+  }, [importText, snapshot.hosts]);
+
   const handleSave = async () => {
-    if (!label.trim() || !address.trim()) {
+    const cleanLabel = label.trim();
+    const cleanAddr = address.trim();
+    if (!cleanLabel || !cleanAddr) {
       setSaveError("Укажите название и адрес хоста.");
       return;
     }
-    const rawPort = Number.parseInt(port, 10);
-    const clampedPort = Number.isFinite(rawPort) ? Math.min(65535, Math.max(1, rawPort)) : 22;
-    const rawKeepAlive = Number.parseInt(keepAliveSec, 10);
-    const clampedKeepAlive = Number.isFinite(rawKeepAlive) ? Math.min(300, Math.max(0, rawKeepAlive)) : 15;
+    if (/[\x00-\x1f\x7f-\x9f\u2028\u2029\s]/.test(cleanAddr) || cleanAddr.startsWith("-")) {
+      setSaveError("Адрес хоста не должен содержать пробелов, управляющих символов или начинаться с «-».");
+      return;
+    }
+    const portStr = port.trim();
+    if (!/^\d+$/.test(portStr)) {
+      setSaveError("Порт SSH должен быть целым числом от 1 до 65535.");
+      return;
+    }
+    const parsedPort = Number.parseInt(portStr, 10);
+    if (parsedPort < 1 || parsedPort > 65535) {
+      setSaveError("Порт SSH должен быть в диапазоне 1–65535.");
+      return;
+    }
+    const keepStr = keepAliveSec.trim();
+    let parsedKeepAlive = 15;
+    if (keepStr !== "") {
+      if (!/^\d+$/.test(keepStr)) {
+        setSaveError("KeepAlive должен быть целым числом от 0 до 3600 секунд.");
+        return;
+      }
+      parsedKeepAlive = Number.parseInt(keepStr, 10);
+      if (parsedKeepAlive < 0 || parsedKeepAlive > 3600) {
+        setSaveError("KeepAlive должен быть в диапазоне 0–3600 секунд.");
+        return;
+      }
+    }
     const tags = tagsText
       .split(",")
       .map((t) => t.trim())
@@ -121,9 +259,9 @@ export function HostEditorModal() {
     try {
       const saved = await upsertHost({
         id: existing?.id,
-        label: label.trim(),
-        address: address.trim(),
-        port: clampedPort,
+        label: cleanLabel,
+        address: cleanAddr,
+        port: parsedPort,
         username: username.trim() || undefined,
         password: password || undefined,
         identityId: identityId || undefined,
@@ -132,7 +270,7 @@ export function HostEditorModal() {
         jumpHostId: jumpHostId || undefined,
         themeId: themeId || undefined,
         startupSnippetId: startupSnippetId || undefined,
-        keepAliveSec: clampedKeepAlive,
+        keepAliveSec: parsedKeepAlive,
         tags,
         notes: notes.trim(),
         environment,
@@ -150,19 +288,34 @@ export function HostEditorModal() {
 
   const handleImportText = async () => {
     setSaveError(null);
+    setImportResult(null);
     try {
       const drafts = importText.includes("[HKEY_") ? parsePuttyReg(importText) : parseOpenSshConfig(importText);
       if (drafts.length === 0) {
         setImportResult("Не найдено записей Host в формате OpenSSH config или PuTTY .reg");
         return;
       }
-      const { hosts, tunnels } = buildImportedEntities(drafts, snapshot.vaults[0]?.id ?? "vault_personal", groupId || null);
+      const existingKeys = new Set(
+        snapshot.hosts
+          .filter((h) => !h.deleted)
+          .map((h) => `${h.address.toLowerCase()}:${h.port}`)
+      );
+      const filteredDrafts = skipDuplicates
+        ? drafts.filter((d) => !existingKeys.has(`${d.address.toLowerCase()}:${d.port ?? 22}`))
+        : drafts;
+      const skippedCount = drafts.length - filteredDrafts.length;
+      if (filteredDrafts.length === 0) {
+        setImportResult(`Все найденные записи (${skippedCount}) уже есть в сейфе.`);
+        return;
+      }
+      const { hosts, tunnels } = buildImportedEntities(filteredDrafts, snapshot.vaults[0]?.id ?? "vault_personal", groupId || null);
       await persistSnapshot({
         ...snapshot,
         hosts: [...hosts, ...snapshot.hosts],
         tunnels: [...tunnels, ...snapshot.tunnels],
       });
-      setImportResult(`Импортировано хостов: ${hosts.length}, туннелей: ${tunnels.length}`);
+      const skipSuffix = skippedCount > 0 ? ` (пропущено дубликатов: ${skippedCount})` : "";
+      setImportResult(`Импортировано хостов: ${hosts.length}, туннелей: ${tunnels.length}${skipSuffix}`);
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : String(err));
     }
@@ -414,6 +567,32 @@ export function HostEditorModal() {
             <span style={{ fontSize: 12.5 }}>SSH Agent Forwarding</span>
             <Switch aria-label="Agent Forwarding" checked={agentForwarding} onCheckedChange={setAgentForwarding} />
           </div>
+          <div
+            style={{
+              gridColumn: "1 / -1",
+              padding: "10px 12px",
+              borderRadius: 10,
+              border: "1px solid var(--tvx-border-soft)",
+              background: "var(--tvx-surface)",
+              fontSize: 11.5,
+              display: "flex",
+              flexDirection: "column",
+              gap: 3,
+            }}
+          >
+            <div style={{ color: "var(--tvx-muted)", fontWeight: 600 }}>Итоговая конфигурация (с учётом наследования)</div>
+            <div style={{ fontFamily: "var(--tvx-mono)", color: "var(--tvx-accent)", overflowWrap: "anywhere" }}>
+              {effectivePreview.endpoint}
+              {effectivePreview.userSource ? ` (user из ${effectivePreview.userSource})` : ""}
+            </div>
+            <div style={{ color: "var(--tvx-text-secondary)" }}>
+              Аутентификация: {effectivePreview.authLabel}
+              {effectivePreview.jumpLabel
+                ? ` · Бастион: ${effectivePreview.jumpLabel}${effectivePreview.jumpSource ? ` (из ${effectivePreview.jumpSource})` : ""}`
+                : ""}
+              {` · Тема: ${effectivePreview.themeName}`}
+            </div>
+          </div>
         </div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -437,7 +616,23 @@ export function HostEditorModal() {
             }}
             placeholder={"Host prod-edge\n  HostName 10.24.0.10\n  User deploy\n  Port 2222"}
           />
-          {importResult && <div style={{ fontSize: 12.5, color: "var(--tvx-emerald)" }}>{importResult}</div>}
+          {parsedImportPreview && (
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 12 }}>
+              <span style={{ color: "var(--tvx-text-secondary)" }}>
+                Найдено: {parsedImportPreview.total} · Уже в сейфе: {parsedImportPreview.duplicateCount}
+              </span>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                <Checkbox checked={skipDuplicates} onCheckedChange={setSkipDuplicates} />
+                <span>Пропустить существующие (address:port)</span>
+              </label>
+            </div>
+          )}
+          {saveError && (
+            <div role="alert" style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>
+              {saveError}
+            </div>
+          )}
+          {importResult && <div role="status" style={{ fontSize: 12.5, color: "var(--tvx-emerald)" }}>{importResult}</div>}
         </div>
       )}
     </Modal>

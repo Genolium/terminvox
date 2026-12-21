@@ -90,6 +90,14 @@ describe("Theme Engine WCAG AA contrast", () => {
         `${theme.id} fg/bg contrast`
       ).toBeGreaterThanOrEqual(4.45);
       expect(
+        contrastRatio(tokens.fg, tokens.surface),
+        `${theme.id} fg/surface contrast`
+      ).toBeGreaterThanOrEqual(4.45);
+      expect(
+        contrastRatio(tokens.fg, tokens.elevated),
+        `${theme.id} fg/elevated contrast`
+      ).toBeGreaterThanOrEqual(4.45);
+      expect(
         contrastRatio(tokens.secondaryText, tokens.surface),
         `${theme.id} secondaryText/surface contrast`
       ).toBeGreaterThanOrEqual(5.45);
@@ -110,16 +118,36 @@ describe("Theme Engine WCAG AA contrast", () => {
         `${theme.id} accent/bg contrast`
       ).toBeGreaterThanOrEqual(4.45);
       expect(
+        contrastRatio(tokens.onAccent, tokens.accent),
+        `${theme.id} onAccent/accent contrast`
+      ).toBeGreaterThanOrEqual(4.45);
+      expect(
+        contrastRatio(tokens.onDanger, tokens.destructiveFill),
+        `${theme.id} onDanger/destructiveFill contrast`
+      ).toBeGreaterThanOrEqual(4.45);
+      expect(
         contrastRatio(tokens.emerald, tokens.surface),
         `${theme.id} emerald/surface contrast`
+      ).toBeGreaterThanOrEqual(4.45);
+      expect(
+        contrastRatio(tokens.emerald, tokens.bg),
+        `${theme.id} emerald/bg contrast`
       ).toBeGreaterThanOrEqual(4.45);
       expect(
         contrastRatio(tokens.danger, tokens.surface),
         `${theme.id} danger/surface contrast`
       ).toBeGreaterThanOrEqual(4.45);
       expect(
+        contrastRatio(tokens.danger, tokens.bg),
+        `${theme.id} danger/bg contrast`
+      ).toBeGreaterThanOrEqual(4.45);
+      expect(
         contrastRatio(tokens.warning, tokens.surface),
         `${theme.id} warning/surface contrast`
+      ).toBeGreaterThanOrEqual(4.45);
+      expect(
+        contrastRatio(tokens.warning, tokens.bg),
+        `${theme.id} warning/bg contrast`
       ).toBeGreaterThanOrEqual(4.45);
     }
   });
