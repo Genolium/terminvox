@@ -197,6 +197,44 @@ textarea:focus-visible,
   --lg-tab-width: calc(100cqi / var(--tvx-seg-count, 2));
 }
 
+.tvx-settings-tabs-mobile {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--tvx-subtle);
+  border: 1px solid var(--tvx-border-soft);
+}
+
+.tvx-settings-tab-btn {
+  min-height: 44px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--tvx-text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.tvx-settings-tab-btn:hover {
+  background: var(--tvx-subtle);
+  color: var(--tvx-text);
+}
+
+.tvx-settings-tab-btn[aria-selected="true"] {
+  background: var(--tvx-elevated);
+  color: var(--tvx-text);
+  border-color: var(--tvx-accent-border);
+  font-weight: 600;
+}
+
 .tvx-page {
   height: 100%;
   padding: var(--tvx-page-pad-top) var(--tvx-page-pad-x) var(--tvx-page-pad-bottom);

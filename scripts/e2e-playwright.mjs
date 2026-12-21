@@ -214,9 +214,11 @@ async function main() {
   await page.locator("#grp-name").waitFor({ state: "hidden", timeout: 5000 });
 
   await page.getByRole("button", { name: "Закрепить e2e-zulu" }).first().click();
+  await page.getByRole("button", { name: "Открепить e2e-zulu" }).first().waitFor({ state: "visible", timeout: 5000 });
   const sortSel = page.getByLabel("Сортировка хостов");
   if (await sortSel.isVisible()) {
     await sortSel.selectOption("name");
+    await page.locator("tbody tr").first().getByText("e2e-alpha").waitFor({ state: "visible", timeout: 5000 });
   }
   await page.getByRole("checkbox", { name: "Выбрать e2e-zulu" }).first().click();
   await page.getByText("Выбрано хостов: 1").waitFor({ state: "visible", timeout: 5000 });
@@ -366,6 +368,38 @@ async function main() {
     await page.waitForTimeout(150);
     await checkOverflow(navLabel);
   }
+
+  // Mobile Settings modal: 2x2 tab bar with 0 clipping and 0 horizontal overflow
+  await page.getByRole("button", { name: "Настройки и аккаунт" }).click();
+  await page.getByRole("heading", { name: "Профиль, VoxSync и Настройки" }).waitFor({ state: "visible", timeout: 5000 });
+  await page.waitForTimeout(300);
+  const settingsTabAudit = await page.evaluate(() => {
+    const card = document.querySelector(".lg-modal-card");
+    const tablist = document.querySelector('[role="tablist"][aria-label="Разделы настроек"]');
+    if (!card || !tablist) return { ok: false, reason: "Missing modal card or tablist" };
+    const cardRect = card.getBoundingClientRect();
+    const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+    if (tabs.length !== 4) return { ok: false, reason: "Expected 4 tabs, got " + tabs.length };
+    const issues = [];
+    for (const tab of tabs) {
+      const r = tab.getBoundingClientRect();
+      const label = (tab.textContent || "").trim();
+      if (r.width <= 60) issues.push(label + " width=" + r.width);
+      if (r.height < 40) issues.push(label + " height=" + r.height);
+      if (r.left < cardRect.left - 1) issues.push(label + " left clipped");
+      if (r.right > cardRect.right + 1) issues.push(label + " right clipped");
+      if (tab.scrollWidth > tab.clientWidth + 2) issues.push(label + " text truncated");
+    }
+    return { ok: issues.length === 0, count: tabs.length, issues };
+  });
+  if (!settingsTabAudit.ok) {
+    throw new Error("Mobile Settings tab bar check failed: " + JSON.stringify(settingsTabAudit));
+  }
+  await checkOverflow("settings-mobile");
+  await page.getByRole("tab", { name: "VoxAI" }).click();
+  await page.locator("#ai-prov").waitFor({ state: "visible", timeout: 5000 });
+  await page.getByRole("button", { name: "Готово" }).click();
+  await page.getByRole("heading", { name: "Профиль, VoxSync и Настройки" }).waitFor({ state: "hidden", timeout: 5000 });
 
   // Close open local shell tab cleanly before reset/backup round-trip & gateway SIGTERM
   await page.getByRole("button", { name: /Шелл/ }).first().click();
