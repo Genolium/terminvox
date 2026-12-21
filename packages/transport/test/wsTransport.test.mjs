@@ -429,7 +429,11 @@ test("Sprint 3: normalizeGatewayUrl rejects control chars; setAuthToken reconnec
       WebSocket: Sprint3WebSocket,
       fetch: async (_url, init) =>
         await new Promise((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+          const keepAlive = setTimeout(() => {}, 5000);
+          init?.signal?.addEventListener("abort", () => {
+            clearTimeout(keepAlive);
+            reject(new DOMException("Aborted", "AbortError"));
+          });
         }),
     },
     async () => {
