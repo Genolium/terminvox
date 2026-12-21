@@ -1,189 +1,38 @@
-import crypto from "node:crypto";
-import fs from "node:fs/promises";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
-import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
-import { EncryptedBlobSchema, parseSafeJson, SyncEnvelopeSchema, type SyncEnvelope } from "@terminvox/core";
-import type {
-  HostProbeTarget,
-  LocalShellRequest,
-  SshConnectRequest,
-  StoredVaultPayload,
-  TerminalServerEvent,
-} from "@terminvox/transport";
+import type { TerminalServerEvent } from "@terminvox/transport";
 import { AuthError, AuthManager } from "./authManager.js";
-import { assertAllowedSshTarget, probeSingleHost } from "./hostProbe.js";
+import {
+  isAllowedOrigin,
+  MAX_ROUTE_RATE_BUCKETS,
+  MAX_SESSIONS_PER_SCOPE,
+  MAX_TUNNELS_PER_SCOPE,
+  MAX_WS_BUFFERED_BYTES,
+  MAX_WS_CLIENTS,
+  resolveClientIp,
+  resolveRequestId,
+  securityHeaders,
+  sendJson,
+  sha256Hex,
+  WS_HEARTBEAT_MS,
+  type GatewayContext,
+  type RequestContext,
+} from "./gatewayContext.js";
 import { HttpError } from "./httpUtils.js";
-import { generateOpenSshKeypairAsync } from "./keygen.js";
 import { LocalShellManager } from "./localShellManager.js";
 import { isLoopbackOrMetadata } from "./netSecurity.js";
+import { handleAuthRoutes } from "./routes/authRoutes.js";
+import { handleSessionsTunnelsRoutes } from "./routes/sessionsTunnelsRoutes.js";
+import { handleSftpRoutes } from "./routes/sftpRoutes.js";
+import { handleVaultMiscRoutes } from "./routes/vaultMiscRoutes.js";
 import { SftpManager } from "./sftpManager.js";
-import { isValidOpenSshPublicKey, SshHostKeyError, SshManager } from "./sshManager.js";
+import { SshHostKeyError, SshManager } from "./sshManager.js";
 import { resolveDefaultStaticDir, serveStaticRequest } from "./staticServer.js";
 import { SyncStore } from "./syncStore.js";
 import { TunnelManager } from "./tunnelManager.js";
-import { APP_VERSION } from "./version.js";
-import { resolveVoxAi } from "./voxAi.js";
-
-const MAX_WS_BUFFERED_BYTES = 8 * 1024 * 1024;
-const MAX_WS_CLIENTS = 256;
-const WS_HEARTBEAT_MS = 30_000;
-const WS_AUTH_DEADLINE_MS = 10_000;
-const MAX_ROUTE_RATE_BUCKETS = 10_000;
-const MAX_SSH_CONFIG_BYTES = 2 * 1024 * 1024;
-
-function sha256Hex(raw: string): string {
-  return crypto.createHash("sha256").update(raw, "utf8").digest("hex");
-}
-
-function isAllowedOrigin(origin: string | undefined, requestHost?: string): boolean {
-  if (!origin) return true; // Non-browser clients (Node tests, tvx CLI, curl)
-  if (
-    origin === "tauri://localhost" ||
-    origin === "https://tauri.localhost" ||
-    origin === "http://tauri.localhost" ||
-    origin === "https://genolium.github.io"
-  ) {
-    return true;
-  }
-  try {
-    const parsed = new URL(origin);
-    if (
-      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1" || parsed.hostname === "[::1]")
-    ) {
-      return true;
-    }
-    if (
-      requestHost &&
-      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-      parsed.host.toLowerCase() === requestHost.toLowerCase()
-    ) {
-      return true;
-    }
-  } catch {
-    return false;
-  }
-
-  const extra = (process.env.TERMINVOX_ALLOWED_ORIGINS || "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return extra.includes(origin);
-}
-
-async function readJsonBody<T>(req: http.IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<T> {
-  const declaredLen = Number.parseInt(String(req.headers["content-length"] ?? "0"), 10);
-  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
-    req.resume();
-    throw new HttpError(413, `Request body exceeds ${maxBytes} bytes`);
-  }
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > maxBytes) {
-      req.resume();
-      throw new HttpError(413, `Request body exceeds ${maxBytes} bytes`);
-    }
-    chunks.push(buf);
-  }
-  const text = Buffer.concat(chunks).toString("utf8");
-  if (!text) return {} as T;
-  try {
-    return parseSafeJson<T>(text);
-  } catch {
-    throw new HttpError(400, "Malformed JSON payload");
-  }
-}
-
-function safeDecodeParam(raw: string): string {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    throw new HttpError(400, "Malformed URL parameter");
-  }
-}
-
-function stripAuditControls(raw: unknown): string {
-  return String(raw ?? "").replace(/[\x00-\x1f\x7f\x80-\x9f]/g, " ").trim();
-}
-
-function resolveClientIp(req: http.IncomingMessage): string {
-  const peer = req.socket.remoteAddress || "local";
-  const trustProxy = process.env.TERMINVOX_TRUST_PROXY === "1";
-  if (trustProxy) {
-    if (process.env.TERMINVOX_PROXY_IP_HEADER === "x-real-ip") {
-      const realIp = req.headers["x-real-ip"];
-      if (typeof realIp === "string" && realIp.trim()) return realIp.trim();
-    }
-    const xff = req.headers["x-forwarded-for"];
-    if (typeof xff === "string" && xff.trim()) {
-      // Rightmost non-empty entry is appended by the trusted proxy; leftmost is client-spoofable
-      const parts = xff.split(",").map((p) => p.trim()).filter(Boolean);
-      if (parts.length > 0) return parts[parts.length - 1];
-    }
-  }
-  return peer;
-}
-
-const REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
-
-function resolveRequestId(req: http.IncomingMessage): string {
-  const raw = req.headers["x-request-id"];
-  if (typeof raw === "string" && REQUEST_ID_RE.test(raw.trim())) {
-    return raw.trim();
-  }
-  return crypto.randomUUID();
-}
-
-function securityHeaders(
-  req: http.IncomingMessage,
-  origin?: string,
-  requestHost?: string,
-  isApiResponse = false
-): Record<string, string> {
-  const trustProxy = process.env.TERMINVOX_TRUST_PROXY === "1";
-  const h: Record<string, string> = {
-    "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "DENY",
-    "Referrer-Policy": "no-referrer",
-    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
-    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Request-Id",
-    "Access-Control-Expose-Headers": "X-Request-Id, Content-Disposition",
-    Vary: "Origin",
-  };
-  if (isApiResponse) {
-    h["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'";
-    h["Cross-Origin-Resource-Policy"] = "same-site";
-  }
-  if (trustProxy && req.headers["x-forwarded-proto"] === "https") {
-    h["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains";
-  }
-  if (origin && isAllowedOrigin(origin, requestHost)) {
-    h["Access-Control-Allow-Origin"] = origin;
-  }
-  return h;
-}
-
-function sendJson(res: http.ServerResponse, status: number, payload: unknown, origin?: string): void {
-  const reqHost = typeof res.req?.headers?.host === "string" ? res.req.headers.host : undefined;
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-    ...securityHeaders(res.req, origin, reqHost, true),
-  });
-  if (res.req?.method === "HEAD") {
-    res.end();
-    return;
-  }
-  res.end(JSON.stringify(payload));
-}
+import { attachWsHandlers } from "./wsDispatcher.js";
 
 export async function createGatewayServer(dataDir?: string) {
   const syncStore = new SyncStore(dataDir);
@@ -204,8 +53,6 @@ export async function createGatewayServer(dataDir?: string) {
   const sessionOwners = new Map<string, { scope: string; token: symbol }>();
   const tunnelOwners = new Map<string, string>();
   const routeRateBuckets = new Map<string, { count: number; resetAt: number }>();
-  const MAX_SESSIONS_PER_SCOPE = 32;
-  const MAX_TUNNELS_PER_SCOPE = 32;
 
   const setClientScope = (ws: WebSocket, nextScope: string): void => {
     const prevScope = clients.get(ws);
@@ -412,6 +259,37 @@ export async function createGatewayServer(dataDir?: string) {
     }
   };
 
+  const ctx: GatewayContext = {
+    syncStore,
+    authManager,
+    sshManager,
+    localManager,
+    sftpManager,
+    tunnelManager,
+    disableHostLocal,
+    requireAuth,
+    serverStartedAt,
+    clients,
+    clientsByScope,
+    wsTokenHashes,
+    wsAlive,
+    wsAuthFailures,
+    roomSubscribers,
+    sessionOwners,
+    tunnelOwners,
+    setClientScope,
+    deleteClientScope,
+    countOwnedSessions,
+    disconnectWebSocketsByHashes,
+    checkRouteRateLimit,
+    broadcastEvent,
+    teardownScopeResources,
+    assertSessionAccess,
+    assertTunnelAccess,
+    MAX_SESSIONS_PER_SCOPE,
+    MAX_TUNNELS_PER_SCOPE,
+  };
+
   const server = http.createServer(async (req, res) => {
     const reqStartedAt = performance.now();
     const reqId = resolveRequestId(req);
@@ -475,124 +353,9 @@ export async function createGatewayServer(dataDir?: string) {
         return;
       }
 
-      if ((req.method === "GET" || req.method === "HEAD") && pathname === "/api/health") {
-        sendJson(
-          res,
-          200,
-          {
-            ok: true,
-            version: APP_VERSION,
-            platform: process.platform,
-            cwd: disableHostLocal ? "/" : os.homedir(),
-            hostLocalDisabled: disableHostLocal,
-            authRequired: requireAuth,
-          },
-          origin
-        );
-        return;
-      }
+      const rc: RequestContext = { req, res, url, pathname, origin, reqHost, clientIp, authCtx, scopeKey };
 
-      if (req.method === "POST" && pathname === "/api/auth/register") {
-        const b = await readJsonBody<{ email: string; password: string; displayName?: string; deviceName?: string }>(req);
-        const { evictedTokenHashes, ...session } = await authManager.register(b, clientIp);
-        if (evictedTokenHashes.length > 0) {
-          disconnectWebSocketsByHashes(new Set(evictedTokenHashes), "Session limit evicted");
-        }
-        await syncStore.appendAudit(session.user.id, {
-          actorEmail: session.user.email,
-          action: "auth.register",
-          target: typeof b.deviceName === "string" ? b.deviceName : "desktop",
-        });
-        sendJson(res, 200, session, origin);
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/auth/login") {
-        const b = await readJsonBody<{ email: string; password: string; deviceName?: string }>(req);
-        const { evictedTokenHashes, ...session } = await authManager.login(b, clientIp);
-        if (evictedTokenHashes.length > 0) {
-          disconnectWebSocketsByHashes(new Set(evictedTokenHashes), "Session limit evicted");
-        }
-        await syncStore.appendAudit(session.user.id, {
-          actorEmail: session.user.email,
-          action: "auth.login",
-          target: typeof b.deviceName === "string" ? b.deviceName : "desktop",
-        });
-        sendJson(res, 200, session, origin);
-        return;
-      }
-
-      if (req.method === "GET" && pathname === "/api/auth/me") {
-        if (!authCtx) {
-          sendJson(res, 401, { error: "Необходима авторизация" }, origin);
-          return;
-        }
-        sendJson(
-          res,
-          200,
-          {
-            user: authCtx.user,
-            devices: authManager.listUserDevices(authCtx.user.id, authCtx.token),
-          },
-          origin
-        );
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/auth/logout") {
-        if (authCtx) {
-          const revokedHash = sha256Hex(authCtx.token);
-          await syncStore.appendAudit(authCtx.user.id, {
-            actorEmail: authCtx.user.email,
-            action: "auth.logout",
-            target: "session",
-          });
-          await authManager.logout(authCtx.token);
-          disconnectWebSocketsByHashes(new Set([revokedHash]), "Logged out");
-          if (!authManager.hasActiveSessionsForUser(authCtx.user.id)) {
-            await teardownScopeResources(authCtx.user.id);
-          }
-        }
-        sendJson(res, 200, { ok: true }, origin);
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/auth/logout-all") {
-        if (!authCtx) {
-          sendJson(res, 401, { error: "Необходима авторизация" }, origin);
-          return;
-        }
-        const revokedHashes = await authManager.logoutAll(authCtx.user.id, authCtx.token);
-        await syncStore.appendAudit(authCtx.user.id, {
-          actorEmail: authCtx.user.email,
-          action: "auth.logout_all",
-          target: `${revokedHashes.length} sessions`,
-        });
-        disconnectWebSocketsByHashes(new Set(revokedHashes), "Session revoked");
-        sendJson(res, 200, { ok: true, revoked: revokedHashes.length }, origin);
-        return;
-      }
-
-      if (req.method === "DELETE" && pathname.startsWith("/api/auth/sessions/")) {
-        if (!authCtx) {
-          sendJson(res, 401, { error: "Необходима авторизация" }, origin);
-          return;
-        }
-        const targetSessionId = safeDecodeParam(pathname.slice("/api/auth/sessions/".length));
-        const revokedHash = await authManager.revokeSessionById(authCtx.user.id, targetSessionId);
-        if (!revokedHash) {
-          sendJson(res, 404, { error: "Сессия устройства не найдена" }, origin);
-          return;
-        }
-        await syncStore.appendAudit(authCtx.user.id, {
-          actorEmail: authCtx.user.email,
-          action: "auth.revoke_device",
-          target: stripAuditControls(targetSessionId).slice(0, 64),
-        });
-        disconnectWebSocketsByHashes(new Set([revokedHash]), "Session revoked");
-        sendJson(res, 200, { revoked: true }, origin);
-        return;
-      }
+      if (await handleAuthRoutes(rc, ctx)) return;
 
       // Enforce authentication on all remaining API routes when TERMINVOX_REQUIRE_AUTH=1
       if (requireAuth && !authCtx) {
@@ -600,529 +363,9 @@ export async function createGatewayServer(dataDir?: string) {
         return;
       }
 
-      if (req.method === "GET" && pathname === "/api/metrics") {
-        const activeTunnels = tunnelManager
-          .list()
-          .filter((t) => (tunnelOwners.get(t.ruleId) ?? "local") === scopeKey).length;
-        sendJson(
-          res,
-          200,
-          {
-            ok: true,
-            version: APP_VERSION,
-            uptimeSec: Math.max(0, Math.floor((Date.now() - serverStartedAt) / 1000)),
-            scopeSessions: countOwnedSessions(scopeKey),
-            activeTunnels,
-            wsClients: clientsByScope.get(scopeKey)?.size ?? 0,
-            memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
-            nodeVersion: process.version,
-          },
-          origin
-        );
-        return;
-      }
-
-      if (req.method === "GET" && pathname === "/api/audit") {
-        sendJson(res, 200, { logs: syncStore.listAudits(scopeKey) }, origin);
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/audit") {
-        checkRouteRateLimit(`audit:${scopeKey}:${clientIp}`, 60);
-        const b = await readJsonBody<{ action: string; target: string }>(req);
-        const safeAction = stripAuditControls(b.action).slice(0, 64);
-        const safeTarget = stripAuditControls(b.target).slice(0, 256);
-        if (!safeAction) {
-          throw new HttpError(400, "Укажите корректное событие аудита");
-        }
-        await syncStore.appendAudit(scopeKey, {
-          actorEmail: authCtx?.user.email ?? "local-device",
-          action: safeAction,
-          target: safeTarget,
-        });
-        sendJson(res, 200, { ok: true }, origin);
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/sessions/ssh") {
-        checkRouteRateLimit(`ssh:${scopeKey}:${clientIp}`, 60);
-        const body = await readJsonBody<SshConnectRequest>(req);
-        if (!body || typeof body.sessionId !== "string" || !body.sessionId.trim() || !body.host?.address) {
-          throw new HttpError(400, "Укажите sessionId и адрес хоста");
-        }
-        assertSessionAccess(body.sessionId, scopeKey);
-        const safeHost = await assertAllowedSshTarget(body.host, disableHostLocal);
-        if (!sessionOwners.has(body.sessionId) && countOwnedSessions(scopeKey) >= MAX_SESSIONS_PER_SCOPE) {
-          throw new HttpError(429, `Превышен лимит одновременных терминальных сессий (${MAX_SESSIONS_PER_SCOPE})`);
-        }
-        const ownerToken = Symbol(body.sessionId);
-        sessionOwners.set(body.sessionId, { scope: scopeKey, token: ownerToken });
-        try {
-          const info = await sshManager.openSession({ ...body, host: safeHost });
-          sendJson(res, 200, info, origin);
-        } catch (err) {
-          if (!sshManager.getSession(body.sessionId) && sessionOwners.get(body.sessionId)?.token === ownerToken) {
-            sessionOwners.delete(body.sessionId);
-          }
-          throw err;
-        }
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/sessions/local") {
-        if (disableHostLocal) {
-          throw new HttpError(403, "Локальный шелл сервера отключён в облачном Bastion-режиме");
-        }
-        const body = await readJsonBody<LocalShellRequest>(req);
-        if (!body || typeof body.sessionId !== "string" || !body.sessionId.trim()) {
-          throw new HttpError(400, "Укажите sessionId");
-        }
-        assertSessionAccess(body.sessionId, scopeKey);
-        if (!sessionOwners.has(body.sessionId) && countOwnedSessions(scopeKey) >= MAX_SESSIONS_PER_SCOPE) {
-          throw new HttpError(429, `Превышен лимит одновременных терминальных сессий (${MAX_SESSIONS_PER_SCOPE})`);
-        }
-        const ownerToken = Symbol(body.sessionId);
-        sessionOwners.set(body.sessionId, { scope: scopeKey, token: ownerToken });
-        try {
-          const info = localManager.openSession(body);
-          sendJson(res, 200, info, origin);
-        } catch (err) {
-          if (sessionOwners.get(body.sessionId)?.token === ownerToken) {
-            sessionOwners.delete(body.sessionId);
-          }
-          throw err;
-        }
-        return;
-      }
-
-      if (req.method === "DELETE" && pathname.startsWith("/api/sessions/")) {
-        const id = safeDecodeParam(pathname.slice("/api/sessions/".length));
-        assertSessionAccess(id, scopeKey);
-        const closingEntry = sessionOwners.get(id);
-        const hadSsh = sshManager.close(id);
-        localManager.close(id);
-        sftpManager.invalidateSession(id);
-        const removedRoomIds = syncStore.removeRoomsForSession(id);
-        for (const rId of removedRoomIds) {
-          const subs = roomSubscribers.get(rId);
-          if (subs) {
-            for (const sub of subs) {
-              if (sub.readyState === WebSocket.OPEN) {
-                sub.send(
-                  JSON.stringify({
-                    type: "multiplayer-error",
-                    roomId: rId,
-                    message: "Трансляция завершена владельцем",
-                  })
-                );
-              }
-            }
-            roomSubscribers.delete(rId);
-          }
-        }
-        if (hadSsh && closingEntry) {
-          // Only remove ownership if a new session with the same ID hasn't been created since
-          setTimeout(() => {
-            if (sessionOwners.get(id)?.token === closingEntry.token) {
-              sessionOwners.delete(id);
-            }
-          }, 1500).unref();
-        } else if (closingEntry) {
-          sessionOwners.delete(id);
-        }
-        sendJson(res, 200, { closed: true }, origin);
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/sftp/list") {
-        const b = await readJsonBody<{ sessionId: string; path: string }>(req);
-        assertSessionAccess(b.sessionId, scopeKey, true);
-        sendJson(res, 200, await sftpManager.listRemote(b.sessionId, b.path), origin);
-        return;
-      }
-      if (req.method === "POST" && pathname === "/api/sftp/read") {
-        const b = await readJsonBody<{ sessionId: string; path: string; encoding?: "utf8" | "base64" }>(req);
-        assertSessionAccess(b.sessionId, scopeKey, true);
-        sendJson(res, 200, await sftpManager.readRemoteFile(b.sessionId, b.path, b.encoding ?? "utf8"), origin);
-        return;
-      }
-      if (req.method === "POST" && pathname === "/api/sftp/write") {
-        const b = await readJsonBody<{
-          sessionId: string;
-          path: string;
-          content: string;
-          useSudo?: boolean;
-          encoding?: "utf8" | "base64";
-        }>(req, 24 * 1024 * 1024);
-        assertSessionAccess(b.sessionId, scopeKey, true);
-        await sftpManager.writeRemoteFile(b.sessionId, b.path, b.content, Boolean(b.useSudo), b.encoding ?? "utf8");
-        sendJson(res, 200, { ok: true }, origin);
-        return;
-      }
-      if (req.method === "POST" && pathname === "/api/sftp/mkdir") {
-        const b = await readJsonBody<{ sessionId: string; path: string }>(req);
-        assertSessionAccess(b.sessionId, scopeKey, true);
-        await sftpManager.mkdir(b.sessionId, b.path);
-        sendJson(res, 200, { ok: true }, origin);
-        return;
-      }
-      if (req.method === "POST" && pathname === "/api/sftp/delete") {
-        const b = await readJsonBody<{ sessionId: string; path: string; isDir: boolean }>(req);
-        assertSessionAccess(b.sessionId, scopeKey, true);
-        await sftpManager.delete(b.sessionId, b.path, b.isDir);
-        void syncStore
-          .appendAudit(scopeKey, {
-            actorEmail: authCtx?.user.email ?? "local-device",
-            action: "sftp.delete",
-            target: stripAuditControls(`${b.isDir ? "dir:" : "file:"}${b.path}`).slice(0, 256),
-          })
-          .catch(() => {});
-        sendJson(res, 200, { ok: true }, origin);
-        return;
-      }
-      if (req.method === "POST" && pathname === "/api/sftp/rename") {
-        const b = await readJsonBody<{ sessionId: string; oldPath: string; newPath: string }>(req);
-        assertSessionAccess(b.sessionId, scopeKey, true);
-        await sftpManager.rename(b.sessionId, b.oldPath, b.newPath);
-        sendJson(res, 200, { ok: true }, origin);
-        return;
-      }
-      if (req.method === "POST" && pathname === "/api/sftp/chmod") {
-        const b = await readJsonBody<{ sessionId: string; path: string; octalMode: string }>(req);
-        assertSessionAccess(b.sessionId, scopeKey, true);
-        await sftpManager.chmod(b.sessionId, b.path, b.octalMode);
-        sendJson(res, 200, { ok: true }, origin);
-        return;
-      }
-      if (req.method === "POST" && pathname === "/api/sftp/upload-local") {
-        if (disableHostLocal) throw new HttpError(403, "Доступ к ФС хоста отключён");
-        const b = await readJsonBody<{ sessionId: string; localPath: string; remotePath: string }>(req);
-        assertSessionAccess(b.sessionId, scopeKey, true);
-        sendJson(res, 200, await sftpManager.uploadLocal(b.sessionId, b.localPath, b.remotePath), origin);
-        return;
-      }
-      if (req.method === "POST" && pathname === "/api/sftp/download-local") {
-        if (disableHostLocal) throw new HttpError(403, "Доступ к ФС хоста отключён");
-        const b = await readJsonBody<{ sessionId: string; remotePath: string; localPath: string }>(req);
-        assertSessionAccess(b.sessionId, scopeKey, true);
-        sendJson(res, 200, await sftpManager.downloadLocal(b.sessionId, b.remotePath, b.localPath), origin);
-        return;
-      }
-      if (req.method === "POST" && pathname === "/api/sftp/remote-to-remote") {
-        const b = await readJsonBody<{ srcSessionId: string; srcPath: string; dstSessionId: string; dstPath: string }>(req);
-        assertSessionAccess(b.srcSessionId, scopeKey, true);
-        assertSessionAccess(b.dstSessionId, scopeKey, true);
-        sendJson(res, 200, await sftpManager.transferRemoteToRemote(b.srcSessionId, b.srcPath, b.dstSessionId, b.dstPath), origin);
-        return;
-      }
-      if (req.method === "GET" && pathname === "/api/sftp/download-stream") {
-        const sessionId = url.searchParams.get("sessionId") || "";
-        const remotePath = url.searchParams.get("path") || "";
-        assertSessionAccess(sessionId, scopeKey, true);
-        const { fileName, size, stream } = await sftpManager.openRemoteReadStream(sessionId, remotePath);
-        const safeFileName = fileName.replace(/[\r\n"\\]/g, "_");
-        const onClientClose = () => {
-          if (!res.writableEnded) {
-            stream.destroy();
-          }
-        };
-        req.once("close", onClientClose);
-        res.writeHead(200, {
-          "Content-Type": "application/octet-stream",
-          "Content-Length": String(size),
-          "Content-Disposition": `attachment; filename="${safeFileName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
-          "Cache-Control": "no-store",
-          ...securityHeaders(req, origin, reqHost, true),
-        });
-        try {
-          await pipeline(stream, res);
-        } catch {
-          if (!res.writableEnded) res.destroy();
-        } finally {
-          req.off("close", onClientClose);
-        }
-        return;
-      }
-      if (req.method === "POST" && pathname === "/api/sftp/upload-stream") {
-        const sessionId = url.searchParams.get("sessionId") || "";
-        const remotePath = url.searchParams.get("path") || "";
-        assertSessionAccess(sessionId, scopeKey, true);
-        const maxStreamBytes = 512 * 1024 * 1024;
-        const rawLen = Number.parseInt(String(req.headers["content-length"] ?? ""), 10);
-        if (Number.isFinite(rawLen) && rawLen > maxStreamBytes) {
-          req.resume();
-          throw new HttpError(413, `Upload exceeds ${maxStreamBytes} bytes`);
-        }
-        const expectedSize = Number.isFinite(rawLen) && rawLen >= 0 ? rawLen : undefined;
-        const result = await sftpManager.writeRemoteStream(sessionId, remotePath, req, expectedSize);
-        sendJson(res, 200, { ok: true, bytes: result.bytes }, origin);
-        return;
-      }
-      if (req.method === "POST" && pathname === "/api/local-fs/list") {
-        if (disableHostLocal) throw new HttpError(403, "Просмотр ФС шлюза отключён в облачном режиме");
-        const b = await readJsonBody<{ path?: string }>(req);
-        sendJson(res, 200, await sftpManager.listLocal(b.path), origin);
-        return;
-      }
-
-      if (req.method === "GET" && pathname === "/api/tunnels") {
-        const visible = tunnelManager.list().filter((t) => (tunnelOwners.get(t.ruleId) ?? "local") === scopeKey);
-        sendJson(res, 200, visible, origin);
-        return;
-      }
-      if (req.method === "POST" && pathname === "/api/tunnels/start") {
-        const b = await readJsonBody<{ rule: Parameters<TunnelManager["start"]>[0]; host: SshConnectRequest["host"] }>(req);
-        if (!b?.rule?.id || !b?.host?.address) {
-          throw new HttpError(400, "Укажите rule.id и host.address для запуска туннеля");
-        }
-        assertTunnelAccess(b.rule.id, scopeKey);
-        const safeHost = await assertAllowedSshTarget(b.host, disableHostLocal);
-        if (!tunnelOwners.has(b.rule.id)) {
-          let ownedTunnels = 0;
-          for (const tOwner of tunnelOwners.values()) {
-            if (tOwner === scopeKey) ownedTunnels += 1;
-          }
-          if (ownedTunnels >= MAX_TUNNELS_PER_SCOPE) {
-            throw new HttpError(429, `Превышен лимит активных туннелей на пользователя (${MAX_TUNNELS_PER_SCOPE})`);
-          }
-        }
-        tunnelOwners.set(b.rule.id, scopeKey);
-        try {
-          const started = await tunnelManager.start(b.rule, safeHost);
-          void syncStore
-            .appendAudit(scopeKey, {
-              actorEmail: authCtx?.user.email ?? "local-device",
-              action: "tunnel.start",
-              target: stripAuditControls(`${b.rule.direction} ${b.rule.localPort} -> ${b.host.address}`).slice(0, 256),
-            })
-            .catch(() => {});
-          sendJson(res, 200, started, origin);
-        } catch (err) {
-          if (!tunnelManager.list().some((t) => t.ruleId === b.rule.id)) {
-            tunnelOwners.delete(b.rule.id);
-          }
-          throw err;
-        }
-        return;
-      }
-      if (req.method === "DELETE" && pathname.startsWith("/api/tunnels/")) {
-        const id = safeDecodeParam(pathname.slice("/api/tunnels/".length));
-        assertTunnelAccess(id, scopeKey);
-        await tunnelManager.stop(id);
-        tunnelOwners.delete(id);
-        sendJson(res, 200, { stopped: true }, origin);
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/keys/generate") {
-        checkRouteRateLimit(`keygen:${scopeKey}:${clientIp}`, 20);
-        const b = await readJsonBody<{ algorithm: string; comment?: string }>(req);
-        if (b?.algorithm !== "ed25519" && b?.algorithm !== "rsa" && b?.algorithm !== "ecdsa") {
-          throw new HttpError(400, "Недопустимый алгоритм ключа (поддерживаются ed25519, rsa, ecdsa)");
-        }
-        const safeComment =
-          typeof b.comment === "string"
-            ? b.comment.replace(/[^a-zA-Z0-9._@+\- ]/g, "").trim().slice(0, 64) || undefined
-            : undefined;
-        sendJson(res, 200, await generateOpenSshKeypairAsync(b.algorithm, safeComment), origin);
-        return;
-      }
-      if (req.method === "POST" && pathname === "/api/keys/copy-id") {
-        checkRouteRateLimit(`copy-id:${scopeKey}:${clientIp}`, 20);
-        const b = await readJsonBody<{ host: SshConnectRequest["host"]; publicKey: string }>(req);
-        if (!b?.host?.address || typeof b?.publicKey !== "string") {
-          throw new HttpError(400, "Укажите host и publicKey");
-        }
-        if (!isValidOpenSshPublicKey(b.publicKey)) {
-          throw new HttpError(400, "Некорректный формат публичного OpenSSH-ключа");
-        }
-        const safeHost = await assertAllowedSshTarget(b.host, disableHostLocal);
-        await sshManager.copyPublicKey(safeHost, b.publicKey);
-        void syncStore
-          .appendAudit(scopeKey, {
-            actorEmail: authCtx?.user.email ?? "local-device",
-            action: "key.copy_id",
-            target: stripAuditControls(`${b.host.username}@${b.host.address}:${b.host.port}`).slice(0, 256),
-          })
-          .catch(() => {});
-        sendJson(res, 200, { ok: true }, origin);
-        return;
-      }
-      if (req.method === "GET" && pathname === "/api/import/ssh-config") {
-        if (disableHostLocal) {
-          sendJson(res, 200, { raw: "", path: "~/.ssh/config" }, origin);
-          return;
-        }
-        const cfgPath = path.join(os.homedir(), ".ssh", "config");
-        let raw = "";
-        try {
-          const st = await fs.stat(cfgPath);
-          if (!st.isFile() || st.size > MAX_SSH_CONFIG_BYTES) {
-            throw new HttpError(400, "Файл ~/.ssh/config не является обычным файлом или превышает 2 МБ");
-          }
-          raw = await fs.readFile(cfgPath, "utf8");
-        } catch (err) {
-          if (err instanceof HttpError) throw err;
-          raw = "";
-        }
-        sendJson(res, 200, { raw, path: cfgPath }, origin);
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/multiexec") {
-        checkRouteRateLimit(`multiexec:${scopeKey}:${clientIp}`, 20);
-        const b = await readJsonBody<{
-          targets: Array<{ hostId: string; label: string; host: SshConnectRequest["host"] }>;
-          command: string;
-        }>(req);
-        if (!Array.isArray(b?.targets) || typeof b?.command !== "string") {
-          throw new HttpError(400, "Укажите targets и command");
-        }
-        if (b.targets.length > 50) {
-          throw new HttpError(400, "Максимум 50 хостов за один запуск MultiExec");
-        }
-        const safeTargets: typeof b.targets = [];
-        for (const tgt of b.targets) {
-          if (!tgt || !tgt.host?.address) {
-            throw new HttpError(400, "Некорректная цель в списке MultiExec");
-          }
-          const safeHost = await assertAllowedSshTarget(tgt.host, disableHostLocal);
-          safeTargets.push({ ...tgt, host: safeHost });
-        }
-        const results = await sshManager.runMultiExec(safeTargets, b.command);
-        void syncStore
-          .appendAudit(scopeKey, {
-            actorEmail: authCtx?.user.email ?? "local-device",
-            action: "multiexec.run",
-            target: stripAuditControls(`${b.targets.length} hosts: ${b.command}`).slice(0, 256),
-          })
-          .catch(() => {});
-        sendJson(res, 200, results, origin);
-        return;
-      }
-
-      if (req.method === "GET" && pathname.startsWith("/api/pulse/")) {
-        const sessionId = safeDecodeParam(pathname.slice("/api/pulse/".length));
-        assertSessionAccess(sessionId, scopeKey, true);
-        sendJson(res, 200, await sshManager.fetchVoxPulse(sessionId), origin);
-        return;
-      }
-
-      if (req.method === "GET" && pathname === "/api/vault") {
-        sendJson(res, 200, { vault: await syncStore.loadVault(scopeKey) }, origin);
-        return;
-      }
-      if (req.method === "PUT" && pathname === "/api/vault") {
-        const body = await readJsonBody<StoredVaultPayload>(req, 10 * 1024 * 1024);
-        const validBlob = body?.blob ? EncryptedBlobSchema.safeParse(body.blob) : null;
-        if (
-          !body ||
-          typeof body.saltB64 !== "string" ||
-          body.saltB64.length < 4 ||
-          body.saltB64.length > 256 ||
-          !validBlob?.success
-        ) {
-          throw new HttpError(400, "Некорректный формат зашифрованного сейфа");
-        }
-        await syncStore.saveVault({ ...body, blob: validBlob.data }, scopeKey);
-        sendJson(res, 200, { ok: true }, origin);
-        return;
-      }
-      if (req.method === "DELETE" && pathname === "/api/vault") {
-        await syncStore.deleteVault(scopeKey);
-        sendJson(res, 200, { deleted: true }, origin);
-        return;
-      }
-
-      if (req.method === "POST" && /^\/api\/sync\/([^/]+)\/push$/.test(pathname)) {
-        const vaultId = safeDecodeParam(pathname.split("/")[3]);
-        const rawEnv = await readJsonBody<SyncEnvelope>(req, 10 * 1024 * 1024);
-        const validated = SyncEnvelopeSchema.safeParse(rawEnv);
-        if (!validated.success) {
-          throw new HttpError(400, "Некорректный конверт синхронизации");
-        }
-        let revision: number;
-        try {
-          revision = await syncStore.pushEnvelope(vaultId, validated.data, scopeKey);
-        } catch (err) {
-          if (err instanceof Error && err.message.includes("quota exceeded")) {
-            throw new HttpError(429, err.message);
-          }
-          throw err;
-        }
-        broadcastEvent({ type: "sync-update", vaultId, revision }, scopeKey);
-        sendJson(res, 200, { revision }, origin);
-        return;
-      }
-      if (req.method === "GET" && /^\/api\/sync\/([^/]+)\/pull$/.test(pathname)) {
-        const vaultId = safeDecodeParam(pathname.split("/")[3]);
-        const since = Number.parseInt(url.searchParams.get("since") ?? "0", 10) || 0;
-        sendJson(res, 200, syncStore.pullEnvelopes(vaultId, Math.max(0, since), scopeKey), origin);
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/multiplayer/rooms") {
-        checkRouteRateLimit(`mp-room:${scopeKey}:${clientIp}`, 30);
-        const b = await readJsonBody<{ sessionId: string; mode: "read-only" | "read-write" }>(req);
-        if (!b?.sessionId || (b.mode !== "read-only" && b.mode !== "read-write")) {
-          throw new HttpError(400, "Укажите sessionId и корректный mode (read-only | read-write)");
-        }
-        assertSessionAccess(b.sessionId, scopeKey, true);
-        const { room, evictedRoomIds } = syncStore.createRoom(b.sessionId, b.mode, scopeKey);
-        for (const evId of evictedRoomIds) {
-          const subs = roomSubscribers.get(evId);
-          if (subs) {
-            for (const sub of subs) {
-              if (sub.readyState === WebSocket.OPEN) {
-                sub.send(
-                  JSON.stringify({
-                    type: "multiplayer-error",
-                    roomId: evId,
-                    message: "Комната закрыта из-за истечения срока или лимита комнат",
-                  })
-                );
-              }
-            }
-            roomSubscribers.delete(evId);
-          }
-        }
-        sendJson(res, 200, { roomId: room.roomId }, origin);
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/ai/command") {
-        checkRouteRateLimit(`ai:${scopeKey}:${clientIp}`, 30);
-        const b = await readJsonBody<{
-          provider: "gemini" | "openai" | "ollama";
-          apiKey?: string;
-          endpoint?: string;
-          model?: string;
-          prompt: string;
-          osHint?: string;
-          terminalTail?: string;
-        }>(req);
-        if (!b || typeof b.prompt !== "string" || !b.prompt.trim()) {
-          throw new HttpError(400, "Укажите текстовый запрос prompt");
-        }
-        const result = await resolveVoxAi(b, disableHostLocal);
-        sendJson(res, 200, result, origin);
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/api/hosts/probe") {
-        checkRouteRateLimit(`probe:${scopeKey}:${clientIp}`, 30);
-        const b = await readJsonBody<{ targets: HostProbeTarget[]; timeoutMs?: number }>(req);
-        if (!b || !Array.isArray(b.targets) || b.targets.length === 0) {
-          throw new HttpError(400, "Укажите список целей для проверки");
-        }
-        const safeTimeout = Math.max(500, Math.min(5000, Math.round(Number(b.timeoutMs) || 3000)));
-        const slice = b.targets.slice(0, 25);
-        const results = await Promise.all(
-          slice.map((t) => probeSingleHost(t, safeTimeout, disableHostLocal))
-        );
-        sendJson(res, 200, { results }, origin);
-        return;
-      }
+      if (await handleSessionsTunnelsRoutes(rc, ctx)) return;
+      if (await handleSftpRoutes(rc, ctx)) return;
+      if (await handleVaultMiscRoutes(rc, ctx)) return;
 
       sendJson(res, 404, { error: "Not found" }, origin);
     } catch (err) {
@@ -1186,187 +429,7 @@ export async function createGatewayServer(dataDir?: string) {
   }, WS_HEARTBEAT_MS);
   heartbeatInterval.unref?.();
 
-  wss.on("connection", (ws) => {
-    setClientScope(ws, requireAuth ? "__unauthenticated__" : "local");
-    wsAlive.set(ws, true);
-    let authDeadline: ReturnType<typeof setTimeout> | undefined;
-    const clearAuthDeadline = () => {
-      if (authDeadline) {
-        clearTimeout(authDeadline);
-        authDeadline = undefined;
-      }
-    };
-    if (requireAuth) {
-      authDeadline = setTimeout(() => {
-        if ((clients.get(ws) ?? "__unauthenticated__") === "__unauthenticated__" && ws.readyState === WebSocket.OPEN) {
-          ws.close(4008, "Authentication timeout");
-        }
-      }, WS_AUTH_DEADLINE_MS);
-      authDeadline.unref?.();
-    }
-
-    ws.on("pong", () => {
-      wsAlive.set(ws, true);
-    });
-
-    ws.on("error", () => {
-      // Absorb frame/socket errors so malformed client frames never crash gateway
-    });
-
-    ws.on("message", (raw) => {
-      try {
-        const msg = parseSafeJson<
-          | { type: "auth"; token: string | null }
-          | { type: "stdin"; sessionId: string; data: string }
-          | { type: "resize"; sessionId: string; cols: number; rows: number }
-          | { type: "multiplayer-join"; roomId: string }
-          | { type: "multiplayer-leave"; roomId: string }
-          | { type: "multiplayer-stdin"; roomId: string; data: string }
-          | { type: "ping" }
-        >(String(raw));
-
-        if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
-        if (msg.type === "auth") {
-          if (msg.token !== null && msg.token !== undefined && typeof msg.token !== "string") {
-            return;
-          }
-          if (!msg.token) {
-            wsTokenHashes.delete(ws);
-            for (const [rid, subs] of roomSubscribers.entries()) {
-              subs.delete(ws);
-              if (subs.size === 0) roomSubscribers.delete(rid);
-            }
-            if (requireAuth) {
-              setClientScope(ws, "__unauthenticated__");
-              if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: "auth-error", message: "Authorization required" }));
-              }
-            } else {
-              setClientScope(ws, "local");
-              if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "auth-ok" }));
-            }
-            return;
-          }
-          const verified = authManager.authenticate(msg.token);
-          if (!verified) {
-            wsTokenHashes.delete(ws);
-            setClientScope(ws, requireAuth ? "__unauthenticated__" : "local");
-            for (const [rid, subs] of roomSubscribers.entries()) {
-              subs.delete(ws);
-              if (subs.size === 0) roomSubscribers.delete(rid);
-            }
-            const fails = (wsAuthFailures.get(ws) ?? 0) + 1;
-            wsAuthFailures.set(ws, fails);
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: "auth-error", message: "Invalid or expired session token" }));
-              ws.close(fails >= 5 ? 4008 : 4001, fails >= 5 ? "Too many auth failures" : "Invalid session token");
-            }
-            return;
-          }
-          clearAuthDeadline();
-          wsAuthFailures.set(ws, 0);
-          setClientScope(ws, verified.user.id);
-          wsTokenHashes.set(ws, sha256Hex(verified.token));
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: "auth-ok" }));
-          }
-        } else if (msg.type === "stdin") {
-          if (typeof msg.sessionId !== "string" || typeof msg.data !== "string") return;
-          const wsScope = clients.get(ws) ?? "__unauthenticated__";
-          if (requireAuth && wsScope === "__unauthenticated__") return;
-          const entry = sessionOwners.get(msg.sessionId);
-          if (!entry || entry.scope !== wsScope) return;
-          if (!sshManager.write(msg.sessionId, msg.data)) {
-            localManager.write(msg.sessionId, msg.data);
-          }
-        } else if (msg.type === "resize") {
-          if (
-            typeof msg.sessionId !== "string" ||
-            typeof msg.cols !== "number" ||
-            typeof msg.rows !== "number" ||
-            !Number.isFinite(msg.cols) ||
-            !Number.isFinite(msg.rows)
-          ) {
-            return;
-          }
-          const wsScope = clients.get(ws) ?? "__unauthenticated__";
-          if (requireAuth && wsScope === "__unauthenticated__") return;
-          const entry = sessionOwners.get(msg.sessionId);
-          if (!entry || entry.scope !== wsScope) return;
-          sshManager.resize(msg.sessionId, msg.cols, msg.rows);
-        } else if (msg.type === "multiplayer-join") {
-          if (typeof msg.roomId !== "string" || !msg.roomId) return;
-          const wsScope = clients.get(ws) ?? "__unauthenticated__";
-          if (requireAuth && wsScope === "__unauthenticated__") return;
-          const room = syncStore.getRoom(msg.roomId);
-          if (!room) {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(
-                JSON.stringify({
-                  type: "multiplayer-error",
-                  roomId: msg.roomId,
-                  message: "Комната не найдена или срок её действия истёк",
-                })
-              );
-            }
-            return;
-          }
-          const set = roomSubscribers.get(msg.roomId) ?? new Set<WebSocket>();
-          set.add(ws);
-          roomSubscribers.set(msg.roomId, set);
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: "multiplayer-meta", roomId: room.roomId, mode: room.mode }));
-            if (room.tailChunks.length > 0) {
-              ws.send(
-                JSON.stringify({
-                  type: "multiplayer-data",
-                  roomId: room.roomId,
-                  data: room.tailChunks.join(""),
-                })
-              );
-            }
-          }
-        } else if (msg.type === "multiplayer-leave") {
-          if (typeof msg.roomId !== "string" || !msg.roomId) return;
-          const subs = roomSubscribers.get(msg.roomId);
-          if (subs) {
-            subs.delete(ws);
-            if (subs.size === 0) roomSubscribers.delete(msg.roomId);
-          }
-        } else if (msg.type === "multiplayer-stdin") {
-          if (typeof msg.roomId !== "string" || typeof msg.data !== "string") return;
-          const wsScope = clients.get(ws) ?? "__unauthenticated__";
-          if (requireAuth && wsScope === "__unauthenticated__") return;
-          const subs = roomSubscribers.get(msg.roomId);
-          if (!subs || !subs.has(ws)) return;
-          const room = syncStore.getRoom(msg.roomId);
-          if (room && room.mode === "read-write") {
-            if (!sshManager.write(room.sessionId, msg.data)) {
-              localManager.write(room.sessionId, msg.data);
-            }
-          }
-        } else if (msg.type === "ping") {
-          wsAlive.set(ws, true);
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: "pong" }));
-          }
-        }
-      } catch {
-        // Ignore bad WS payload
-      }
-    });
-
-    ws.on("close", () => {
-      clearAuthDeadline();
-      deleteClientScope(ws);
-      wsTokenHashes.delete(ws);
-      wsAlive.delete(ws);
-      for (const [rid, subs] of roomSubscribers.entries()) {
-        subs.delete(ws);
-        if (subs.size === 0) roomSubscribers.delete(rid);
-      }
-    });
-  });
+  attachWsHandlers(wss, ctx);
 
   return {
     server,
