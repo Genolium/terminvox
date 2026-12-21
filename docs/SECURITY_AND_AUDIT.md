@@ -197,7 +197,7 @@
 
 ---
 
-## 10. Усиления после `v2.9.0` (Sprints 7–10)
+## 10. Усиления после `v2.9.0` (Sprints 7–14)
 
 - **Auth-Required / Offline E2EE Fallback (`wsTransport.ts`, `useTerminvoxStore.ts`):** при `TERMINVOX_REQUIRE_AUTH=1` клиент проверяет `health()` до открытия WebSocket и защищённых REST-вызовов, а локально зашифрованный сейф сохраняется/разблокируется через `ENCRYPTED_LOCAL_VAULT_KEY` без отправки паролей и без ошибок `401` при старте.
 - **Экспорт хостов CSV без секретов (`textHelpers.ts`, `HostsVaultView.tsx`):** функция `exportHostsToCsv()` формирует UTF-8 BOM CSV с нейтрализацией CSV formula injection (`=`, `+`, `-`, `@`, пробелы/переводы строк) и полностью исключает пароли, passphrase и приватные ключи.
@@ -206,4 +206,12 @@
   - Входящий `X-Request-Id` принимается только по строгому шаблону `^[A-Za-z0-9._-]{1,64}$`, иначе генерируется UUID v4.
   - `TERMINVOX_LOG_JSON=1` пишет структурированные access-логи без query-строк, токенов и тел запросов.
   - `npm run smoke:prod` (`scripts/smoke-prod.mjs`) проверяет `/`, заголовки CSP/HSTS, эхо `X-Request-Id` на `/api/health`, `401`-затвор `/api/metrics` и отклонение невалидного WS-токена (`4001`/`4008`/`401`).
-- **Декомпозиция критических путей (`store/`, `gateway/src/`, `sftp/`):** выделены `splitTree.ts`, `sessionBuffer.ts`, `vaultStorage.ts`, `httpUtils.ts`, `voxAi.ts`, `hostProbe.ts` и `SftpActionModals.tsx` с отдельными юнит-тестами.
+- **Декомпозиция критических путей (`store/`, `gateway/src/`, `sftp/`, `hosts/`, `settings/`, `terminal/`):** выделены `splitTree.ts`, `sessionBuffer.ts`, `vaultStorage.ts`, `httpUtils.ts`, `voxAi.ts`, `hostProbe.ts`, `staticServer.ts`, `version.ts`, `SftpActionModals.tsx`, `SettingsThemesTab.tsx`, `SettingsAiTab.tsx`, `HostGroupModals.tsx`, `HostGroupSidebar.tsx` и `TerminalTabBar.tsx` с отдельными юнит-тестами.
+- **Сериализация `SyncStore`, защита SPA-статики и откаты (`syncStore.ts`, `tunnelManager.ts`, `authManager.ts`, `staticServer.ts`):**
+  - `SyncStore.enqueueOp()` сериализует `pushEnvelope` и `appendAudit` по ключу без TOCTOU-гонок и без unhandled rejections.
+  - `staticServer.ts` выполняет `realpath`-проверку не только для прямых файлов, но и для fallback `index.html`, добавляет `Vary: Accept-Encoding` до веток `304`/`HEAD`/gzip и убирает `Content-Length` при `304` (RFC 9110 `If-None-Match` списки).
+  - `TunnelManager` вызывает `unref()` на таймерах `-R`/`-D` и освобождает счётчик соединений по `once("close")`; `AuthManager` логирует non-`ENOENT` ошибки загрузки и откатывает вытесненные сессии при сбое сохранения.
+- **Безопасность клиентского стора, OpenSSH `SetEnv` и CLI CSV (`useTerminvoxStore.ts`, `sshConfig.ts`, `tvx.ts`):**
+  - `unlockVault` защищён от параллельного double-submit (`unlockInFlight`) и затирает предыдущий `masterKey` через `zeroizeBytes()`; `deleteHost`/`batchDeleteHosts` останавливают активные туннели удалённых хостов и очищают `hostProbes`; `setSyncServerUrl` при смене origin сбрасывает `authUser`, `authDevices`, `auditLogs`, `activeTunnels` и `autoStartDoneKey`.
+  - Импорт/экспорт `SetEnv` в `sshConfig.ts` проверяет ключи по `SSH_ENV_KEY_RE`, отвергает управляющие символы, ограничивает число переменных (`<= 128`) и безопасно квотирует значения при экспорте.
+  - `tvx import-ssh-config --csv` нейтрализует формулы (`=`, `+`, `-`, `@`, `\t`, `\r`) с помощью `csvEscapeCell()`.

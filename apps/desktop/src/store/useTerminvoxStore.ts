@@ -353,6 +353,34 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
   let lastSyncedChangeSeq = 0;
   let autoStartDoneKey: string | null = null;
   let autoStartInFlight: Promise<{ started: number; failed: number }> | null = null;
+  let unlockInFlight: Promise<void> | null = null;
+
+  const cleanupDeletedHostsResources = async (targetIds: Set<string>, snap: VaultSnapshot) => {
+    if (targetIds.size === 0) return;
+    set((s) => {
+      let changed = false;
+      const nextProbes: typeof s.hostProbes = {};
+      for (const [hid, probe] of Object.entries(s.hostProbes)) {
+        if (targetIds.has(hid)) {
+          changed = true;
+        } else {
+          nextProbes[hid] = probe;
+        }
+      }
+      return changed ? { hostProbes: nextProbes } : s;
+    });
+    const ruleHostById = new Map(snap.tunnels.map((r) => [r.id, r.hostId]));
+    const matchingRuleIds = get()
+      .activeTunnels.filter((t) => {
+        const hId = ruleHostById.get(t.ruleId);
+        return hId !== undefined && targetIds.has(hId);
+      })
+      .map((t) => t.ruleId);
+    if (matchingRuleIds.length > 0) {
+      await Promise.allSettled(matchingRuleIds.map((rid) => backend.stopTunnel(rid).catch(() => {})));
+      await get().refreshTunnels();
+    }
+  };
 
   const canUseGatewayProtectedApi = (): boolean => {
     const st = get();
@@ -959,6 +987,8 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
             await get().persistSnapshot(merged, { skipAutoSync: true });
             set({ hasEncryptedVaultOnDisk: true, vaultSaltB64: stored.saltB64 });
             void get().syncNow({ silent: true });
+            await get().refreshTunnels();
+            await get().refreshAuditLogs();
             return;
           } catch {
             // Account vault uses another master password -> lock cleanly for unlock
@@ -1098,33 +1128,46 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     unlockVault: async (password) => {
-      let stored: StoredVaultPayload | null = null;
-      if (canUseGatewayProtectedApi()) {
-        stored = await backend.loadEncryptedVault().catch(() => null);
-        if (!stored) stored = loadLocalFallbackEncryptedVault();
-      } else {
-        stored = loadLocalFallbackEncryptedVault();
-      }
-      if (!stored) throw new Error("Зашифрованный сейф не найден");
-      const key = await deriveMasterKeyAsync(password, fromBase64(stored.saltB64), 16384);
-      let snap: VaultSnapshot;
+      if (unlockInFlight) return unlockInFlight;
+      const run = (async () => {
+        let stored: StoredVaultPayload | null = null;
+        if (canUseGatewayProtectedApi()) {
+          stored = await backend.loadEncryptedVault().catch(() => null);
+          if (!stored) stored = loadLocalFallbackEncryptedVault();
+        } else {
+          stored = loadLocalFallbackEncryptedVault();
+        }
+        if (!stored) throw new Error("Зашифрованный сейф не найден");
+        const key = await deriveMasterKeyAsync(password, fromBase64(stored.saltB64), 16384);
+        let snap: VaultSnapshot;
+        try {
+          snap = VaultSnapshotSchema.parse(decryptPayload<VaultSnapshot>(key, stored.blob, "terminvox-vault:v1"));
+        } catch (err) {
+          zeroizeBytes(key);
+          throw err;
+        }
+        const prevKey = get().masterKey;
+        if (prevKey && prevKey !== key) {
+          zeroizeBytes(prevKey);
+        }
+        safeStorageSet(ONBOARDING_DONE_KEY, "1");
+        set({
+          masterKey: key,
+          vaultSaltB64: stored.saltB64,
+          snapshot: snap,
+          commandHistory: snap.commandHistory ?? [],
+          hasEncryptedVaultOnDisk: true,
+          lifecycle: "ready",
+        });
+        if (get().authUser) {
+          void get().syncNow({ silent: true });
+        }
+      })();
+      unlockInFlight = run;
       try {
-        snap = VaultSnapshotSchema.parse(decryptPayload<VaultSnapshot>(key, stored.blob, "terminvox-vault:v1"));
-      } catch (err) {
-        zeroizeBytes(key);
-        throw err;
-      }
-      safeStorageSet(ONBOARDING_DONE_KEY, "1");
-      set({
-        masterKey: key,
-        vaultSaltB64: stored.saltB64,
-        snapshot: snap,
-        commandHistory: snap.commandHistory ?? [],
-        hasEncryptedVaultOnDisk: true,
-        lifecycle: "ready",
-      });
-      if (get().authUser) {
-        void get().syncNow({ silent: true });
+        await run;
+      } finally {
+        if (unlockInFlight === run) unlockInFlight = null;
       }
     },
 
@@ -1385,6 +1428,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         h.id === hostId ? { ...h, deleted: true, updatedAt: now, hlc: tickHlc(h.hlc, now, "desktop") } : h
       );
       await get().persistSnapshot({ ...snap, hosts });
+      await cleanupDeletedHostsResources(new Set([hostId]), snap);
     },
 
     batchMoveHostsToGroup: async (hostIds, groupId) => {
@@ -1400,6 +1444,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       });
       if (changed) {
         await get().persistSnapshot({ ...snap, hosts });
+        await cleanupDeletedHostsResources(targetSet, snap);
       }
     },
 
@@ -1416,6 +1461,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       });
       if (changed) {
         await get().persistSnapshot({ ...snap, hosts });
+        await cleanupDeletedHostsResources(targetSet, snap);
       }
     },
 
@@ -2357,7 +2403,16 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         backend.setBaseUrl(normalized);
         safeStorageSet(GATEWAY_URL_KEY, normalized);
         if (prevOrigin !== nextOrigin) {
-          set({ gatewayAuthRequired: false, gatewayHostLocalDisabled: false });
+          autoStartDoneKey = null;
+          set({
+            gatewayAuthRequired: false,
+            gatewayHostLocalDisabled: false,
+            authUser: null,
+            authDevices: [],
+            auditLogs: [],
+            activeTunnels: [],
+            syncStatus: "Сервер изменён — войдите в VoxSync при необходимости",
+          });
         }
         if (healthCheckTimer) clearTimeout(healthCheckTimer);
         healthCheckTimer = setTimeout(() => {

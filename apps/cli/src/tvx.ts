@@ -66,6 +66,15 @@ function formatSafeTimestamp(tsVal: unknown): string {
   return Number.isFinite(d.getTime()) ? d.toISOString() : "unknown-time";
 }
 
+function csvEscapeCell(raw: string): string {
+  const safe = String(raw).replace(/\r\n/g, "\n");
+  const neutralized = /^[\s]*[=+\-@\t\r]/.test(safe) ? `'${safe}` : safe;
+  if (/[",\n\r]/.test(neutralized)) {
+    return `"${neutralized.replace(/"/g, '""')}"`;
+  }
+  return neutralized;
+}
+
 function printOutput(data: unknown, humanText?: string): void {
   if (jsonMode || humanText === undefined) {
     console.log(JSON.stringify(data, null, 2));
@@ -474,9 +483,11 @@ function printHelp() {
 Usage:
   tvx health [--json]                                  Check local/remote Terminvox gateway status
   tvx metrics [--json]                                 Show gateway runtime metrics (sessions, tunnels, RSS)
-  tvx doctor [--json]                                  Run diagnostics on gateway, token, and ~/.ssh/config
-  tvx probe <host[:port]> [...] [--strict] [--json]    Test TCP reachability & SSH banners via gateway
-  tvx probe --from-ssh-config [path] [--strict]        Probe all hosts discovered in OpenSSH config
+  tvx doctor [--json]                                  Run diagnostics on gateway, metrics, token, and ~/.ssh/config
+  tvx probe <host[:port]> [...] [--timeout ms] [--strict] [--json]
+                                                       Test TCP reachability & SSH banners via gateway (500..5000 ms)
+  tvx probe --from-ssh-config [path] [--timeout ms] [--strict]
+                                                       Probe all hosts discovered in OpenSSH config
   tvx exec <u@h[:p],...> [-i key] [--password pw|-] -- <cmd>
                                                        Run a command across one or more SSH hosts
   tvx ssh-copy-id <u@h[:p]> [pubKeyPath] [-i key] [--password pw|-]
@@ -498,7 +509,7 @@ Usage:
   tvx ai [--] <prompt...>                              Ask VoxAI (uses TVX_AI_PROVIDER/TVX_AI_KEY/TVX_AI_MODEL)
   tvx keygen [ed25519|rsa|ecdsa] [--out PATH] [--force] [--show-private]
                                                        Generate a new OpenSSH keypair via gateway
-  tvx import-ssh-config [path] [--json]                Parse ~/.ssh/config (or custom path) and list hosts
+  tvx import-ssh-config [path] [--csv] [--json]        Parse ~/.ssh/config (or custom path) and list/export hosts
   tvx parse <quick-connect-cmd>                        Parse an ssh quick-connect command string
   tvx --version                                        Show CLI version
   tvx --help                                           Show this help message
@@ -533,10 +544,31 @@ async function main() {
     }
 
     case "import-ssh-config": {
-      const customPath = args[1];
+      const importArgs = args.slice(1);
+      const csvMode = importArgs.includes("--csv");
+      const customPath = importArgs.find((a) => !a.startsWith("-"));
       const cfgPath = customPath ? path.resolve(expandTilde(customPath)) : path.join(os.homedir(), ".ssh", "config");
       const raw = await fs.readFile(cfgPath, "utf8");
       const drafts = parseOpenSshConfig(raw);
+      if (csvMode && !jsonMode) {
+        const header = "label,username,address,port,proxyJump,identityFile,agentForwarding,keepAliveSec";
+        const rows = drafts.map((d) =>
+          [
+            d.label,
+            d.username || "root",
+            d.address,
+            String(d.port),
+            d.proxyJump || "",
+            d.identityFile || "",
+            d.agentForwarding ? "true" : "false",
+            d.keepAliveSec !== undefined ? String(d.keepAliveSec) : "",
+          ]
+            .map(csvEscapeCell)
+            .join(",")
+        );
+        console.log([header, ...rows].join("\n"));
+        return;
+      }
       const lines = [
         `Parsed ${drafts.length} hosts from ${stripAnsiControls(cfgPath)}:`,
         ...drafts.map((d) => `  - ${stripAnsiControls(d.label)}: ${stripAnsiControls(d.username || "root")}@${stripAnsiControls(d.address)}:${d.port}`),
@@ -656,9 +688,11 @@ async function main() {
           lines.push(`[FAIL] Gateway unreachable: ${msg}`);
           process.exitCode = 1;
         }
+        let tokenValid = false;
         if (token) {
           try {
             const me = await transport.authMe();
+            tokenValid = true;
             report.user = me.user.email;
             report.devices = me.devices.length;
             lines.push(
@@ -675,6 +709,17 @@ async function main() {
         } else {
           lines.push(`[INFO] No saved CLI token at ${stripAnsiControls(tokenFile)}`);
         }
+        if (report.ok === true && (!gatewayAuthRequired || tokenValid)) {
+          try {
+            const m = await transport.metrics();
+            report.metrics = m;
+            lines.push(
+              `[OK] Metrics: ${m.scopeSessions} session(s), ${m.activeTunnels} tunnel(s), ${m.wsClients} WS client(s), ${m.memoryRssMb} MB RSS, uptime ${m.uptimeSec}s`
+            );
+          } catch {
+            // Ignore if gateway build does not expose /api/metrics
+          }
+        }
         const sshCfg = path.join(os.homedir(), ".ssh", "config");
         try {
           const raw = await fs.readFile(sshCfg, "utf8");
@@ -689,7 +734,26 @@ async function main() {
       }
 
       case "probe": {
-        const probeArgs = args.slice(1);
+        const rawProbeArgs = args.slice(1);
+        let timeoutMs = 3000;
+        const probeArgs: string[] = [];
+        for (let i = 0; i < rawProbeArgs.length; i += 1) {
+          const tok = rawProbeArgs[i];
+          if (tok === "--timeout") {
+            const rawVal = rawProbeArgs[i + 1];
+            if (!rawVal || !/^\d+$/.test(rawVal.trim())) {
+              throw new Error("Usage: --timeout <ms> must be an integer between 500 and 5000");
+            }
+            const parsedMs = Number(rawVal.trim());
+            if (!Number.isInteger(parsedMs) || parsedMs < 500 || parsedMs > 5000) {
+              throw new Error(`Invalid --timeout "${stripAnsiControls(rawVal)}": expected 500..5000 ms`);
+            }
+            timeoutMs = parsedMs;
+            i += 1;
+            continue;
+          }
+          probeArgs.push(tok);
+        }
         const strict = probeArgs.includes("--strict");
         const cfgFlagIdx = probeArgs.indexOf("--from-ssh-config");
         let targets: Array<{ id: string; address: string; port: number }>;
@@ -712,7 +776,7 @@ async function main() {
           targets = parseProbeTargets(filteredTargets);
         }
 
-        const results = await transport.probeHosts(targets);
+        const results = await transport.probeHosts(targets, timeoutMs);
         const targetById = new Map(targets.map((t) => [t.id, t]));
         const resultById = new Map(results.map((r) => [r.id, r]));
         const orderedResults = targets.map((t) => resultById.get(t.id) ?? { id: t.id, reachable: false, error: "No result" });

@@ -117,3 +117,10 @@ npm run tauri --prefix apps/desktop -- icon src-tauri/icons/icon-manifest.json
 npm run build
 npm run test:e2e
 ```
+
+Полезные команды диагностики `tvx` CLI против развёрнутого шлюза:
+```bash
+TERMINVOX_GATEWAY_URL=https://ssh.example.com tvx doctor
+TERMINVOX_GATEWAY_URL=https://ssh.example.com tvx probe --from-ssh-config --timeout 2000 --strict
+tvx import-ssh-config ~/.ssh/config --csv > hosts-inventory.csv
+```

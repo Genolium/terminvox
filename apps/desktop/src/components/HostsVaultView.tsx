@@ -10,6 +10,7 @@ import { downloadTextFile } from "../utils/downloadBlob";
 import { buildSshCliCommand } from "../utils/sshCommand";
 import { exportHostsToCsv } from "../utils/textHelpers";
 import { HostGroupModals } from "./hosts/HostGroupModals";
+import { HostGroupSidebar, MobileGroupStrip, type GroupTreeNode } from "./hosts/HostGroupSidebar";
 
 export function HostsVaultView() {
   const isMobile = useIsMobile();
@@ -191,7 +192,7 @@ export function HostsVaultView() {
       list.sort((a, b) => a.name.localeCompare(b.name));
     }
 
-    const result: Array<{ group: HostGroup; depth: number; descendantIds: Set<string> }> = [];
+    const result: GroupTreeNode[] = [];
     const visited = new Set<string>();
     const visit = (grp: HostGroup, depth: number): Set<string> => {
       visited.add(grp.id);
@@ -728,32 +729,17 @@ export function HostsVaultView() {
       ) : isMobile ? (
         <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 10, minHeight: 0, overflowY: "auto" }}>
           {showSidebar && (
-            <div className="tvx-no-scrollbar" style={{ display: "flex", gap: 6, overflowX: "auto", flexShrink: 0, paddingBottom: 2 }}>
-              <Button size="sm" variant={selectedGroupId === "all" ? "filled" : "glass"} onClick={() => setSelectedGroupId("all")}>
-                Все ({activeHosts.length})
-              </Button>
-              {groupTree.map(({ group: g, depth, descendantIds }) => (
-                <Button
-                  key={g.id}
-                  size="sm"
-                  variant={selectedGroupId === g.id ? "filled" : "glass"}
-                  onClick={() => setSelectedGroupId(g.id)}
-                >
-                  {depth > 0 ? `${"·".repeat(depth)} ` : ""}
-                  {g.name} ({getRecursiveGroupCount(descendantIds)})
-                </Button>
-              ))}
-              {selectedGroupId !== "all" && selectedGroupId !== "ungrouped" && groupsMap.get(selectedGroupId) && (
-                <Button size="sm" onClick={() => openGroupEditor(groupsMap.get(selectedGroupId)!)}>
-                  Изм. группу
-                </Button>
-              )}
-              {activeWorkspaces.map((ws) => (
-                <Button key={ws.id} size="sm" onClick={() => void launchWorkspacePreset(ws)}>
-                  ⊞ {ws.name}
-                </Button>
-              ))}
-            </div>
+            <MobileGroupStrip
+              totalHostsCount={activeHosts.length}
+              groupTree={groupTree}
+              groupsMap={groupsMap}
+              activeWorkspaces={activeWorkspaces}
+              selectedGroupId={selectedGroupId}
+              getRecursiveGroupCount={getRecursiveGroupCount}
+              onSelectGroup={setSelectedGroupId}
+              onEditGroup={openGroupEditor}
+              onLaunchWorkspace={(ws) => void launchWorkspacePreset(ws)}
+            />
           )}
 
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -892,130 +878,18 @@ export function HostsVaultView() {
       ) : (
         <div style={{ flex: 1, display: "flex", gap: 16, minHeight: 0 }}>
           {showSidebar && (
-            <aside
-              style={{
-                width: 240,
-                display: "flex",
-                flexDirection: "column",
-                gap: 12,
-                overflowY: "auto",
-                paddingRight: 4,
-              }}
-            >
-              <div
-                style={{
-                  borderRadius: 14,
-                  border: "1px solid var(--tvx-border)",
-                  background: "var(--tvx-surface)",
-                  padding: 10,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 4,
-                }}
-              >
-                <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--tvx-muted)", padding: "4px 8px" }}>
-                  ГРУППЫ И НАСЛЕДОВАНИЕ
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setSelectedGroupId("all")}
-                  style={{
-                    textAlign: "left",
-                    padding: "7px 10px",
-                    borderRadius: 8,
-                    border: "none",
-                    background: selectedGroupId === "all" ? "var(--tvx-accent-soft)" : "transparent",
-                    color: "var(--tvx-text)",
-                    fontSize: 13,
-                    cursor: "pointer",
-                  }}
-                >
-                  Все хосты ({activeHosts.length})
-                </button>
-                {ungroupedCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setSelectedGroupId("ungrouped")}
-                    style={{
-                      textAlign: "left",
-                      padding: "7px 10px",
-                      borderRadius: 8,
-                      border: "none",
-                      background: selectedGroupId === "ungrouped" ? "var(--tvx-accent-soft)" : "transparent",
-                      color: "var(--tvx-text)",
-                      fontSize: 13,
-                      cursor: "pointer",
-                    }}
-                  >
-                    Без группы ({ungroupedCount})
-                  </button>
-                )}
-                {groupTree.map(({ group: g, depth, descendantIds }) => (
-                  <div
-                    key={g.id}
-                    style={{ display: "flex", alignItems: "center", gap: 4, paddingLeft: depth * 14 }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setSelectedGroupId(g.id)}
-                      style={{
-                        flex: 1,
-                        minWidth: 0,
-                        textAlign: "left",
-                        padding: "7px 10px",
-                        borderRadius: 8,
-                        border: "none",
-                        background: selectedGroupId === g.id ? "var(--tvx-accent-soft)" : "transparent",
-                        color: "var(--tvx-text)",
-                        fontSize: 13,
-                        cursor: "pointer",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {depth > 0 ? "└ " : ""}
-                      {g.name} ({getRecursiveGroupCount(descendantIds)})
-                    </button>
-                    <Button size="sm" onClick={() => openGroupEditor(g)}>
-                      Изм.
-                    </Button>
-                  </div>
-                ))}
-              </div>
-
-              {activeWorkspaces.length > 0 && (
-                <div
-                  style={{
-                    borderRadius: 14,
-                    border: "1px solid var(--tvx-border)",
-                    background: "var(--tvx-surface)",
-                    padding: 10,
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 6,
-                  }}
-                >
-                  <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--tvx-muted)", padding: "4px 8px" }}>
-                    WORKSPACES (СПЛИТЫ)
-                  </div>
-                  {activeWorkspaces.map((ws) => (
-                    <div key={ws.id} style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                      <Button
-                        size="sm"
-                        style={{ flex: 1, justifyContent: "flex-start" }}
-                        onClick={() => void launchWorkspacePreset(ws)}
-                      >
-                        {ws.name}
-                      </Button>
-                      <Button size="sm" destructive onClick={() => void deleteWorkspacePreset(ws.id)}>
-                        ×
-                      </Button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </aside>
+            <HostGroupSidebar
+              totalHostsCount={activeHosts.length}
+              ungroupedCount={ungroupedCount}
+              groupTree={groupTree}
+              activeWorkspaces={activeWorkspaces}
+              selectedGroupId={selectedGroupId}
+              getRecursiveGroupCount={getRecursiveGroupCount}
+              onSelectGroup={setSelectedGroupId}
+              onEditGroup={openGroupEditor}
+              onLaunchWorkspace={(ws) => void launchWorkspacePreset(ws)}
+              onDeleteWorkspace={(id) => void deleteWorkspacePreset(id)}
+            />
           )}
 
           {/* Inventory Table or Grid Cards */}

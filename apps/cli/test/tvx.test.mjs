@@ -670,3 +670,91 @@ test("tvx doctor warns on authRequired, sftp put/get round-trips binary, and tun
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("tvx Sprint 14: doctor reports metrics, probe honors --timeout, import-ssh-config --csv neutralizes formulas", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "tvx-cli-s14-"));
+  let lastProbeTimeout = null;
+  const server = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/api/health") {
+      res.end(JSON.stringify({ ok: true, version: "2.9.0", platform: "linux", cwd: "/" }));
+      return;
+    }
+    if (req.url === "/api/metrics") {
+      res.end(
+        JSON.stringify({
+          ok: true,
+          version: "2.9.0",
+          uptimeSec: 321,
+          scopeSessions: 4,
+          activeTunnels: 2,
+          wsClients: 5,
+          memoryRssMb: 64,
+          nodeVersion: "v24.0.0",
+        })
+      );
+      return;
+    }
+    if (req.url === "/api/hosts/probe" && req.method === "POST") {
+      let body = "";
+      req.on("data", (d) => (body += d.toString("utf8")));
+      req.on("end", () => {
+        const parsed = JSON.parse(body || "{}");
+        lastProbeTimeout = parsed.timeoutMs;
+        res.end(
+          JSON.stringify({
+            results: (parsed.targets || []).map((t) => ({ id: t.id, reachable: true, rttMs: 9 })),
+          })
+        );
+      });
+      return;
+    }
+    res.statusCode = 404;
+    res.end("{}");
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const env = { HOME: tmpDir, USERPROFILE: tmpDir, TERMINVOX_GATEWAY_URL: `http://127.0.0.1:${port}` };
+
+  try {
+    const docHuman = await runTvx(["doctor"], env);
+    assert.equal(docHuman.code, 0);
+    assert.match(docHuman.stdout, /\[OK\] Metrics: 4 session\(s\), 2 tunnel\(s\), 5 WS client\(s\), 64 MB RSS, uptime 321s/);
+
+    const docJson = await runTvx(["doctor", "--json"], env);
+    assert.equal(docJson.code, 0);
+    assert.equal(JSON.parse(docJson.stdout).metrics.memoryRssMb, 64);
+
+    const probeOk = await runTvx(["probe", "10.0.0.5:22", "--timeout", "1500", "--json"], env);
+    assert.equal(probeOk.code, 0);
+    assert.equal(lastProbeTimeout, 1500);
+
+    const probeBad = await runTvx(["probe", "10.0.0.5:22", "--timeout", "50"], env);
+    assert.notEqual(probeBad.code, 0);
+
+    const sshCfg = path.join(tmpDir, "ssh_config");
+    await fs.writeFile(
+      sshCfg,
+      [
+        "Host @cmd",
+        "  HostName 10.0.0.99",
+        "  User ops",
+        "  Port 2222",
+        "  ProxyJump bastion",
+        "  IdentityFile ~/key,one",
+        "  ForwardAgent yes",
+        "  ServerAliveInterval 30",
+      ].join("\n"),
+      "utf8"
+    );
+    const csvRes = await runTvx(["import-ssh-config", sshCfg, "--csv"], env);
+    assert.equal(csvRes.code, 0);
+    const csvLines = csvRes.stdout.trim().split("\n");
+    assert.equal(csvLines[0], "label,username,address,port,proxyJump,identityFile,agentForwarding,keepAliveSec");
+    assert.match(csvLines[1], /^'@cmd,ops,10\.0\.0\.99,2222,bastion,"~\/key,one",true,30$/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -106,7 +106,7 @@ Booting ──(найден vault.enc.json)────────────�
 - Отдача статических файлов объединена в один `stat` с асинхронным сжатием `gzip`, сохранением заголовка `Vary: Origin, Accept-Encoding`, слабым `ETag` (`304`), `realpath`-проверкой симлинков и пропуском тела для `HEAD`.
 - `SshJumpHostConfig` поддерживает рекурсивные JumpHost-цепочки до 3 переходов с проверкой отпечатков `knownHosts` на каждом уровне.
 - **Наблюдаемость (`server.ts`):** валидация/генерация `X-Request-Id` (`^[A-Za-z0-9._-]{1,64}$`, экспонируется через `Access-Control-Expose-Headers`), опциональное структурированное JSON-логирование запросов при `TERMINVOX_LOG_JSON=1` (без query, токенов и тел) и read-only smoke-проверка продакшена `scripts/smoke-prod.mjs`.
-- **Декомпозиция модулей (Sprint 9–10):**
-  - Gateway: `httpUtils.ts` (`HttpError`, `readBoundedText`, `assertValidEndpointUrl`), `voxAi.ts` (`normalizeVoxAiEndpoint`, `parseSafeAiJson`, `resolveVoxAi`), `hostProbe.ts` (`stripClientConnectAddress`, `assertAllowedSshTarget`, `probeSingleHost`).
-  - Desktop Store: `splitTree.ts`, `sessionBuffer.ts`, `vaultStorage.ts` (полный реэкспорт через `useTerminvoxStore.ts`).
-  - SFTP UI: `components/sftp/sftpUtils.ts` (`SftpKindFilter`, `summarizeSftpEntries`) и `components/sftp/SftpActionModals.tsx`.
+- **Декомпозиция модулей (Sprints 9–14):**
+  - Gateway: `httpUtils.ts` (`HttpError`, `readBoundedText`, `assertValidEndpointUrl`), `voxAi.ts` (`normalizeVoxAiEndpoint`, `parseSafeAiJson`, `resolveVoxAi`), `hostProbe.ts` (`stripClientConnectAddress`, `assertAllowedSshTarget`, `probeSingleHost`), `staticServer.ts` (SPA-хостинг, RFC `If-None-Match` `304`, `realpath`-защита fallback, `Vary: Accept-Encoding`), `version.ts` (`APP_VERSION` из корневого `package.json`), сериализация `SyncStore.enqueueOp()`.
+  - Desktop Store: `splitTree.ts`, `sessionBuffer.ts`, `vaultStorage.ts` (полный реэкспорт через `useTerminvoxStore.ts`, коалесцинг `unlockVault`, очистка ресурсов удалённых хостов, cross-origin reset).
+  - UI-модули: `components/sftp/{sftpUtils,SftpActionModals}.tsx`, `components/settings/{SettingsThemesTab,SettingsAiTab}.tsx`, `components/hosts/{HostGroupModals,HostGroupSidebar}.tsx`, `components/terminal/TerminalTabBar.tsx`.

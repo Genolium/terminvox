@@ -950,4 +950,145 @@ describe("Store workspace, session lifecycle, and buffer invariants", () => {
     expect(second).toEqual({ started: 0, failed: 0 });
     expect(startSpy).toHaveBeenCalledTimes(2);
   });
+
+  it("Sprint 14: deleteHost & batchDeleteHosts stop active tunnels for deleted hosts and prune hostProbes", async () => {
+    await storeMod.useTerminvoxStore.getState().resetLocalVault();
+    storeMod.useTerminvoxStore.setState({
+      lifecycle: "ready",
+      gatewayOnline: true,
+      gatewayAuthRequired: false,
+      snapshot: storeMod.createEmptySnapshot(),
+    });
+    const h1 = await storeMod.useTerminvoxStore.getState().upsertHost({
+      label: "web-1",
+      address: "10.0.0.11",
+      port: 22,
+      username: "ops",
+    });
+    const h2 = await storeMod.useTerminvoxStore.getState().upsertHost({
+      label: "db-1",
+      address: "10.0.0.12",
+      port: 22,
+      username: "ops",
+    });
+    const rule1 = await storeMod.useTerminvoxStore.getState().addTunnelRule({
+      vaultId: "vault_personal",
+      label: "DB Forward",
+      hostId: h1.id,
+      direction: "local",
+      bindAddress: "127.0.0.1",
+      localPort: 15433,
+      targetHost: "127.0.0.1",
+      targetPort: 5432,
+      autoStart: false,
+    });
+    storeMod.useTerminvoxStore.setState({
+      activeTunnels: [
+        {
+          ruleId: rule1.id,
+          label: rule1.label,
+          direction: rule1.direction,
+          bindAddress: rule1.bindAddress,
+          localPort: rule1.localPort,
+          targetHost: rule1.targetHost,
+          targetPort: rule1.targetPort,
+          status: "active",
+          activeConnections: 0,
+          bytesRx: 0,
+          bytesTx: 0,
+        },
+      ],
+      hostProbes: {
+        [h1.id]: { id: h1.id, reachable: true, rttMs: 5 },
+        [h2.id]: { id: h2.id, reachable: false, error: "timeout" },
+      },
+    });
+    const stopSpy = vi.spyOn(storeMod.backend, "stopTunnel").mockResolvedValue(undefined);
+    const listSpy = vi.spyOn(storeMod.backend, "listTunnels").mockResolvedValue([]);
+
+    await storeMod.useTerminvoxStore.getState().deleteHost(h1.id);
+    expect(stopSpy).toHaveBeenCalledWith(rule1.id);
+    expect(listSpy).toHaveBeenCalled();
+    expect(storeMod.useTerminvoxStore.getState().hostProbes[h1.id]).toBeUndefined();
+    expect(storeMod.useTerminvoxStore.getState().hostProbes[h2.id]).toBeDefined();
+
+    await storeMod.useTerminvoxStore.getState().batchDeleteHosts([h2.id]);
+    expect(storeMod.useTerminvoxStore.getState().hostProbes[h2.id]).toBeUndefined();
+  });
+
+  it("Sprint 14: setSyncServerUrl cross-origin clears stale auth/tunnels/audit and unlockVault coalesces concurrent calls", async () => {
+    await storeMod.useTerminvoxStore.getState().resetLocalVault();
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(storeMod.backend, "health").mockResolvedValue({
+        ok: true,
+        version: "2.9.0",
+        platform: "linux",
+        cwd: "/",
+        authRequired: true,
+        hostLocalDisabled: true,
+      });
+      storeMod.useTerminvoxStore.setState({
+        lifecycle: "ready",
+        gatewayOnline: true,
+        gatewayAuthRequired: true,
+        gatewayHostLocalDisabled: true,
+        authUser: { id: "u1", email: "ops@example.com", displayName: "Ops", createdAt: 1 },
+        authDevices: [{ id: "dev1", deviceName: "PC", tokenPrefix: "tvx_dev1", createdAt: 1, lastSeenAt: 1, current: true }],
+        auditLogs: [{ id: "a1", timestamp: 1, actorEmail: "ops@example.com", action: "auth.login", target: "PC" }],
+        activeTunnels: [
+          {
+            ruleId: "t1",
+            label: "T1",
+            direction: "local",
+            bindAddress: "127.0.0.1",
+            localPort: 8080,
+            targetHost: "127.0.0.1",
+            targetPort: 80,
+            status: "active",
+            activeConnections: 0,
+            bytesRx: 0,
+            bytesTx: 0,
+          },
+        ],
+      });
+
+      storeMod.useTerminvoxStore.getState().setSyncServerUrl("http://127.0.0.2:47821");
+      const stAfter = storeMod.useTerminvoxStore.getState();
+      expect(stAfter.authUser).toBeNull();
+      expect(stAfter.authDevices).toEqual([]);
+      expect(stAfter.auditLogs).toEqual([]);
+      expect(stAfter.activeTunnels).toEqual([]);
+      expect(stAfter.gatewayAuthRequired).toBe(false);
+      expect(stAfter.gatewayHostLocalDisabled).toBe(false);
+
+      // Restore default origin cleanly
+      storeMod.useTerminvoxStore.getState().setSyncServerUrl("http://127.0.0.1:47821");
+      await vi.runOnlyPendingTimersAsync();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Create encrypted local fallback vault and verify concurrent unlockVault calls coalesce
+    storeMod.useTerminvoxStore.setState({
+      lifecycle: "onboarding",
+      gatewayOnline: false,
+      gatewayAuthRequired: false,
+      snapshot: storeMod.createEmptySnapshot(),
+    });
+    await storeMod.useTerminvoxStore.getState().completeOnboarding({
+      masterPassword: "CoalescePassword!2026",
+    });
+    storeMod.useTerminvoxStore.getState().lockVault();
+    expect(storeMod.useTerminvoxStore.getState().lifecycle).toBe("locked");
+
+    const loadSpy = vi.spyOn(storeMod.backend, "loadEncryptedVault").mockResolvedValue(null);
+    await Promise.all([
+      storeMod.useTerminvoxStore.getState().unlockVault("CoalescePassword!2026"),
+      storeMod.useTerminvoxStore.getState().unlockVault("CoalescePassword!2026"),
+    ]);
+    expect(storeMod.useTerminvoxStore.getState().lifecycle).toBe("ready");
+    expect(storeMod.useTerminvoxStore.getState().masterKey).toBeTruthy();
+    expect(loadSpy).not.toHaveBeenCalled();
+  });
 });
