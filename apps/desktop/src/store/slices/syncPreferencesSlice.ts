@@ -38,6 +38,7 @@ import {
 type SyncPreferencesActions = Pick<
   TerminvoxState,
   | "setSection"
+  | "setKeychainSubTab"
   | "setHostsViewMode"
   | "upsertTransferItem"
   | "setPaletteOpen"
@@ -76,6 +77,7 @@ export function createSyncPreferencesSlice(
             ? s.unreadTabIds.filter((id) => id !== s.activeTabId)
             : s.unreadTabIds,
       })),
+    setKeychainSubTab: (keychainSubTab) => set({ keychainSubTab }),
     setHostsViewMode: (hostsViewMode) => set({ hostsViewMode }),
     upsertTransferItem: (item) =>
       set((s) => ({ transfers: upsertTransferList(s.transfers, item) })),

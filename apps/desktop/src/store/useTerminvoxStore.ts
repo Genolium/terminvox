@@ -171,6 +171,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     gatewayHostLocalDisabled: false,
 
     section: "hosts",
+    keychainSubTab: "keys",
     hostsViewMode: "list",
     paletteOpen: false,
     shortcutsOpen: false,

@@ -46,6 +46,7 @@ function CommandPaletteDialog() {
   const localShellAvailable = isTauriEnvironment() || !gatewayHostLocalDisabled;
   const persistSnapshot = useTerminvoxStore((s) => s.persistSnapshot);
   const setSection = useTerminvoxStore((s) => s.setSection);
+  const setKeychainSubTab = useTerminvoxStore((s) => s.setKeychainSubTab);
   const setHostsViewMode = useTerminvoxStore((s) => s.setHostsViewMode);
   const setActiveTab = useTerminvoxStore((s) => s.setActiveTab);
   const tabs = useTerminvoxStore((s) => s.tabs);
@@ -251,7 +252,18 @@ function CommandPaletteDialog() {
         hint: "Ключи",
         run: () => {
           setPaletteOpen(false);
+          setKeychainSubTab("keys");
           setSection("keychain");
+        },
+      },
+      {
+        id: "action:team-vaults",
+        label: "Командные сейфы E2EE",
+        hint: "Команда",
+        run: () => {
+          setKeychainSubTab("team");
+          setSection("keychain");
+          setPaletteOpen(false);
         },
       },
       ...(activeHosts.length > 0
@@ -287,6 +299,15 @@ function CommandPaletteDialog() {
         run: () => {
           setHostsViewMode("fleet");
           setSection("hosts");
+          setPaletteOpen(false);
+        },
+      },
+      {
+        id: "action:check-updates",
+        label: "Проверить обновления Terminvox",
+        hint: "Релизы",
+        run: () => {
+          openSettings("account");
           setPaletteOpen(false);
         },
       },
@@ -391,6 +412,7 @@ function CommandPaletteDialog() {
     openSettings,
     probeHosts,
     setHostsViewMode,
+    setKeychainSubTab,
     setPaletteOpen,
     setSection,
     setShortcutsOpen,

@@ -100,6 +100,7 @@ export interface TerminvoxState {
   gatewayHostLocalDisabled: boolean;
 
   section: AppSection;
+  keychainSubTab: "keys" | "team";
   hostsViewMode: "list" | "grid" | "fleet";
   paletteOpen: boolean;
   shortcutsOpen: boolean;
@@ -145,6 +146,7 @@ export interface TerminvoxState {
   bootstrap: () => Promise<void>;
   refreshGatewayHealth: () => Promise<void>;
   setSection: (sec: AppSection) => void;
+  setKeychainSubTab: (tab: "keys" | "team") => void;
   setHostsViewMode: (mode: "list" | "grid" | "fleet") => void;
   upsertTransferItem: (item: TransferProgressItem) => void;
   setPaletteOpen: (open: boolean) => void;

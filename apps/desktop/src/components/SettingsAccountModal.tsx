@@ -9,6 +9,7 @@ import { SettingsAiTab } from "./settings/SettingsAiTab";
 import { SettingsAuditPanel } from "./settings/SettingsAuditPanel";
 import { SettingsSecurityTab } from "./settings/SettingsSecurityTab";
 import { SettingsThemesTab } from "./settings/SettingsThemesTab";
+import { UpdateCheckerCard } from "./settings/UpdateCheckerCard";
 
 export function SettingsAccountModal() {
   const isMobile = useIsMobile();
@@ -498,6 +499,7 @@ export function SettingsAccountModal() {
               </form>
             )}
 
+            <UpdateCheckerCard />
             <SettingsAuditPanel />
           </div>
         )}

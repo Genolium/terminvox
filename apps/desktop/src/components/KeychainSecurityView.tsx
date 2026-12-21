@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { Button, Input, Modal, SearchField, Select } from "glisse";
+import { Button, Input, Modal, SearchField, SegmentedControl, Select } from "glisse";
 import {
   computeOpenSshPubKeyFingerprint,
   detectPrivateKeyAlgorithm,
@@ -11,6 +11,10 @@ import { useIsMobile } from "../hooks/useIsMobile";
 import { backend, buildSshHostConnectPayload, formatLocalDateStamp, useTerminvoxStore } from "../store/useTerminvoxStore";
 import { copyTextSafe } from "../utils/clipboard";
 import { downloadTextFile } from "../utils/downloadBlob";
+
+const TeamVaultsPanel = lazy(() =>
+  import("./keychain/TeamVaultsPanel").then((m) => ({ default: m.TeamVaultsPanel }))
+);
 
 export function KeychainSecurityView() {
   const isMobile = useIsMobile();
@@ -29,6 +33,8 @@ export function KeychainSecurityView() {
   const addIdentityRecord = useTerminvoxStore((s) => s.addIdentityRecord);
   const deleteIdentityRecord = useTerminvoxStore((s) => s.deleteIdentityRecord);
   const persistSnapshot = useTerminvoxStore((s) => s.persistSnapshot);
+  const keychainSubTab = useTerminvoxStore((s) => s.keychainSubTab);
+  const setKeychainSubTab = useTerminvoxStore((s) => s.setKeychainSubTab);
 
   const activeHosts = useMemo(() => snapHosts.filter((h) => !h.deleted), [snapHosts]);
   const activeGroups = useMemo(() => snapGroups.filter((g) => !g.deleted), [snapGroups]);
@@ -67,9 +73,9 @@ export function KeychainSecurityView() {
   const [algo, setAlgo] = useState<"ed25519" | "rsa" | "ecdsa">("ed25519");
   const [copyTargetHostId, setCopyTargetHostId] = useState(activeHosts[0]?.id ?? "");
   const [feedback, setFeedbackState] = useState<{ text: string; isError: boolean } | null>(null);
-  const setFeedback = (msg: string | null, isError = false) => {
+  const setFeedback = useCallback((msg: string | null, isError = false) => {
     setFeedbackState(msg ? { text: msg, isError } : null);
-  };
+  }, []);
 
   useEffect(() => {
     if (activeHosts.length === 0) {
@@ -282,12 +288,39 @@ export function KeychainSecurityView() {
               {feedback.text}
             </span>
           )}
-          <Button size="sm" onClick={() => setImportOpen(true)}>
-            Импорт .pem / ключа
-          </Button>
+          {keychainSubTab === "keys" && (
+            <Button size="sm" onClick={() => setImportOpen(true)}>
+              Импорт .pem / ключа
+            </Button>
+          )}
         </div>
       </div>
 
+      <div className="tvx-segmented-full" style={{ "--tvx-seg-count": 2, maxWidth: 420 } as React.CSSProperties}>
+        <SegmentedControl
+          aria-label="Режим хранилища ключей"
+          size="sm"
+          value={keychainSubTab}
+          onValueChange={(v) => setKeychainSubTab(v as "keys" | "team")}
+          items={[
+            { value: "keys", label: "SSH-ключи и доступы" },
+            { value: "team", label: "Командные сейфы E2EE" },
+          ]}
+        />
+      </div>
+
+      {keychainSubTab === "team" ? (
+        <Suspense
+          fallback={
+            <div style={{ padding: 24, fontSize: 13, color: "var(--tvx-muted)" }}>
+              Загрузка командных сейфов E2EE...
+            </div>
+          }
+        >
+          <TeamVaultsPanel onFeedback={setFeedback} />
+        </Suspense>
+      ) : (
+        <>
       {/* Key Generator + Keys Table */}
       <div
         style={{
@@ -744,6 +777,8 @@ export function KeychainSecurityView() {
           )}
         </div>
       </div>
+        </>
+      )}
 
       {/* Import Key Modal */}
       <Modal
