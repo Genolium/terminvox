@@ -287,16 +287,26 @@ export class SftpManager {
       await Promise.all(
         batch.map(async (entry) => {
           try {
-            const st = await sftpCall<{ mode: number; size: number }>((cb) =>
-              sftp.stat(entry.path, cb as never)
-            );
+            const [st, linkTarget] = await Promise.all([
+              sftpCall<{ mode: number; size: number }>((cb) => sftp.stat(entry.path, cb as never)),
+              sftpCall<string>((cb) => sftp.readlink(entry.path, cb as never)).catch(() => undefined),
+            ]);
             entry.isDirectory = (st.mode & 0o170000) === 0o040000;
             if (!entry.isDirectory && Number.isFinite(st.size)) {
               entry.size = st.size;
             }
+            if (typeof linkTarget === "string" && linkTarget.length > 0) {
+              entry.symlinkTarget = linkTarget;
+            }
           } catch {
             // Broken symlink or unreadable target remains non-directory file entry
             entry.isDirectory = false;
+            const linkTarget = await sftpCall<string>((cb) => sftp.readlink(entry.path, cb as never)).catch(
+              () => undefined
+            );
+            if (typeof linkTarget === "string" && linkTarget.length > 0) {
+              entry.symlinkTarget = linkTarget;
+            }
           }
         })
       );
@@ -633,12 +643,16 @@ export class SftpManager {
           const full = path.join(target, d.name);
           try {
             const sym = d.isSymbolicLink();
-            const st = await fsp.stat(full).catch(() => fsp.lstat(full));
+            const [st, symlinkTarget] = await Promise.all([
+              fsp.stat(full).catch(() => fsp.lstat(full)),
+              sym ? fsp.readlink(full).catch(() => undefined) : Promise.resolve(undefined),
+            ]);
             return {
               name: d.name,
               path: full,
               isDirectory: st.isDirectory(),
               isSymlink: sym,
+              ...(symlinkTarget ? { symlinkTarget } : {}),
               size: st.isDirectory() ? 0 : st.size,
               mode: st.mode,
               modeOctal: toOctal(st.mode),

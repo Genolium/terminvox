@@ -178,6 +178,16 @@ function resolveClientIp(req: http.IncomingMessage): string {
   return peer;
 }
 
+const REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+function resolveRequestId(req: http.IncomingMessage): string {
+  const raw = req.headers["x-request-id"];
+  if (typeof raw === "string" && REQUEST_ID_RE.test(raw.trim())) {
+    return raw.trim();
+  }
+  return crypto.randomUUID();
+}
+
 function securityHeaders(
   req: http.IncomingMessage,
   origin?: string,
@@ -191,7 +201,8 @@ function securityHeaders(
     "Referrer-Policy": "no-referrer",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Request-Id",
+    "Access-Control-Expose-Headers": "X-Request-Id, Content-Disposition",
     Vary: "Origin",
   };
   if (isApiResponse) {
@@ -294,6 +305,7 @@ export async function createGatewayServer(dataDir?: string) {
   const staticDir = resolveDefaultStaticDir();
   const disableHostLocal = process.env.TERMINVOX_DISABLE_HOST_LOCAL === "1";
   const requireAuth = process.env.TERMINVOX_REQUIRE_AUTH === "1";
+  const serverStartedAt = Date.now();
 
   const clients = new Map<WebSocket, string>();
   const clientsByScope = new Map<string, Set<WebSocket>>();
@@ -513,6 +525,30 @@ export async function createGatewayServer(dataDir?: string) {
   };
 
   const server = http.createServer(async (req, res) => {
+    const reqStartedAt = performance.now();
+    const reqId = resolveRequestId(req);
+    res.setHeader("X-Request-Id", reqId);
+    let logScope = "local";
+    let logPath = "/";
+    if (process.env.TERMINVOX_LOG_JSON === "1") {
+      res.once("finish", () => {
+        try {
+          process.stdout.write(
+            JSON.stringify({
+              ts: new Date().toISOString(),
+              reqId,
+              method: req.method,
+              path: logPath,
+              status: res.statusCode,
+              durationMs: Math.max(0, Math.round(performance.now() - reqStartedAt)),
+              scope: logScope === "local" ? "local" : sha256Hex(logScope).slice(0, 12),
+            }) + "\n"
+          );
+        } catch {
+          // Ignore stdout pipe errors
+        }
+      });
+    }
     const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
     const reqHost = typeof req.headers.host === "string" ? req.headers.host : undefined;
     if (!isAllowedOrigin(origin, reqHost)) {
@@ -534,9 +570,11 @@ export async function createGatewayServer(dataDir?: string) {
         throw new HttpError(400, "Malformed request URL");
       }
       const pathname = url.pathname;
+      logPath = pathname;
       const clientIp = resolveClientIp(req);
       const authCtx = authManager.authenticate(req.headers.authorization);
       const scopeKey = authCtx ? authCtx.user.id : "local";
+      logScope = scopeKey;
 
       // Static Web / PWA asset hosting on non-API routes
       if ((req.method === "GET" || req.method === "HEAD") && !pathname.startsWith("/api/") && pathname !== "/ws") {
@@ -753,6 +791,28 @@ export async function createGatewayServer(dataDir?: string) {
       // Enforce authentication on all remaining API routes when TERMINVOX_REQUIRE_AUTH=1
       if (requireAuth && !authCtx) {
         sendJson(res, 401, { error: "Необходима авторизация VoxSync" }, origin);
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/metrics") {
+        const activeTunnels = tunnelManager
+          .list()
+          .filter((t) => (tunnelOwners.get(t.ruleId) ?? "local") === scopeKey).length;
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            version: "2.9.0",
+            uptimeSec: Math.max(0, Math.floor((Date.now() - serverStartedAt) / 1000)),
+            scopeSessions: countOwnedSessions(scopeKey),
+            activeTunnels,
+            wsClients: clientsByScope.get(scopeKey)?.size ?? 0,
+            memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+            nodeVersion: process.version,
+          },
+          origin
+        );
         return;
       }
 

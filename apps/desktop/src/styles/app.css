@@ -211,7 +211,7 @@ textarea:focus-visible,
 
 .tvx-tunnel-builder {
   display: grid;
-  grid-template-columns: 1.3fr 1fr 0.8fr 0.7fr 1fr 0.7fr auto;
+  grid-template-columns: 1.3fr 1fr 0.8fr 0.7fr 1fr 0.7fr;
   gap: 10px;
   align-items: end;
 }

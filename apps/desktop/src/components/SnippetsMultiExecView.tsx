@@ -2,11 +2,13 @@ import { useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { Button, Checkbox, Dialog, Input, Modal, SearchField } from "glisse";
 import {
+  buildStarterSnippets,
   extractSnippetParams,
   parseSafeJson,
   randomUuid,
   renderSnippet,
   resolveEffectiveHostConfig,
+  STARTER_SNIPPET_PACKS,
   tickHlc,
   type HostConfig,
   type SnippetRecord,
@@ -76,7 +78,25 @@ export function SnippetsMultiExecView() {
   const [paramValues, setParamValues] = useState<Record<string, string>>({});
   const [confirmMultiOpen, setConfirmMultiOpen] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
+  const [starterLibraryOpen, setStarterLibraryOpen] = useState(false);
+  const [starterMessage, setStarterMessage] = useState<string | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const installStarterPacks = async (packIds: string[]) => {
+    setMultiError(null);
+    const snap = useTerminvoxStore.getState().snapshot;
+    const added = buildStarterSnippets(packIds, defaultVaultId, snap.snippets);
+    if (added.length === 0) {
+      setStarterMessage("Все шаблоны этого пакета уже установлены.");
+      return;
+    }
+    try {
+      await persistSnapshot({ ...snap, snippets: [...added, ...snap.snippets] });
+      setStarterMessage(`Добавлено шаблонов: ${added.length}.`);
+    } catch (err) {
+      setMultiError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const { hostTemplateContext, resolvedHostForTemplate } = useMemo(() => {
     if (!activeSessionId) {
@@ -281,6 +301,15 @@ export function SnippetsMultiExecView() {
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <h2 style={{ fontSize: 16, fontWeight: 600 }}>Сниппеты с переменными {"{{var=default}}"}</h2>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <Button
+              size="sm"
+              onClick={() => {
+                setStarterMessage(null);
+                setStarterLibraryOpen(true);
+              }}
+            >
+              Библиотека шаблонов
+            </Button>
             {snippets.length > 0 && (
               <Button
                 size="sm"
@@ -474,10 +503,24 @@ export function SnippetsMultiExecView() {
 
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           {filteredSnippets.length === 0 ? (
-            <div style={{ padding: 20, textAlign: "center", fontSize: 13, color: "var(--tvx-muted)" }}>
-              {snippets.length === 0
-                ? 'Сохранённых сниппетов пока нет. Добавьте шаблон команды с параметрами {{name=default}}.'
-                : "По фильтру сниппеты не найдены."}
+            <div style={{ padding: 20, textAlign: "center", fontSize: 13, color: "var(--tvx-muted)", display: "flex", flexDirection: "column", gap: 10, alignItems: "center" }}>
+              <span>
+                {snippets.length === 0
+                  ? 'Сохранённых сниппетов пока нет. Добавьте шаблон команды с параметрами {{name=default}} или установите готовый DevOps-пакет.'
+                  : "По фильтру сниппеты не найдены."}
+              </span>
+              {snippets.length === 0 && (
+                <Button
+                  size="sm"
+                  variant="filled"
+                  onClick={() => {
+                    setStarterMessage(null);
+                    setStarterLibraryOpen(true);
+                  }}
+                >
+                  Библиотека шаблонов
+                </Button>
+              )}
             </div>
           ) : (
             filteredSnippets.map((snip) => (
@@ -907,6 +950,75 @@ export function SnippetsMultiExecView() {
             ))}
           </div>
         )}
+      </Modal>
+
+      <Modal
+        open={starterLibraryOpen}
+        onOpenChange={setStarterLibraryOpen}
+        title="Библиотека DevOps-шаблонов"
+        size="lg"
+        footer={
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "space-between", width: "100%" }}>
+            <Button onClick={() => setStarterLibraryOpen(false)}>Закрыть</Button>
+            <Button
+              variant="filled"
+              onClick={() => void installStarterPacks(STARTER_SNIPPET_PACKS.map((p) => p.id))}
+            >
+              Установить все ({STARTER_SNIPPET_PACKS.reduce((acc, p) => acc + p.snippets.length, 0)})
+            </Button>
+          </div>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          {starterMessage && (
+            <div role="status" style={{ fontSize: 12.5, color: "var(--tvx-emerald)" }}>
+              {starterMessage}
+            </div>
+          )}
+          {STARTER_SNIPPET_PACKS.map((pack) => (
+            <section
+              key={pack.id}
+              aria-label={pack.title}
+              style={{
+                padding: 12,
+                borderRadius: 12,
+                border: "1px solid var(--tvx-border)",
+                background: "var(--tvx-surface)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <div>
+                  <div style={{ fontSize: 14, fontWeight: 600 }}>{pack.title}</div>
+                  <div style={{ fontSize: 12, color: "var(--tvx-muted)" }}>{pack.description}</div>
+                </div>
+                <Button size="sm" variant="filled" onClick={() => void installStarterPacks([pack.id])}>
+                  Установить пакет ({pack.snippets.length})
+                </Button>
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {pack.snippets.map((tpl) => (
+                  <div
+                    key={tpl.name}
+                    style={{
+                      padding: "6px 8px",
+                      borderRadius: 8,
+                      background: "var(--tvx-elevated)",
+                      fontSize: 12,
+                    }}
+                  >
+                    <div style={{ fontWeight: 600 }}>{tpl.name}</div>
+                    <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-accent)", overflowWrap: "anywhere" }}>
+                      {tpl.script}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          ))}
+        </div>
       </Modal>
 
       <Dialog

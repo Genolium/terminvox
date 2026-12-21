@@ -6,6 +6,8 @@ import {
   WorkspacePresetSchema,
   TERMINVOX_THEMES,
   TerminalSyntaxHighlighter,
+  STARTER_SNIPPET_PACKS,
+  buildStarterSnippets,
   buildImportedEntities,
   clampRemoteHlc,
   compactVaultSnapshot,
@@ -1529,5 +1531,36 @@ Host * !bastion
     expect(detectPrivateKeyAlgorithm(mkOpenSshKey("ssh-rsa"))).toBe("rsa");
     expect(detectPrivateKeyAlgorithm(mkOpenSshKey("ecdsa-sha2-nistp256"))).toBe("ecdsa");
     expect(detectPrivateKeyAlgorithm(mkOpenSshKey("ssh-ed25519"))).toBe("ed25519");
+  });
+
+  it("Sprint 8: STARTER_SNIPPET_PACKS are valid, shell-safe, and deduplicate idempotently", () => {
+    expect(STARTER_SNIPPET_PACKS.length).toBe(4);
+    const total = STARTER_SNIPPET_PACKS.reduce((acc, p) => acc + p.snippets.length, 0);
+    expect(total).toBe(14);
+
+    for (const pack of STARTER_SNIPPET_PACKS) {
+      for (const tpl of pack.snippets) {
+        expect(tpl.name.trim().length).toBeGreaterThan(0);
+        expect(tpl.script.trim().length).toBeGreaterThan(0);
+        const params = extractSnippetParams(tpl.script);
+        const vals: Record<string, string> = {};
+        for (const p of params) {
+          vals[p.name] = "svc'$(id)";
+        }
+        const rendered = renderSnippet(tpl.script, vals);
+        expect(rendered.length).toBeGreaterThan(0);
+        if (tpl.script.includes("|sh")) {
+          expect(rendered).not.toContain("'svc'$(id)'");
+        }
+      }
+    }
+
+    const first = buildStarterSnippets(["docker"], "vault_1", [], 1000);
+    expect(first.length).toBe(4);
+    const second = buildStarterSnippets(["docker", "linux"], "vault_1", first, 2000);
+    expect(second.length).toBe(4);
+    expect(second.every((s) => s.packageName === "Systemd")).toBe(true);
+    const third = buildStarterSnippets(["docker", "linux"], "vault_1", [...first, ...second], 3000);
+    expect(third.length).toBe(0);
   });
 });

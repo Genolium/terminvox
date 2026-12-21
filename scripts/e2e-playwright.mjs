@@ -84,11 +84,18 @@ async function main() {
 
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "terminvox-e2e-"));
   const dataDir = path.join(tmpRoot, "data");
+  const bastionDataDir = path.join(tmpRoot, "data-bastion");
   await fs.mkdir(dataDir, { recursive: true });
+  await fs.mkdir(bastionDataDir, { recursive: true });
   const scriptFile = path.join(tmpRoot, "e2e-run.js");
+  const bastionScriptFile = path.join(tmpRoot, "e2e-bastion.js");
+  const backupFile = path.join(tmpRoot, "e2e-backup.tvx.json");
   const port = await getFreePort();
+  const bastionPort = await getFreePort();
   const baseUrl = `http://127.0.0.1:${port}`;
+  const bastionUrl = `http://127.0.0.1:${bastionPort}`;
   const sessionName = `tvx-e2e-${process.pid}`;
+  const bastionSessionName = `tvx-e2e-bastion-${process.pid}`;
 
   const gwChild = spawn(process.execPath, [gatewayEntry], {
     cwd: ROOT_DIR,
@@ -226,6 +233,7 @@ async function main() {
   await page.locator("#tun-tp").fill("5432");
   await page.getByRole("button", { name: "Создать", exact: true }).click();
   await page.getByText("PG", { exact: true }).first().waitFor({ state: "visible", timeout: 5000 });
+  await page.waitForFunction(() => document.querySelector("#tun-lbl")?.value === "", { timeout: 5000 });
   await page.locator("#tun-lbl").fill("PG-Conflict");
   await page.locator("#tun-lp").fill("15432");
   await page.locator("#tun-tp").fill("5433");
@@ -250,6 +258,12 @@ async function main() {
   if (multiVal !== "tail -n 50 /var/log/nginx.log") {
     throw new Error("Expected rendered MultiExec cmd, got " + multiVal);
   }
+  await page.getByRole("button", { name: "Библиотека шаблонов" }).first().click();
+  await page.getByRole("heading", { name: "Библиотека DevOps-шаблонов" }).waitFor({ state: "visible", timeout: 5000 });
+  await page.getByRole("button", { name: "Установить пакет (4)" }).first().click();
+  await page.getByText("Добавлено шаблонов: 4.").waitFor({ state: "visible", timeout: 5000 });
+  await page.getByRole("button", { name: "Закрыть" }).first().click();
+  await page.getByText("Логи контейнера", { exact: true }).first().waitFor({ state: "visible", timeout: 5000 });
 
   // 6. Local Shell + Split + Search + Rename + Dangerous Paste dialog
   await page.getByText("Хосты", { exact: true }).first().click();
@@ -299,6 +313,7 @@ async function main() {
   if (!dlName.endsWith(".tvx.json")) {
     throw new Error("Expected .tvx.json download, got " + dlName);
   }
+  await download.saveAs(${JSON.stringify(backupFile)});
   await page.getByText("Зашифрованная резервная копия (.tvx.json) сохранена.").waitFor({ state: "visible", timeout: 5000 });
   await page.getByText("Аккаунт", { exact: true }).first().click();
   await page.getByPlaceholder("Действие, цель или email...").waitFor({ state: "visible", timeout: 5000 });
@@ -338,7 +353,7 @@ async function main() {
     await checkOverflow(navLabel);
   }
 
-  // Close open local shell tab cleanly before gateway SIGTERM
+  // Close open local shell tab cleanly before reset/backup round-trip & gateway SIGTERM
   await page.getByRole("button", { name: /Шелл/ }).first().click();
   await page.waitForTimeout(150);
   const closeTabBtn = page.getByRole("button", { name: /Закрыть вкладку/i }).first();
@@ -346,6 +361,31 @@ async function main() {
     await closeTabBtn.click();
     await page.waitForTimeout(200);
   }
+
+  // 9. Full E2EE backup restore round-trip on desktop: reset vault -> empty local -> import .tvx.json -> preview -> apply
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.getByRole("button", { name: "Локально" }).click();
+  await page.getByText("Безопасность", { exact: true }).first().click();
+  await page.getByRole("button", { name: "Сбросить локальный сейф" }).click();
+  await page.getByRole("button", { name: "Подтвердить полный сброс сейфа" }).click();
+  await page.getByRole("button", { name: "Работать локально без аккаунта" }).waitFor({ state: "visible", timeout: 10000 });
+  await page.getByRole("button", { name: "Работать локально без аккаунта" }).click();
+  await page.getByRole("button", { name: "Без пароля" }).click();
+  await page.getByRole("button", { name: /Начать с чистого сейфа|Импортировать и открыть Хосты/ }).click();
+  await page.getByText("Пока нет добавленных серверов").waitFor({ state: "visible", timeout: 10000 });
+
+  await page.getByRole("button", { name: "Локально" }).click();
+  await page.getByText("Безопасность", { exact: true }).first().click();
+  await page.locator('input[aria-label="Импорт файла резервной копии JSON"]').setInputFiles(${JSON.stringify(backupFile)});
+  const backupPwInput = page.locator('input[aria-label="Мастер-пароль резервной копии"]');
+  await backupPwInput.waitFor({ state: "visible", timeout: 5000 });
+  await backupPwInput.fill("StrongE2eVault!2026");
+  await page.getByRole("button", { name: "Импортировать", exact: true }).click();
+  await page.getByText(/Хостов \\+2/).waitFor({ state: "visible", timeout: 8000 });
+  await page.getByRole("button", { name: "Применить импорт" }).click();
+  await page.getByRole("button", { name: "Готово" }).click();
+  await page.getByText("e2e-zulu").first().waitFor({ state: "visible", timeout: 5000 });
+  await page.getByText("e2e-alpha").first().waitFor({ state: "visible", timeout: 5000 });
 
   if (consoleErrors.length > 0 || pageErrors.length > 0) {
     throw new Error("Console/page errors detected: " + JSON.stringify({ consoleErrors, pageErrors }));
@@ -356,6 +396,69 @@ async function main() {
 
   await fs.writeFile(scriptFile, pwScript, "utf8");
 
+  const bastionScript = `async function(page) {
+  const targetUrl = ${JSON.stringify(bastionUrl)};
+  const consoleErrors = [];
+  const pageErrors = [];
+  const httpErrors = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => {
+    pageErrors.push(err.message || String(err));
+  });
+  page.on("response", (res) => {
+    if (res.status() >= 400) {
+      httpErrors.push(res.status() + " " + res.url());
+    }
+  });
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(targetUrl, { waitUntil: "networkidle" });
+
+  // 1. Calm VoxSync info notice instead of Offline warning on authRequired gateway
+  await page.getByText(/Шлюз онлайн \\(защищённый режим VoxSync\\)/).waitFor({ state: "visible", timeout: 10000 });
+  await page.getByRole("button", { name: "Работать локально без аккаунта" }).click();
+  await page.getByPlaceholder("Надёжная фраза...").fill("BastionLocal!2026");
+  await page.getByPlaceholder("Повторите ввод...").fill("BastionLocal!2026");
+  await page.getByRole("button", { name: "Зашифровать сейф" }).click();
+  await page.getByText(/Автосканирование/).waitFor({ state: "visible", timeout: 5000 });
+  await page.getByRole("button", { name: "Начать с чистого сейфа" }).click();
+  await page.getByRole("heading", { name: "Хосты и инфраструктура" }).waitFor({ state: "visible", timeout: 10000 });
+
+  // 2. Local E2EE fallback lock/unlock works offline with zero 401 calls
+  await page.getByRole("button", { name: "Заблокировать сейф" }).click();
+  await page.getByPlaceholder("Введите мастер-пароль...").fill("BastionLocal!2026");
+  await page.getByRole("button", { name: "Разблокировать" }).click();
+  await page.getByRole("heading", { name: "Хосты и инфраструктура" }).waitFor({ state: "visible", timeout: 10000 });
+
+  // 3. Capsule shows "Войти · VoxSync" (not Offline) & host-local buttons are hidden
+  await page.getByRole("button", { name: "Войти · VoxSync" }).waitFor({ state: "visible", timeout: 5000 });
+  if ((await page.getByRole("button", { name: "Offline" }).count()) > 0) {
+    throw new Error("Expected no Offline indicator on reachable authRequired gateway");
+  }
+  if ((await page.getByRole("button", { name: "Локальный шелл" }).count()) > 0) {
+    throw new Error("Expected Локальный шелл to be hidden in Cloud Bastion mode");
+  }
+
+  // 4. Visit all 5 views; SFTP displays clean VoxSync CTA instead of 401 error
+  await page.getByText("SFTP", { exact: true }).first().click();
+  await page.getByText("Требуется вход в VoxSync").first().waitFor({ state: "visible", timeout: 5000 });
+  for (const label of ["Туннели", "Ключи", "Сниппеты", "Хосты"]) {
+    await page.getByText(label, { exact: true }).first().click();
+    await page.waitForTimeout(150);
+  }
+
+  if (consoleErrors.length > 0 || pageErrors.length > 0 || httpErrors.length > 0) {
+    throw new Error("Bastion E2E errors: " + JSON.stringify({ consoleErrors, pageErrors, httpErrors }));
+  }
+  return { ok: true, httpErrors: 0 };
+}`;
+  await fs.writeFile(bastionScriptFile, bastionScript, "utf8");
+
+  let gwBastion = null;
+  let gwBastionStderr = "";
+
   try {
     const health = await waitForHealth(baseUrl);
     console.log(`[e2e] Gateway ready at ${baseUrl} (version ${health.version})`);
@@ -365,10 +468,7 @@ async function main() {
     const runCmd = ["playwright-cli", `-s=${sessionName}`, "run-code", `--filename=${quoteArg(scriptFile)}`].join(" ");
     const closeCmd = ["playwright-cli", `-s=${sessionName}`, "close"].join(" ");
 
-    const chained =
-      process.platform === "win32"
-        ? `${openCmd} && ${runCmd}`
-        : `${openCmd} && ${runCmd}`;
+    const chained = `${openCmd} && ${runCmd}`;
 
     try {
       await runCommand(chained, [], { shell: true, streamOutput: true });
@@ -381,9 +481,48 @@ async function main() {
       false,
       `Unexpected gateway stderr:\n${gwStderr}`
     );
-    console.log("[e2e] Playwright E2E flow completed with 0 console/page errors.");
+
+    // Phase 2: Hardened Bastion gateway (TERMINVOX_REQUIRE_AUTH=1 + TERMINVOX_DISABLE_HOST_LOCAL=1)
+    gwBastion = spawn(process.execPath, [gatewayEntry], {
+      cwd: ROOT_DIR,
+      env: {
+        ...process.env,
+        HOST: "127.0.0.1",
+        PORT: String(bastionPort),
+        TERMINVOX_DATA_DIR: bastionDataDir,
+        TERMINVOX_STATIC_DIR: path.join(ROOT_DIR, "apps", "desktop", "dist"),
+        TERMINVOX_REQUIRE_AUTH: "1",
+        TERMINVOX_DISABLE_HOST_LOCAL: "1",
+        NODE_ENV: "production",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    gwBastion.stderr.on("data", (d) => {
+      gwBastionStderr += d.toString("utf8");
+    });
+    const bHealth = await waitForHealth(bastionUrl);
+    assert.equal(bHealth.authRequired, true);
+    assert.equal(bHealth.hostLocalDisabled, true);
+    console.log(`[e2e] Bastion gateway ready at ${bastionUrl} (authRequired=true, hostLocalDisabled=true)`);
+
+    const bOpen = ["playwright-cli", `-s=${bastionSessionName}`, "open", quoteArg(bastionUrl), browserFlag].join(" ");
+    const bRun = ["playwright-cli", `-s=${bastionSessionName}`, "run-code", `--filename=${quoteArg(bastionScriptFile)}`].join(" ");
+    const bClose = ["playwright-cli", `-s=${bastionSessionName}`, "close"].join(" ");
+    try {
+      await runCommand(`${bOpen} && ${bRun}`, [], { shell: true, streamOutput: true });
+    } finally {
+      await runCommand(bClose, [], { shell: true, streamOutput: false }).catch(() => {});
+    }
+    assert.equal(
+      /UnhandledPromiseRejection|uncaughtException|ReferenceError:|TypeError:/i.test(gwBastionStderr),
+      false,
+      `Unexpected bastion gateway stderr:\n${gwBastionStderr}`
+    );
+
+    console.log("[e2e] Playwright E2E flow (local + hardened bastion) completed with 0 console/page/HTTP errors.");
   } finally {
     gwChild.kill("SIGTERM");
+    gwBastion?.kill("SIGTERM");
     await new Promise((r) => setTimeout(r, 300));
     await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
     await fs.rm(path.join(ROOT_DIR, ".playwright-cli"), { recursive: true, force: true }).catch(() => {});

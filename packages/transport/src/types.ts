@@ -67,6 +67,7 @@ export interface SftpEntry {
   path: string;
   isDirectory: boolean;
   isSymlink: boolean;
+  symlinkTarget?: string;
   size: number;
   mode: number;
   modeOctal: string;

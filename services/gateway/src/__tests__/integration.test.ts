@@ -1661,4 +1661,100 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
       transport.dispose();
     }
   });
+
+  it("Sprint 8: echoes valid X-Request-Id, sanitizes invalid IDs, protects /api/metrics, and resolves local symlink targets", async () => {
+    // 1. Valid vs invalid X-Request-Id
+    const okReqId = await fetch(`http://127.0.0.1:${gatewayPort}/api/health`, {
+      headers: { "X-Request-Id": "req-abc_123.test" },
+    });
+    expect(okReqId.status).toBe(200);
+    expect(okReqId.headers.get("x-request-id")).toBe("req-abc_123.test");
+
+    const badReqId = await fetch(`http://127.0.0.1:${gatewayPort}/api/health`, {
+      headers: { "X-Request-Id": "bad id with spaces!@#" },
+    });
+    expect(badReqId.status).toBe(200);
+    const fallbackId = badReqId.headers.get("x-request-id") || "";
+    expect(fallbackId).not.toBe("bad id with spaces!@#");
+    expect(/^[0-9a-f-]{36}$/i.test(fallbackId)).toBe(true);
+
+    // 2. /api/metrics on open gateway returns valid shape
+    const openMetrics = await fetch(`http://127.0.0.1:${gatewayPort}/api/metrics`);
+    expect(openMetrics.status).toBe(200);
+    const mJson = (await openMetrics.json()) as {
+      ok: boolean;
+      version: string;
+      uptimeSec: number;
+      memoryRssMb: number;
+      scopeSessions: number;
+      activeTunnels: number;
+      wsClients: number;
+    };
+    expect(mJson.ok).toBe(true);
+    expect(mJson.version).toBe("2.9.0");
+    expect(mJson.uptimeSec).toBeGreaterThanOrEqual(0);
+    expect(mJson.memoryRssMb).toBeGreaterThan(0);
+
+    // 3. /api/metrics requires auth when TERMINVOX_REQUIRE_AUTH=1
+    const isoDir = await fs.mkdtemp(path.join(os.tmpdir(), "tvx-s8-metrics-"));
+    const prevReqAuth = process.env.TERMINVOX_REQUIRE_AUTH;
+    process.env.TERMINVOX_REQUIRE_AUTH = "1";
+    const gwAuth = await createGatewayServer(isoDir);
+    try {
+      await new Promise<void>((resolve) => gwAuth.server.listen(0, "127.0.0.1", resolve));
+      const addr = gwAuth.server.address() as { port: number };
+      const authUrl = `http://127.0.0.1:${addr.port}`;
+
+      const unauth = await fetch(`${authUrl}/api/metrics`);
+      expect(unauth.status).toBe(401);
+
+      const reg = await fetch(`${authUrl}/api/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "s8@example.com", password: "StrongPassword123!" }),
+      });
+      expect(reg.status).toBe(200);
+      const { token } = (await reg.json()) as { token: string };
+      const authed = await fetch(`${authUrl}/api/metrics`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(authed.status).toBe(200);
+      expect(((await authed.json()) as { ok: boolean }).ok).toBe(true);
+    } finally {
+      gwAuth.server.closeAllConnections?.();
+      await gwAuth.closeAll();
+      await fs.rm(isoDir, { recursive: true, force: true });
+      if (prevReqAuth === undefined) delete process.env.TERMINVOX_REQUIRE_AUTH;
+      else process.env.TERMINVOX_REQUIRE_AUTH = prevReqAuth;
+    }
+
+    // 4. Local symlink target resolution (gracefully skip if OS denies symlink privilege)
+    const linkDir = await fs.mkdtemp(path.join(os.tmpdir(), "tvx-s8-sym-"));
+    try {
+      const targetFile = path.join(linkDir, "real.txt");
+      const linkPath = path.join(linkDir, "link.txt");
+      await fs.writeFile(targetFile, "symlink-body", "utf8");
+      let created = false;
+      try {
+        await fs.symlink(targetFile, linkPath, "file");
+        created = true;
+      } catch {
+        // Windows without Developer Mode/admin denies symlink creation
+      }
+      if (created) {
+        const listRes = await fetch(`http://127.0.0.1:${gatewayPort}/api/local-fs/list`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: linkDir }),
+        });
+        expect(listRes.status).toBe(200);
+        const data = (await listRes.json()) as { entries: Array<{ name: string; isSymlink: boolean; symlinkTarget?: string }> };
+        const linkEntry = data.entries.find((e) => e.name === "link.txt");
+        expect(linkEntry?.isSymlink).toBe(true);
+        expect(linkEntry?.symlinkTarget).toBe(targetFile);
+      }
+    } finally {
+      await fs.rm(linkDir, { recursive: true, force: true });
+    }
+  });
 });

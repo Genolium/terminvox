@@ -76,6 +76,7 @@ export function TunnelStudioView() {
   const [copiedRuleId, setCopiedRuleId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
   const [startingAuto, setStartingAuto] = useState(false);
 
   const stoppedAutoStartRules = useMemo(
@@ -129,6 +130,7 @@ export function TunnelStudioView() {
   };
 
   const handleCreate = async () => {
+    if (creating) return;
     const resolvedHostId = hostId || hosts[0]?.id || "";
     const vaultId = defaultVaultId;
     const lpStr = localPort.trim();
@@ -168,6 +170,7 @@ export function TunnelStudioView() {
       }
     }
     setErrorMsg(null);
+    setCreating(true);
     try {
       await addTunnelRule({
         vaultId,
@@ -186,6 +189,8 @@ export function TunnelStudioView() {
       setAutoStart(false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreating(false);
     }
   };
 
@@ -360,6 +365,8 @@ export function TunnelStudioView() {
           <Button
             size="sm"
             variant="filled"
+            loading={creating}
+            disabled={creating}
             style={{ marginLeft: isMobile ? undefined : "auto" }}
             onClick={() => void handleCreate()}
           >
