@@ -7,3 +7,4 @@ export * from "./snippets/template.js";
 export * from "./snippets/starterPacks.js";
 export * from "./sync/crdt.js";
 export * from "./terminal/syntaxHighlighter.js";
+export * from "./updates/semver.js";

@@ -258,6 +258,8 @@ export interface VaultSnapshot {
   defaultThemeHlc?: string;
   commandHistory?: string[];
   commandHistoryMeta?: Record<string, string>;
+  teamKeypair?: TeamKeypairRecord;
+  teamKeypairHlc?: string;
 }
 
 export interface EncryptedBlob {
@@ -298,6 +300,37 @@ export const TerminalThemeSchema = z.object({
   deleted: z.boolean().optional(),
 });
 
+export const EncryptedBlobSchema = z.object({
+  v: z.literal(1),
+  alg: z.literal("xchacha20-poly1305"),
+  nonceB64: z.string().min(16).max(64),
+  ciphertextB64: z.string().min(16).max(32 * 1024 * 1024),
+});
+
+export const TeamKeypairSchema = z.object({
+  x25519PrivateB64: z.string().min(32).max(128),
+  x25519PublicB64: z.string().min(32).max(128),
+  ed25519PrivateB64: z.string().min(32).max(128),
+  ed25519PublicB64: z.string().min(32).max(128),
+});
+export type TeamKeypairRecord = z.infer<typeof TeamKeypairSchema>;
+
+export const WrappedTeamVaultKeySchema = z.object({
+  version: z.union([z.literal(1), z.literal(2)]).optional(),
+  ephemeralPubB64: z.string().min(32).max(128),
+  blob: EncryptedBlobSchema,
+});
+
+export const TeamVaultContentSchema = z.object({
+  version: z.literal(1),
+  hosts: z.array(HostConfigSchema).max(2000),
+  groups: z.array(HostGroupSchema).max(500),
+  snippets: z.array(SnippetRecordSchema).max(1000),
+  tunnels: z.array(PortForwardRuleSchema).max(500),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type TeamVaultContent = z.infer<typeof TeamVaultContentSchema>;
+
 export const VaultSnapshotSchema = z.object({
   version: z.literal(1),
   vaults: z.array(VaultSchema).min(1).max(100),
@@ -319,17 +352,12 @@ export const VaultSnapshotSchema = z.object({
       message: "Too many commandHistoryMeta entries (max 500)",
     })
     .optional(),
+  teamKeypair: TeamKeypairSchema.optional(),
+  teamKeypairHlc: z.string().max(128).optional(),
 });
 
 const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const DEFAULT_MAX_JSON_BYTES = 16 * 1024 * 1024;
-
-export const EncryptedBlobSchema = z.object({
-  v: z.literal(1),
-  alg: z.literal("xchacha20-poly1305"),
-  nonceB64: z.string().min(16).max(64),
-  ciphertextB64: z.string().min(16).max(32 * 1024 * 1024),
-});
 
 export const SyncEnvelopeSchema = z.object({
   vaultId: z.string().min(1).max(128),

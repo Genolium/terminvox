@@ -8,10 +8,19 @@ import {
   type GatewayContext,
   type RequestContext,
 } from "../gatewayContext.js";
+import { checkLatestGithubRelease } from "../updateChecker.js";
 import { APP_VERSION } from "../version.js";
 
 export async function handleAuthRoutes(rc: RequestContext, ctx: GatewayContext): Promise<boolean> {
-  const { req, res, pathname, origin, clientIp, authCtx } = rc;
+  const { req, res, url, pathname, origin, clientIp, authCtx } = rc;
+
+  if (req.method === "GET" && pathname === "/api/updates/latest") {
+    ctx.checkRouteRateLimit(`updates:${clientIp}`, 20);
+    const forceRefresh = url.searchParams.get("force") === "1";
+    const result = await checkLatestGithubRelease({ forceRefresh });
+    sendJson(res, 200, result, origin);
+    return true;
+  }
 
   if ((req.method === "GET" || req.method === "HEAD") && pathname === "/api/health") {
     sendJson(

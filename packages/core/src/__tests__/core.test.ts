@@ -9,10 +9,13 @@ import {
   STARTER_SNIPPET_PACKS,
   buildStarterSnippets,
   buildImportedEntities,
+  buildTeamEnvelopeDigest,
   clampRemoteHlc,
   compactVaultSnapshot,
   compareHlc,
+  compareSemver,
   computeOpenSshPubKeyFingerprint,
+  computeTeamKeyFingerprint,
   decryptPayload,
   deriveMasterKey,
   deriveMasterKeyAsync,
@@ -25,6 +28,7 @@ import {
   generateVaultKey,
   getThemeById,
   highlightTerminalLine,
+  isNewerVersion,
   mergeVaultSnapshots,
   parseHlc,
   parseItermColorsXml,
@@ -32,6 +36,8 @@ import {
   parsePuttyReg,
   parseQuickConnect,
   parseSafeJson,
+  parseSemver,
+  pickPlatformReleaseAsset,
   pruneTombstones,
   randomUuid,
   renderSnippet,
@@ -1622,5 +1628,65 @@ Host *
     const tpl = "echo {{host.label}} {{host.ip|sh}} {{host.env}} {{cmd=a|b|sh}} {{note|ps}}";
     const partial = renderSnippetPartial(tpl, { note: "it's\u2019ok" });
     expect(partial).toBe("echo {{host.label}} {{host.ip|sh}} {{host.env}} 'a|b' 'it''s\u2019\u2019ok'");
+  });
+
+  it("Wave C: parses/compares semver, picks platform assets, computes team digest/fingerprint, and merges teamKeypair deterministically", () => {
+    expect(parseSemver("v2.11.0-rc.1+build.4")).toEqual({ major: 2, minor: 11, patch: 0, pre: "rc.1" });
+    expect(parseSemver("not-a-version")).toBeNull();
+    expect(compareSemver("2.10.1", "2.11.0")).toBe(-1);
+    expect(compareSemver("2.11.0", "2.11.0-beta.1")).toBe(1);
+    expect(compareSemver("2.11.0-alpha.2", "2.11.0-alpha.10")).toBe(-1);
+    expect(isNewerVersion("2.10.1", "v2.11.0")).toBe(true);
+    expect(isNewerVersion("2.11.0", "2.10.9")).toBe(false);
+
+    const assets = [
+      { name: "Terminvox_2.11.0_x64-setup.exe" },
+      { name: "Terminvox_2.11.0_x64_en-US.msi" },
+      { name: "Terminvox_2.11.0_aarch64.dmg" },
+      { name: "Terminvox_2.11.0_amd64.AppImage" },
+      { name: "Terminvox_2.11.0_android_universal.apk" },
+    ];
+    expect(pickPlatformReleaseAsset(assets, "win32")?.name).toBe("Terminvox_2.11.0_x64_en-US.msi");
+    expect(pickPlatformReleaseAsset(assets, "darwin")?.name).toBe("Terminvox_2.11.0_aarch64.dmg");
+    expect(pickPlatformReleaseAsset(assets, "linux")?.name).toBe("Terminvox_2.11.0_amd64.AppImage");
+    expect(pickPlatformReleaseAsset(assets, "android")?.name).toBe("Terminvox_2.11.0_android_universal.apk");
+    expect(pickPlatformReleaseAsset(assets, "freebsd")).toBeNull();
+
+    const kpA = generateTeamKeypair();
+    const kpB = generateTeamKeypair();
+    const fpA = computeTeamKeyFingerprint(kpA.ed25519PublicB64);
+    expect(fpA).toMatch(/^ED25519:[0-9A-F]{16}$/);
+    expect(fpA).not.toBe(computeTeamKeyFingerprint(kpB.ed25519PublicB64));
+
+    const vk = generateVaultKey();
+    const blob = encryptPayload(vk, { ok: true }, "team-aad");
+    const d1 = buildTeamEnvelopeDigest("team_0123456789ab", 1, "100:0:a", blob);
+    const d2 = buildTeamEnvelopeDigest("team_0123456789ab", 2, "100:0:a", blob);
+    expect(d1).not.toBe(d2);
+    expect(d1).toBe(buildTeamEnvelopeDigest("team_0123456789ab", 1, "100:0:a", blob));
+
+    const baseSnap: VaultSnapshot = {
+      version: 1,
+      vaults: [{ id: "v1", name: "Main", kind: "personal", role: "owner", updatedAt: 100, hlc: "100:0:a" }],
+      groups: [],
+      hosts: [],
+      identities: [],
+      keys: [],
+      knownHosts: [],
+      tunnels: [],
+      snippets: [],
+      workspaces: [],
+      customThemes: [],
+      defaultThemeId: "dracula",
+    };
+    const snapA: VaultSnapshot = { ...baseSnap, teamKeypair: kpA, teamKeypairHlc: "200:0:a" };
+    const snapB: VaultSnapshot = { ...baseSnap, teamKeypair: kpB, teamKeypairHlc: "300:0:b" };
+    const mergedAB = mergeVaultSnapshots(snapA, snapB, 1000);
+    const mergedBA = mergeVaultSnapshots(snapB, snapA, 1000);
+    expect(mergedAB.teamKeypair).toEqual(kpB);
+    expect(mergedAB.teamKeypairHlc).toBe("300:0:b");
+    expect(mergedBA.teamKeypair).toEqual(kpB);
+    expect(compactVaultSnapshot(mergedAB, 1000).teamKeypair).toEqual(kpB);
+    expect(mergeVaultSnapshots(mergedAB, mergedAB, 1000).teamKeypair).toEqual(kpB);
   });
 });

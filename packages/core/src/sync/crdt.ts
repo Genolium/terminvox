@@ -346,6 +346,28 @@ export function mergeVaultSnapshots(
   if (commandHistoryMeta) {
     out.commandHistoryMeta = commandHistoryMeta;
   }
+  if (local.teamKeypair && remote.teamKeypair) {
+    const rawLocalHlc = local.teamKeypairHlc ?? "0:0:local";
+    const rawRemoteHlc = remote.teamKeypairHlc ?? "0:0:local";
+    const lHlc = nowMs !== undefined ? clampRemoteHlc(rawLocalHlc, nowMs) : rawLocalHlc;
+    const rHlc = nowMs !== undefined ? clampRemoteHlc(rawRemoteHlc, nowMs) : rawRemoteHlc;
+    const cmp = compareHlc(rHlc, lHlc);
+    const pickRemote =
+      cmp > 0 ||
+      (cmp === 0 && remote.teamKeypair.ed25519PublicB64 > local.teamKeypair.ed25519PublicB64);
+    out.teamKeypair = pickRemote ? remote.teamKeypair : local.teamKeypair;
+    out.teamKeypairHlc = pickRemote ? rHlc : lHlc;
+  } else if (local.teamKeypair) {
+    out.teamKeypair = local.teamKeypair;
+    if (local.teamKeypairHlc) {
+      out.teamKeypairHlc = nowMs !== undefined ? clampRemoteHlc(local.teamKeypairHlc, nowMs) : local.teamKeypairHlc;
+    }
+  } else if (remote.teamKeypair) {
+    out.teamKeypair = remote.teamKeypair;
+    if (remote.teamKeypairHlc) {
+      out.teamKeypairHlc = nowMs !== undefined ? clampRemoteHlc(remote.teamKeypairHlc, nowMs) : remote.teamKeypairHlc;
+    }
+  }
   return out;
 }
 
@@ -436,6 +458,12 @@ export function compactVaultSnapshot(
   }
   if (commandHistoryMeta) {
     out.commandHistoryMeta = commandHistoryMeta;
+  }
+  if (snap.teamKeypair) {
+    out.teamKeypair = snap.teamKeypair;
+    if (snap.teamKeypairHlc) {
+      out.teamKeypairHlc = snap.teamKeypairHlc;
+    }
   }
   return out;
 }

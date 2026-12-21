@@ -16,6 +16,7 @@ import { matchesIfNoneMatch, serveStaticRequest } from "../staticServer.js";
 import { SyncStore } from "../syncStore.js";
 import { TunnelManager } from "../tunnelManager.js";
 import { APP_VERSION } from "../version.js";
+import { checkLatestGithubRelease, resetUpdateCheckerCache } from "../updateChecker.js";
 import { normalizeVoxAiEndpoint, parseSafeAiJson, resolveVoxAi } from "../voxAi.js";
 
 describe("voxAi pure helpers", () => {
@@ -457,5 +458,66 @@ describe("Sprint 19 AuthManager and TunnelManager hardening", () => {
     await expect(tm.start({ ...baseRule, targetPort: 0 }, dummyHost)).rejects.toThrow(/целевой порт/);
     await expect(tm.start({ ...baseRule, direction: "invalid" as never }, dummyHost)).rejects.toThrow(/направление/);
     await expect(tm.stop("nonexistent")).resolves.toBeUndefined();
+  });
+});
+
+describe("Wave C GitHub Releases update checker", () => {
+  it("validates GitHub URLs, filters unsafe assets, compares semver, and reports signedAutoUpdateSupported=false", async () => {
+    resetUpdateCheckerCache();
+    const mockNewerFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          tag_name: "v99.0.0",
+          name: "Terminvox 99.0.0",
+          html_url: "https://github.com/Genolium/terminvox/releases/tag/v99.0.0",
+          published_at: "2026-12-21T10:00:00Z",
+          body: "Release notes line 1\r\nLine 2",
+          assets: [
+            {
+              name: "Terminvox_99.0.0_x64.msi",
+              browser_download_url: "https://github.com/Genolium/terminvox/releases/download/v99.0.0/Terminvox_99.0.0_x64.msi",
+              size: 123456,
+            },
+            {
+              name: "evil.exe",
+              browser_download_url: "https://evil.example/evil.exe",
+              size: 100,
+            },
+            {
+              name: "Terminvox_99.0.0.apk",
+              browser_download_url: "https://objects.githubusercontent.com/github-production-release-asset/apk",
+              size: 98765,
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+
+    const newer = await checkLatestGithubRelease({ fetchImpl: mockNewerFetch });
+    expect(newer.currentVersion).toBe(APP_VERSION);
+    expect(newer.latestVersion).toBe("99.0.0");
+    expect(newer.updateAvailable).toBe(true);
+    expect(newer.releaseUrl).toBe("https://github.com/Genolium/terminvox/releases/tag/v99.0.0");
+    expect(newer.assets.map((a) => a.name)).toEqual(["Terminvox_99.0.0_x64.msi", "Terminvox_99.0.0.apk"]);
+    expect(newer.signedAutoUpdateSupported).toBe(false);
+    expect(newer.notesSnippet).toBe("Release notes line 1\nLine 2");
+
+    const mockSameFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          tag_name: `v${APP_VERSION}`,
+          html_url: "javascript:alert(1)",
+          assets: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    const same = await checkLatestGithubRelease({ fetchImpl: mockSameFetch, repoOverride: "Genolium/terminvox" });
+    expect(same.updateAvailable).toBe(false);
+    expect(same.releaseUrl).toBe("https://github.com/Genolium/terminvox/releases/latest");
+    expect(same.signedAutoUpdateSupported).toBe(false);
+
+    await expect(
+      checkLatestGithubRelease({ fetchImpl: mockSameFetch, repoOverride: "bad/repo/extra" })
+    ).rejects.toThrow(/Invalid TERMINVOX_UPDATE_REPO/);
   });
 });

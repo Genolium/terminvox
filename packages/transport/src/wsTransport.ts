@@ -1,4 +1,4 @@
-import { parseSafeJson, type PortForwardRule, type SyncEnvelope } from "@terminvox/core";
+import { parseSafeJson, type PortForwardRule, type SyncEnvelope, type VaultRole, type WrappedTeamVaultKey } from "@terminvox/core";
 import type {
   ActiveTunnelInfo,
   AuditLogEntry,
@@ -16,8 +16,11 @@ import type {
   SshConnectRequest,
   SshSessionInfo,
   StoredVaultPayload,
+  TeamPublicKeys,
+  TeamVaultSummary,
   TerminalServerEvent,
   TerminvoxBackend,
+  UpdateCheckResult,
   VoxPulseFleetItem,
   VoxPulseFleetTarget,
   VoxPulseMetrics,
@@ -1163,6 +1166,62 @@ export class WsBridgeTransport implements TerminvoxBackend {
   syncPull(vaultId: string, sinceRevision: number): Promise<{ envelopes: SyncEnvelope[]; latestRevision: number }> {
     const safeSince = Number.isInteger(sinceRevision) && sinceRevision >= 0 ? sinceRevision : 0;
     return this.request(`/api/sync/${encodeURIComponent(vaultId)}/pull?since=${safeSince}`);
+  }
+
+  teamRegisterPublicKeys(keys: { x25519PublicB64: string; ed25519PublicB64: string }): Promise<{ ok: boolean }> {
+    return this.request("/api/team/keys", "PUT", keys);
+  }
+
+  teamLookupUserByEmail(email: string): Promise<TeamPublicKeys> {
+    return this.request(`/api/team/users/lookup?email=${encodeURIComponent(email.trim().toLowerCase())}`);
+  }
+
+  teamListVaults(): Promise<{ vaults: TeamVaultSummary[] }> {
+    return this.request("/api/team/vaults");
+  }
+
+  teamCreateVault(params: {
+    vaultId?: string;
+    name: string;
+    ownerWrappedKey: WrappedTeamVaultKey;
+    initialEnvelope: SyncEnvelope;
+  }): Promise<{ vault: TeamVaultSummary }> {
+    return this.request("/api/team/vaults", "POST", params);
+  }
+
+  teamInviteMember(
+    vaultId: string,
+    params: { email: string; role: VaultRole; wrappedKey: WrappedTeamVaultKey }
+  ): Promise<{ vault: TeamVaultSummary }> {
+    return this.request(`/api/team/vaults/${encodeURIComponent(vaultId)}/members`, "POST", params);
+  }
+
+  teamRemoveMember(
+    vaultId: string,
+    userId: string,
+    rotation?: {
+      keyVersion: number;
+      wrappedKeysByUserId: Record<string, WrappedTeamVaultKey>;
+      envelope: SyncEnvelope;
+    }
+  ): Promise<{ vault: TeamVaultSummary }> {
+    return this.request(
+      `/api/team/vaults/${encodeURIComponent(vaultId)}/members/${encodeURIComponent(userId)}`,
+      "DELETE",
+      rotation
+    );
+  }
+
+  teamPushEnvelope(vaultId: string, envelope: SyncEnvelope, keyVersion: number): Promise<{ revision: number }> {
+    return this.request(`/api/team/vaults/${encodeURIComponent(vaultId)}/push`, "POST", { envelope, keyVersion });
+  }
+
+  teamDeleteVault(vaultId: string): Promise<{ deleted: boolean }> {
+    return this.request(`/api/team/vaults/${encodeURIComponent(vaultId)}`, "DELETE");
+  }
+
+  checkUpdates(): Promise<UpdateCheckResult> {
+    return this.request("/api/updates/latest", "GET", undefined, 8_000);
   }
 
   createMultiplayerRoom(sessionId: string, mode: "read-only" | "read-write"): Promise<{ roomId: string }> {

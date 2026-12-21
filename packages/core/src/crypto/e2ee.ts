@@ -403,6 +403,28 @@ export function verifyEnvelopeDigest(
   }
 }
 
+export function buildTeamEnvelopeDigest(
+  vaultId: string,
+  keyVersion: number,
+  hlc: string,
+  blob: EncryptedBlob
+): string {
+  return `team-env-v1:${vaultId}:kv${keyVersion}:${hlc}:${blob.nonceB64}:${blob.ciphertextB64}`;
+}
+
+export function computeTeamKeyFingerprint(ed25519PublicB64: string): string {
+  try {
+    if (typeof ed25519PublicB64 !== "string" || !ed25519PublicB64.trim()) return "invalid";
+    const pub = fromBase64(ed25519PublicB64);
+    if (pub.length !== 32) return "invalid";
+    const digest = sha256(pub);
+    const hex = Array.from(digest.subarray(0, 8), (b) => b.toString(16).padStart(2, "0")).join("");
+    return `ED25519:${hex.toUpperCase()}`;
+  } catch {
+    return "invalid";
+  }
+}
+
 /**
  * Computes the standard OpenSSH SHA256 fingerprint synchronously using pure-JS @noble/hashes/sha256.
  * Works identically across HTTP, HTTPS, Node, and native Tauri runtimes.

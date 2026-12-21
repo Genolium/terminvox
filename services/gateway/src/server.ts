@@ -26,18 +26,21 @@ import { isLoopbackOrMetadata } from "./netSecurity.js";
 import { handleAuthRoutes } from "./routes/authRoutes.js";
 import { handleSessionsTunnelsRoutes } from "./routes/sessionsTunnelsRoutes.js";
 import { handleSftpRoutes } from "./routes/sftpRoutes.js";
+import { handleTeamRoutes } from "./routes/teamRoutes.js";
 import { handleVaultMiscRoutes } from "./routes/vaultMiscRoutes.js";
 import { SftpManager, TransferCancelledError } from "./sftpManager.js";
 import { SshHostKeyError, SshManager } from "./sshManager.js";
 import { resolveDefaultStaticDir, serveStaticRequest } from "./staticServer.js";
 import { SyncStore } from "./syncStore.js";
+import { TeamStore } from "./teamStore.js";
 import { TunnelManager } from "./tunnelManager.js";
 import { attachWsHandlers } from "./wsDispatcher.js";
 
 export async function createGatewayServer(dataDir?: string) {
   const syncStore = new SyncStore(dataDir);
+  const teamStore = new TeamStore(dataDir);
   const authManager = new AuthManager(dataDir);
-  await Promise.all([syncStore.init(), authManager.init()]);
+  await Promise.all([syncStore.init(), teamStore.init(), authManager.init()]);
 
   const staticDir = resolveDefaultStaticDir();
   const disableHostLocal = process.env.TERMINVOX_DISABLE_HOST_LOCAL === "1";
@@ -261,6 +264,7 @@ export async function createGatewayServer(dataDir?: string) {
 
   const ctx: GatewayContext = {
     syncStore,
+    teamStore,
     authManager,
     sshManager,
     localManager,
@@ -365,6 +369,7 @@ export async function createGatewayServer(dataDir?: string) {
 
       if (await handleSessionsTunnelsRoutes(rc, ctx)) return;
       if (await handleSftpRoutes(rc, ctx)) return;
+      if (await handleTeamRoutes(rc, ctx)) return;
       if (await handleVaultMiscRoutes(rc, ctx)) return;
 
       sendJson(res, 404, { error: "Not found" }, origin);

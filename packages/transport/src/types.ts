@@ -5,6 +5,8 @@ import type {
   ProxyConfig,
   SshKeyAlgorithm,
   SyncEnvelope,
+  VaultRole,
+  WrappedTeamVaultKey,
 } from "@terminvox/core";
 
 export interface SshJumpHostConfig {
@@ -234,6 +236,60 @@ export interface GatewayMetrics {
   nodeVersion: string;
 }
 
+export interface TeamPublicKeys {
+  userId: string;
+  email: string;
+  displayName: string;
+  x25519PublicB64: string;
+  ed25519PublicB64: string;
+  updatedAt: number;
+}
+
+export interface TeamVaultMemberInfo {
+  userId: string;
+  email: string;
+  displayName: string;
+  role: VaultRole;
+  x25519PublicB64: string;
+  ed25519PublicB64: string;
+  addedAt: number;
+  addedByUserId: string;
+}
+
+export interface TeamVaultSummary {
+  id: string;
+  name: string;
+  createdByUserId: string;
+  createdAt: number;
+  updatedAt: number;
+  keyVersion: number;
+  revision: number;
+  myRole: VaultRole;
+  myWrappedKey: WrappedTeamVaultKey;
+  members: TeamVaultMemberInfo[];
+  latestEnvelope: SyncEnvelope | null;
+}
+
+export interface ReleaseAssetInfo {
+  name: string;
+  downloadUrl: string;
+  size: number;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseUrl: string;
+  releaseName: string;
+  publishedAt: string;
+  notesSnippet: string;
+  assets: ReleaseAssetInfo[];
+  checkedAt: number;
+  source: "gateway" | "github-direct";
+  signedAutoUpdateSupported: false;
+}
+
 export interface TerminvoxBackend {
   getBaseUrl(): string;
   setBaseUrl(url: string): void;
@@ -352,6 +408,31 @@ export interface TerminvoxBackend {
 
   syncPush(vaultId: string, envelope: SyncEnvelope): Promise<{ revision: number }>;
   syncPull(vaultId: string, sinceRevision: number): Promise<{ envelopes: SyncEnvelope[]; latestRevision: number }>;
+  teamRegisterPublicKeys(keys: { x25519PublicB64: string; ed25519PublicB64: string }): Promise<{ ok: boolean }>;
+  teamLookupUserByEmail(email: string): Promise<TeamPublicKeys>;
+  teamListVaults(): Promise<{ vaults: TeamVaultSummary[] }>;
+  teamCreateVault(params: {
+    vaultId?: string;
+    name: string;
+    ownerWrappedKey: WrappedTeamVaultKey;
+    initialEnvelope: SyncEnvelope;
+  }): Promise<{ vault: TeamVaultSummary }>;
+  teamInviteMember(
+    vaultId: string,
+    params: { email: string; role: VaultRole; wrappedKey: WrappedTeamVaultKey }
+  ): Promise<{ vault: TeamVaultSummary }>;
+  teamRemoveMember(
+    vaultId: string,
+    userId: string,
+    rotation?: {
+      keyVersion: number;
+      wrappedKeysByUserId: Record<string, WrappedTeamVaultKey>;
+      envelope: SyncEnvelope;
+    }
+  ): Promise<{ vault: TeamVaultSummary }>;
+  teamPushEnvelope(vaultId: string, envelope: SyncEnvelope, keyVersion: number): Promise<{ revision: number }>;
+  teamDeleteVault(vaultId: string): Promise<{ deleted: boolean }>;
+  checkUpdates(): Promise<UpdateCheckResult>;
   createMultiplayerRoom(sessionId: string, mode: "read-only" | "read-write"): Promise<{ roomId: string }>;
   joinMultiplayerRoom(roomId: string): void;
   leaveMultiplayerRoom(roomId: string): void;

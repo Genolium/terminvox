@@ -6,7 +6,17 @@ import os from "node:os";
 import path from "node:path";
 import ssh2Pkg from "ssh2";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { encryptPayload, generateVaultKey } from "@terminvox/core";
+import {
+  buildTeamEnvelopeDigest,
+  decryptPayload,
+  encryptPayload,
+  generateTeamKeypair,
+  generateVaultKey,
+  signEnvelopeDigest,
+  TeamVaultContentSchema,
+  unwrapVaultKeyForMember,
+  wrapVaultKeyForMember,
+} from "@terminvox/core";
 import { WsBridgeTransport } from "@terminvox/transport";
 import { generateOpenSshKeypair } from "../keygen.js";
 import { createCrLfNormalizer } from "../localShellManager.js";
@@ -1983,6 +1993,193 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
           virtualDirs.delete(d);
         }
       }
+    }
+  });
+
+  it("Wave C: enforces Team Vaults E2EE (X25519 wrap, Ed25519 signature check, RBAC, stale keyVersion 409, and key rotation on removal)", async () => {
+    const isoDir = await fs.mkdtemp(path.join(os.tmpdir(), "tvx-wc-team-"));
+    const prevReqAuth = process.env.TERMINVOX_REQUIRE_AUTH;
+    process.env.TERMINVOX_REQUIRE_AUTH = "1";
+    const gw = await createGatewayServer(isoDir);
+    await new Promise<void>((resolve) => gw.server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(gw.server.address() as net.AddressInfo).port}`;
+
+    const aliceTr = new WsBridgeTransport(url);
+    const bobTr = new WsBridgeTransport(url);
+    const charlieTr = new WsBridgeTransport(url);
+
+    try {
+      const regAlice = await aliceTr.authRegister({ email: "alice-team@example.com", password: "StrongPassword123!" });
+      const regBob = await bobTr.authRegister({ email: "bob-team@example.com", password: "StrongPassword123!" });
+      const regCharlie = await charlieTr.authRegister({ email: "charlie-team@example.com", password: "StrongPassword123!" });
+
+      const aliceKp = generateTeamKeypair();
+      const bobKp = generateTeamKeypair();
+      const charlieKp = generateTeamKeypair();
+
+      await aliceTr.teamRegisterPublicKeys({
+        x25519PublicB64: aliceKp.x25519PublicB64,
+        ed25519PublicB64: aliceKp.ed25519PublicB64,
+      });
+      await bobTr.teamRegisterPublicKeys({
+        x25519PublicB64: bobKp.x25519PublicB64,
+        ed25519PublicB64: bobKp.ed25519PublicB64,
+      });
+      await charlieTr.teamRegisterPublicKeys({
+        x25519PublicB64: charlieKp.x25519PublicB64,
+        ed25519PublicB64: charlieKp.ed25519PublicB64,
+      });
+
+      const vaultId = "team_0123456789abcdef";
+      const keyV1 = generateVaultKey();
+      const seal = (
+        key: Uint8Array,
+        keyVersion: number,
+        kp: typeof aliceKp,
+        hosts: Array<Record<string, unknown>>,
+        hlc: string
+      ) => {
+        const content = {
+          version: 1 as const,
+          hosts,
+          groups: [],
+          snippets: [],
+          tunnels: [],
+          updatedAt: Date.now(),
+        };
+        const blob = encryptPayload(key, content, `team-vault:${vaultId}:kv${keyVersion}`);
+        const digest = buildTeamEnvelopeDigest(vaultId, keyVersion, hlc, blob);
+        const signatureB64 = signEnvelopeDigest(kp.ed25519PrivateB64, digest);
+        return {
+          vaultId,
+          recordId: `kv${keyVersion}`,
+          revision: 0,
+          hlc,
+          senderPubB64: kp.ed25519PublicB64,
+          signatureB64,
+          blob,
+        };
+      };
+
+      const initEnv = seal(keyV1, 1, aliceKp, [], "100:0:alice");
+      const created = await aliceTr.teamCreateVault({
+        vaultId,
+        name: "Core Infra",
+        ownerWrappedKey: wrapVaultKeyForMember(keyV1, aliceKp.x25519PublicB64, vaultId),
+        initialEnvelope: initEnv,
+      });
+      expect(created.vault.id).toBe(vaultId);
+      expect(created.vault.keyVersion).toBe(1);
+
+      // Invite Bob (editor) and Charlie (connect-only)
+      const bobKeys = await aliceTr.teamLookupUserByEmail("bob-team@example.com");
+      const charlieKeys = await aliceTr.teamLookupUserByEmail("charlie-team@example.com");
+      await aliceTr.teamInviteMember(vaultId, {
+        email: bobKeys.email,
+        role: "editor",
+        wrappedKey: wrapVaultKeyForMember(keyV1, bobKeys.x25519PublicB64, vaultId),
+      });
+      await aliceTr.teamInviteMember(vaultId, {
+        email: charlieKeys.email,
+        role: "connect-only",
+        wrappedKey: wrapVaultKeyForMember(keyV1, charlieKeys.x25519PublicB64, vaultId),
+      });
+
+      const sharedHost = {
+        id: "thost_aabbccdd",
+        vaultId,
+        groupId: null,
+        label: "eu-prod-1",
+        address: "198.51.100.42",
+        port: 22,
+        username: "deploy",
+        protocol: "ssh",
+        environment: "prod",
+        tags: [],
+        notes: "",
+        legacyKex: false,
+        agentForwarding: false,
+        keepAliveSec: 15,
+        updatedAt: 200,
+        hlc: "200:0:bob",
+      };
+
+      // 1. Tampered signature -> 400
+      const validBobEnv = seal(keyV1, 1, bobKp, [sharedHost], "200:0:bob");
+      const tamperedRes = await fetch(`${url}/api/team/vaults/${vaultId}/push`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${regBob.token}` },
+        body: JSON.stringify({
+          keyVersion: 1,
+          envelope: { ...validBobEnv, signatureB64: signEnvelopeDigest(bobKp.ed25519PrivateB64, "bad-digest") },
+        }),
+      });
+      expect(tamperedRes.status).toBe(400);
+
+      // 2. Charlie (connect-only) push -> 403
+      const charlieEnv = seal(keyV1, 1, charlieKp, [sharedHost], "201:0:charlie");
+      const charliePushRes = await fetch(`${url}/api/team/vaults/${vaultId}/push`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${regCharlie.token}` },
+        body: JSON.stringify({ keyVersion: 1, envelope: charlieEnv }),
+      });
+      expect(charliePushRes.status).toBe(403);
+
+      // 3. Stale keyVersion -> 409
+      const staleRes = await fetch(`${url}/api/team/vaults/${vaultId}/push`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${regBob.token}` },
+        body: JSON.stringify({ keyVersion: 99, envelope: validBobEnv }),
+      });
+      expect(staleRes.status).toBe(409);
+
+      // 4. Bob (editor) pushes valid signed envelope
+      const bobPush = await bobTr.teamPushEnvelope(vaultId, validBobEnv, 1);
+      expect(bobPush.revision).toBeGreaterThanOrEqual(2);
+
+      // 5. Alice removes Bob with kv2 key rotation
+      const keyV2 = generateVaultKey();
+      const envV2 = seal(keyV2, 2, aliceKp, [sharedHost], "300:0:alice");
+      const removed = await aliceTr.teamRemoveMember(vaultId, regBob.user.id, {
+        keyVersion: 2,
+        wrappedKeysByUserId: {
+          [regAlice.user.id]: wrapVaultKeyForMember(keyV2, aliceKp.x25519PublicB64, vaultId),
+          [regCharlie.user.id]: wrapVaultKeyForMember(keyV2, charlieKp.x25519PublicB64, vaultId),
+        },
+        envelope: envV2,
+      });
+      expect(removed.vault?.keyVersion).toBe(2);
+      expect(removed.vault?.members.some((m) => m.userId === regBob.user.id)).toBe(false);
+
+      // 6. Bob no longer sees vault and old kv1 key cannot decrypt kv2 blob
+      const bobList = await bobTr.teamListVaults();
+      expect(bobList.vaults).toHaveLength(0);
+      expect(() =>
+        decryptPayload(keyV1, envV2.blob, `team-vault:${vaultId}:kv2`, TeamVaultContentSchema)
+      ).toThrow();
+
+      // 7. Charlie unwraps kv2 and decrypts shared host
+      const charlieList = await charlieTr.teamListVaults();
+      expect(charlieList.vaults).toHaveLength(1);
+      const cv = charlieList.vaults[0];
+      expect(cv.keyVersion).toBe(2);
+      const charlieKeyV2 = unwrapVaultKeyForMember(cv.myWrappedKey, charlieKp.x25519PrivateB64, vaultId);
+      const decoded = decryptPayload(charlieKeyV2, cv.latestEnvelope!.blob, `team-vault:${vaultId}:kv2`, TeamVaultContentSchema);
+      expect(decoded.hosts[0]?.label).toBe("eu-prod-1");
+
+      // 8. Owner deletes vault
+      await aliceTr.teamDeleteVault(vaultId);
+      expect((await aliceTr.teamListVaults()).vaults).toHaveLength(0);
+      expect((await charlieTr.teamListVaults()).vaults).toHaveLength(0);
+    } finally {
+      aliceTr.dispose();
+      bobTr.dispose();
+      charlieTr.dispose();
+      gw.server.closeAllConnections?.();
+      await gw.closeAll();
+      await fs.rm(isoDir, { recursive: true, force: true });
+      if (prevReqAuth === undefined) delete process.env.TERMINVOX_REQUIRE_AUTH;
+      else process.env.TERMINVOX_REQUIRE_AUTH = prevReqAuth;
     }
   });
 });

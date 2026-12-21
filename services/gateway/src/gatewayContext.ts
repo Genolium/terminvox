@@ -9,6 +9,7 @@ import type { LocalShellManager } from "./localShellManager.js";
 import type { SftpManager } from "./sftpManager.js";
 import type { SshManager } from "./sshManager.js";
 import type { SyncStore } from "./syncStore.js";
+import type { TeamStore } from "./teamStore.js";
 import type { TunnelManager } from "./tunnelManager.js";
 
 export const MAX_WS_BUFFERED_BYTES = 8 * 1024 * 1024;
@@ -184,6 +185,7 @@ export interface RequestContext {
 
 export interface GatewayContext {
   syncStore: SyncStore;
+  teamStore: TeamStore;
   authManager: AuthManager;
   sshManager: SshManager;
   localManager: LocalShellManager;
