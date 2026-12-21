@@ -81,6 +81,7 @@ export function SnippetsMultiExecView() {
   const [starterLibraryOpen, setStarterLibraryOpen] = useState(false);
   const [starterMessage, setStarterMessage] = useState<string | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const snippetNameWrapRef = useRef<HTMLDivElement | null>(null);
 
   const installStarterPacks = async (packIds: string[]) => {
     setMultiError(null);
@@ -388,7 +389,7 @@ export function SnippetsMultiExecView() {
                 placeholder="Папка (Custom)"
               />
             </div>
-            <div style={{ flex: "1.4 1 150px", minWidth: 0 }}>
+            <div ref={snippetNameWrapRef} style={{ flex: "1.4 1 150px", minWidth: 0 }}>
               <Input
                 aria-label="Название сниппета"
                 size="sm"
@@ -703,6 +704,26 @@ export function SnippetsMultiExecView() {
           >
             Выполнить ({activeSelectedIds.length})
           </Button>
+          {multiCmd.trim().length > 0 && (
+            <Button
+              size="sm"
+              onClick={() => {
+                const trimmed = multiCmd.trim();
+                setEditingSnippetId(null);
+                setNewScript(trimmed);
+                if (!newName.trim()) {
+                  setNewName(trimmed.slice(0, 40));
+                }
+                window.requestAnimationFrame(() => {
+                  const input = snippetNameWrapRef.current?.querySelector("input");
+                  input?.focus();
+                  input?.select();
+                });
+              }}
+            >
+              В сниппеты
+            </Button>
+          )}
           {multiResults.length > 0 && (
             <>
               {multiResults.length >= 2 && (

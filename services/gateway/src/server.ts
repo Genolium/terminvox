@@ -1,13 +1,10 @@
 import crypto from "node:crypto";
-import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { promisify } from "node:util";
-import zlib from "node:zlib";
+import { pathToFileURL } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
 import { EncryptedBlobSchema, parseSafeJson, SyncEnvelopeSchema, type SyncEnvelope } from "@terminvox/core";
 import type {
@@ -25,22 +22,11 @@ import { LocalShellManager } from "./localShellManager.js";
 import { isLoopbackOrMetadata } from "./netSecurity.js";
 import { SftpManager } from "./sftpManager.js";
 import { isValidOpenSshPublicKey, SshHostKeyError, SshManager } from "./sshManager.js";
+import { resolveDefaultStaticDir, serveStaticRequest } from "./staticServer.js";
 import { SyncStore } from "./syncStore.js";
 import { TunnelManager } from "./tunnelManager.js";
 import { APP_VERSION } from "./version.js";
 import { resolveVoxAi } from "./voxAi.js";
-
-const MIME_TYPES: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".webmanifest": "application/manifest+json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".ico": "image/x-icon",
-  ".woff2": "font/woff2",
-};
 
 const MAX_WS_BUFFERED_BYTES = 8 * 1024 * 1024;
 const MAX_WS_CLIENTS = 256;
@@ -197,13 +183,6 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown, or
     return;
   }
   res.end(JSON.stringify(payload));
-}
-
-function resolveDefaultStaticDir(): string | null {
-  const explicit = process.env.TERMINVOX_STATIC_DIR;
-  if (explicit && fsSync.existsSync(explicit)) return path.resolve(explicit);
-  const candidate = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../apps/desktop/dist");
-  return fsSync.existsSync(candidate) ? candidate : null;
 }
 
 export async function createGatewayServer(dataDir?: string) {
@@ -487,95 +466,13 @@ export async function createGatewayServer(dataDir?: string) {
 
       // Static Web / PWA asset hosting on non-API routes
       if ((req.method === "GET" || req.method === "HEAD") && !pathname.startsWith("/api/") && pathname !== "/ws") {
-        if (!staticDir) {
-          sendJson(res, 404, { error: "Not found" }, origin);
-          return;
-        }
-        let decodedPathname: string;
-        try {
-          decodedPathname = decodeURIComponent(pathname);
-        } catch {
-          sendJson(res, 400, { error: "Malformed URL path" }, origin);
-          return;
-        }
-        const relPath = decodedPathname === "/" ? "index.html" : decodedPathname.replace(/^\/+/, "");
-        const resolved = path.resolve(staticDir, relPath);
-        const safeBase = staticDir.endsWith(path.sep) ? staticDir : staticDir + path.sep;
-        if (resolved !== staticDir && !resolved.startsWith(safeBase)) {
-          sendJson(res, 403, { error: "Forbidden path" }, origin);
-          return;
-        }
-        let targetFile = resolved;
-        let isHtml = targetFile.endsWith(".html");
-        let targetStat: Awaited<ReturnType<typeof fs.stat>> | null = null;
-        try {
-          const st = await fs.stat(targetFile);
-          if (st.isFile()) {
-            const [realBase, realTarget] = await Promise.all([fs.realpath(staticDir), fs.realpath(targetFile)]);
-            const safeRealBase = realBase.endsWith(path.sep) ? realBase : realBase + path.sep;
-            if (realTarget !== realBase && !realTarget.startsWith(safeRealBase)) {
-              sendJson(res, 403, { error: "Forbidden path" }, origin);
-              return;
-            }
-            targetFile = realTarget;
-            targetStat = st;
-          }
-        } catch {
-          // Fallback to SPA index.html
-        }
-        if (!targetStat) {
-          targetFile = path.join(staticDir, "index.html");
-          isHtml = true;
-        }
-        try {
-          const st = targetStat ?? (await fs.stat(targetFile));
-          const ext = path.extname(targetFile).toLowerCase();
-          const etag = `W/"${st.size}-${Math.trunc(st.mtimeMs)}"`;
-          const headers: Record<string, string> = {
-            "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
-            "Content-Length": String(st.size),
-            ETag: etag,
-            "Cache-Control": targetFile.includes(`${path.sep}assets${path.sep}`)
-              ? "public, max-age=31536000, immutable"
-              : "no-cache",
-            ...securityHeaders(req, origin, reqHost, false),
-          };
-          if (isHtml) {
-            headers["Content-Security-Policy"] =
-              "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' http: https: ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
-          } else if (ext === ".svg") {
-            headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'";
-          }
-          if (req.headers["if-none-match"] === etag) {
-            res.writeHead(304, headers);
-            res.end();
-            return;
-          }
-          if (req.method === "HEAD") {
-            res.writeHead(200, headers);
-            res.end();
-            return;
-          }
-          const data = await fs.readFile(targetFile);
-          const acceptEncoding = typeof req.headers["accept-encoding"] === "string" ? req.headers["accept-encoding"] : "";
-          const compressible =
-            st.size > 1024 && (ext === ".html" || ext === ".js" || ext === ".css" || ext === ".svg" || ext === ".json" || ext === ".webmanifest");
-          if (compressible && /\bgzip\b/i.test(acceptEncoding)) {
-            const gz = await gzipAsync(data);
-            headers["Content-Encoding"] = "gzip";
-            headers["Vary"] = headers["Vary"] ? `${headers["Vary"]}, Accept-Encoding` : "Accept-Encoding";
-            headers["Content-Length"] = String(gz.length);
-            res.writeHead(200, headers);
-            res.end(gz);
-            return;
-          }
-          res.writeHead(200, headers);
-          res.end(data);
-          return;
-        } catch {
-          sendJson(res, 404, { error: "Static file not found" }, origin);
-          return;
-        }
+        await serveStaticRequest(req, res, {
+          staticDir,
+          pathname,
+          baseHeaders: securityHeaders(req, origin, reqHost, false),
+          onJsonError: (status, message) => sendJson(res, status, { error: message }, origin),
+        });
+        return;
       }
 
       if ((req.method === "GET" || req.method === "HEAD") && pathname === "/api/health") {
@@ -1489,8 +1386,6 @@ export async function createGatewayServer(dataDir?: string) {
     },
   };
 }
-
-const gzipAsync = promisify(zlib.gzip);
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {

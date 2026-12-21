@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Glass, SearchField, Switch } from "glisse";
 import {
   buildImportedEntities,
+  exportHostsToOpenSshConfig,
   extractSnippetParams,
   parseOpenSshConfig,
   parseQuickConnect,
@@ -11,7 +12,9 @@ import {
 } from "@terminvox/core";
 import { isTauriEnvironment } from "@terminvox/transport";
 import { useIsMobile } from "../hooks/useIsMobile";
-import { backend, getActiveTabSessionId, useTerminvoxStore } from "../store/useTerminvoxStore";
+import { backend, formatLocalDateStamp, getActiveTabSessionId, useTerminvoxStore } from "../store/useTerminvoxStore";
+import { downloadTextFile } from "../utils/downloadBlob";
+import { exportHostsToCsv } from "../utils/textHelpers";
 
 function fuzzyMatch(text: string, query: string): { score: number; indices: number[] } | null {
   const qChars = Array.from(query.trim().toLowerCase());
@@ -134,6 +137,7 @@ function CommandPaletteDialog() {
   const groupsMap = useMemo(() => new Map(snapshot.groups.map((g) => [g.id, g])), [snapshot.groups]);
   const idsMap = useMemo(() => new Map(snapshot.identities.map((i) => [i.id, i])), [snapshot.identities]);
   const keysMap = useMemo(() => new Map(snapshot.keys.map((k) => [k.id, k])), [snapshot.keys]);
+  const activeHosts = useMemo(() => snapshot.hosts.filter((h) => !h.deleted), [snapshot.hosts]);
 
   const trimmedQuery = query.trim();
   const mode: "all" | "commands" | "tags" | "tunnels" = trimmedQuery.startsWith(">")
@@ -283,6 +287,77 @@ function CommandPaletteDialog() {
           setSection("sftp");
         },
       },
+      {
+        id: "action:snippets",
+        label: "Сниппеты и MultiExec",
+        hint: "Сниппеты",
+        run: () => {
+          setPaletteOpen(false);
+          setSection("snippets");
+        },
+      },
+      {
+        id: "action:tunnels",
+        label: "Туннели и проброс портов",
+        hint: "Туннели",
+        run: () => {
+          setPaletteOpen(false);
+          setSection("tunnels");
+        },
+      },
+      {
+        id: "action:keys",
+        label: "SSH-ключи и хранилище",
+        hint: "Ключи",
+        run: () => {
+          setPaletteOpen(false);
+          setSection("keychain");
+        },
+      },
+      ...(activeHosts.length > 0
+        ? [
+            {
+              id: "action:export-csv",
+              label: "Экспорт хостов в CSV",
+              hint: "Хосты",
+              run: () => {
+                const csv = exportHostsToCsv(activeHosts, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
+                downloadTextFile(`terminvox-hosts-${formatLocalDateStamp()}.csv`, csv, "text/csv;charset=utf-8");
+                setPaletteOpen(false);
+              },
+            },
+            {
+              id: "action:export-ssh-config",
+              label: "Экспорт хостов в OpenSSH config",
+              hint: "Хосты",
+              run: () => {
+                const configText = exportHostsToOpenSshConfig(activeHosts, groupsMap, idsMap);
+                if (configText.trim()) {
+                  downloadTextFile("terminvox-ssh-config", configText);
+                }
+                setPaletteOpen(false);
+              },
+            },
+          ]
+        : []),
+      {
+        id: "action:gateway-metrics",
+        label: "Статус и метрики шлюза",
+        hint: "Настройки",
+        run: () => {
+          setPaletteOpen(false);
+          openSettings("account");
+        },
+      },
+      {
+        id: "action:syntax-toggle",
+        label: "Переключить подсветку синтаксиса терминала",
+        hint: terminalSyntaxHighlight ? "Вкл" : "Выкл",
+        run: () => {
+          setTerminalSyntaxHighlight(!terminalSyntaxHighlight);
+          setPaletteOpen(false);
+        },
+      },
       ...(masterKey
         ? [
             {
@@ -352,8 +427,12 @@ function CommandPaletteDialog() {
     if (!q) return mode === "commands" ? all : [];
     return all.filter((a) => Boolean(fuzzyMatch(a.label, q) || fuzzyMatch(a.hint, q)));
   }, [
+    activeHosts,
     authUser,
     effectiveQuery,
+    groupsMap,
+    idsMap,
+    keysMap,
     localShellAvailable,
     lockVault,
     masterKey,
@@ -364,7 +443,10 @@ function CommandPaletteDialog() {
     setPaletteOpen,
     setSection,
     setShortcutsOpen,
+    setTerminalSyntaxHighlight,
+    snapshot.defaultThemeId,
     syncNow,
+    terminalSyntaxHighlight,
     toggleBroadcast,
   ]);
 
@@ -466,6 +548,11 @@ function CommandPaletteDialog() {
   const clampedIdx = selectableActions.length > 0 ? Math.min(selectedIdx, selectableActions.length - 1) : 0;
   const activeActionId = selectableActions[clampedIdx]?.id;
   const activeDomId = selectableActions[clampedIdx]?.domId;
+
+  useEffect(() => {
+    if (!activeDomId) return;
+    document.getElementById(activeDomId)?.scrollIntoView({ block: "nearest" });
+  }, [activeDomId]);
 
   const handleImportLocalConfig = async () => {
     setPaletteError(null);

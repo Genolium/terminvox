@@ -1,9 +1,13 @@
 import fs from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { HttpError } from "../httpUtils.js";
 import { assertAllowedSshTarget, probeSingleHost, stripClientConnectAddress } from "../hostProbe.js";
+import { matchesIfNoneMatch, serveStaticRequest } from "../staticServer.js";
 import { SyncStore } from "../syncStore.js";
 import { APP_VERSION } from "../version.js";
 import { normalizeVoxAiEndpoint, parseSafeAiJson, resolveVoxAi } from "../voxAi.js";
@@ -156,5 +160,141 @@ describe("SyncStore concurrency serialization and APP_VERSION", () => {
     const pkgRaw = await fs.readFile(path.resolve(process.cwd(), "../../package.json"), "utf8");
     const pkg = JSON.parse(pkgRaw) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
+  });
+});
+
+function httpRequest(
+  port: number,
+  reqPath: string,
+  opts?: { method?: string; headers?: Record<string, string> }
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: reqPath,
+        method: opts?.method ?? "GET",
+        headers: opts?.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) });
+        });
+      }
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+describe("staticServer SPA hosting", () => {
+  it("matches exact, comma-separated, and wildcard If-None-Match headers", () => {
+    const tag = 'W/"123-456"';
+    expect(matchesIfNoneMatch(tag, tag)).toBe(true);
+    expect(matchesIfNoneMatch(`"other", ${tag}, "last"`, tag)).toBe(true);
+    expect(matchesIfNoneMatch("*", tag)).toBe(true);
+    expect(matchesIfNoneMatch('"nope"', tag)).toBe(false);
+    expect(matchesIfNoneMatch(undefined, tag)).toBe(false);
+  });
+
+  it("serves SPA fallback, immutable gzipped assets with Vary, 304 ETag, HEAD, and blocks traversal/malformed paths", async () => {
+    const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "tvx-static-"));
+    const distDir = path.join(rootDir, "dist");
+    const assetsDir = path.join(distDir, "assets");
+    await fs.mkdir(assetsDir, { recursive: true });
+    const indexHtml = "<!doctype html><html><body>Terminvox SPA</body></html>";
+    const bundleJs = `console.log("${"x".repeat(1600)}");`;
+    await fs.writeFile(path.join(distDir, "index.html"), indexHtml, "utf8");
+    await fs.writeFile(path.join(assetsDir, "bundle.js"), bundleJs, "utf8");
+    await fs.writeFile(path.join(rootDir, "outside.txt"), "secret-outside", "utf8");
+
+    let symlinkCreated = false;
+    try {
+      await fs.symlink(path.join(rootDir, "outside.txt"), path.join(distDir, "escape.txt"));
+      symlinkCreated = true;
+    } catch {
+      // Windows without Developer Mode / admin privileges rejects fs.symlink with EPERM
+    }
+
+    const server = http.createServer(async (req, res) => {
+      const url = new URL(req.url || "/", "http://127.0.0.1");
+      await serveStaticRequest(req, res, {
+        staticDir: distDir,
+        pathname: url.pathname,
+        baseHeaders: { Vary: "Origin", "X-Content-Type-Options": "nosniff" },
+        onJsonError: (status, message) => {
+          res.writeHead(status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: message }));
+        },
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+
+    try {
+      const port = (server.address() as AddressInfo).port;
+
+      const rootRes = await httpRequest(port, "/");
+      expect(rootRes.status).toBe(200);
+      expect(rootRes.body.toString("utf8")).toBe(indexHtml);
+      expect(rootRes.headers["cache-control"]).toBe("no-cache");
+      expect(rootRes.headers["content-security-policy"]).toContain("default-src 'self'");
+
+      const spaRes = await httpRequest(port, "/hosts/42");
+      expect(spaRes.status).toBe(200);
+      expect(spaRes.body.toString("utf8")).toBe(indexHtml);
+      expect(spaRes.headers["content-security-policy"]).toContain("frame-ancestors 'none'");
+
+      const gzRes = await httpRequest(port, "/assets/bundle.js", {
+        headers: { "Accept-Encoding": "gzip, deflate" },
+      });
+      expect(gzRes.status).toBe(200);
+      expect(gzRes.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
+      expect(gzRes.headers["content-encoding"]).toBe("gzip");
+      expect(String(gzRes.headers.vary)).toContain("Origin");
+      expect(String(gzRes.headers.vary)).toContain("Accept-Encoding");
+      expect(zlib.gunzipSync(gzRes.body).toString("utf8")).toBe(bundleJs);
+
+      const etag = String(gzRes.headers.etag);
+      const notModExact = await httpRequest(port, "/assets/bundle.js", {
+        headers: { "If-None-Match": etag },
+      });
+      expect(notModExact.status).toBe(304);
+      expect(notModExact.body.length).toBe(0);
+      expect(notModExact.headers["content-length"]).toBeUndefined();
+      expect(String(notModExact.headers.vary)).toContain("Accept-Encoding");
+
+      const notModList = await httpRequest(port, "/assets/bundle.js", {
+        headers: { "If-None-Match": `"stale", ${etag}` },
+      });
+      expect(notModList.status).toBe(304);
+      expect(notModList.body.length).toBe(0);
+
+      const headRes = await httpRequest(port, "/assets/bundle.js", { method: "HEAD" });
+      expect(headRes.status).toBe(200);
+      expect(Number(headRes.headers["content-length"])).toBe(Buffer.byteLength(bundleJs, "utf8"));
+      expect(headRes.body.length).toBe(0);
+      expect(String(headRes.headers.vary)).toContain("Accept-Encoding");
+
+      const traversalRes = await httpRequest(port, "/%2e%2e%2foutside.txt");
+      expect(traversalRes.status).toBe(403);
+
+      const dotdotSlashRes = await httpRequest(port, "/..%2foutside.txt");
+      expect(dotdotSlashRes.status).toBe(403);
+
+      const badUrlRes = await httpRequest(port, "/%E0%A4%A");
+      expect(badUrlRes.status).toBe(400);
+
+      if (symlinkCreated) {
+        const symRes = await httpRequest(port, "/escape.txt");
+        expect(symRes.status).toBe(403);
+      }
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await fs.rm(rootDir, { recursive: true, force: true });
+    }
   });
 });

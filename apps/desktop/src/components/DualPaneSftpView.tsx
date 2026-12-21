@@ -480,6 +480,9 @@ export function DualPaneSftpView() {
     rightEntries,
     selectedLeft,
     selectedRight,
+    loadPane,
+    openRemoteEditor,
+    openPreview,
   });
   kbdStateRef.current = {
     activeSide,
@@ -491,6 +494,9 @@ export function DualPaneSftpView() {
     rightEntries,
     selectedLeft,
     selectedRight,
+    loadPane,
+    openRemoteEditor,
+    openPreview,
   };
 
   useEffect(() => {
@@ -529,7 +535,21 @@ export function DualPaneSftpView() {
 
       if (e.key === "Backspace") {
         e.preventDefault();
-        void loadPane(side, source, getParentDirPath(dirPath));
+        void st.loadPane(side, source, getParentDirPath(dirPath));
+      } else if (e.key === "Enter" && selected.size === 1) {
+        if (target && (target.tagName === "BUTTON" || target.tagName === "A")) return;
+        const onlyPath = Array.from(selected)[0];
+        const entry = entriesList.find((x) => x.path === onlyPath);
+        if (entry) {
+          e.preventDefault();
+          if (entry.isDirectory) {
+            void st.loadPane(side, source, entry.path);
+          } else if (source !== "local") {
+            void st.openRemoteEditor(side, source, entry);
+          } else {
+            void st.openPreview(side, source, entry);
+          }
+        }
       } else if (e.key === "F7" && source !== "local") {
         e.preventDefault();
         setMkdirName("");
@@ -555,7 +575,7 @@ export function DualPaneSftpView() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [section, editorTarget, mkdirTarget, renameTarget, deleteTarget, batchDeleteTarget, previewTarget]);
+  }, [section, editorTarget, mkdirTarget, newFileTarget, renameTarget, deleteTarget, batchDeleteTarget, chmodTarget, previewTarget]);
 
   const renderPane = (
     side: "left" | "right",
