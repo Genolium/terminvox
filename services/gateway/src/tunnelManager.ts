@@ -245,6 +245,7 @@ export class TunnelManager {
           }, TUNNEL_FORWARD_TIMEOUT_MS);
           fwdTimer.unref?.();
           socket.on("error", release);
+          socket.once("close", release);
 
           client.forwardOut(
             socket.remoteAddress || "127.0.0.1",
@@ -331,6 +332,7 @@ export class TunnelManager {
               localSock.destroy(new Error("Reverse tunnel local connect timeout"));
             }
           }, 10_000);
+          connectTimer.unref?.();
           localSock.once("connect", () => clearTimeout(connectTimer));
           localSock.once("close", () => clearTimeout(connectTimer));
           const release = () => {
@@ -371,6 +373,7 @@ export class TunnelManager {
           const handshakeTimer = setTimeout(() => {
             if (stage !== "bridged") socket.destroy();
           }, 10_000);
+          handshakeTimer.unref?.();
 
           const abortSocket = () => {
             clearTimeout(handshakeTimer);

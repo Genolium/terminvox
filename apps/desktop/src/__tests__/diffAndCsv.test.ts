@@ -6,6 +6,7 @@ import {
   escapeMarkdownFence,
   exportHostsToCsv,
   formatCsvWithBom,
+  formatUptimeCompact,
   parseCloudInventoryJson,
 } from "../utils/textHelpers";
 
@@ -202,5 +203,13 @@ describe("LCS unified diff and CSV sanitization helpers", () => {
     expect(csv).toContain("\"'+cmd|calc\"");
     expect(csv).not.toContain("SUPER_SECRET_PASSWORD");
     expect(csv).not.toContain("INLINE_SECRET_PASSWORD");
+  });
+
+  it("formats gateway uptime compactly in Russian", () => {
+    expect(formatUptimeCompact(-5)).toBe("0с");
+    expect(formatUptimeCompact(45)).toBe("45с");
+    expect(formatUptimeCompact(125)).toBe("2м 5с");
+    expect(formatUptimeCompact(7320)).toBe("2ч 2м");
+    expect(formatUptimeCompact(93600)).toBe("1д 2ч");
   });
 });

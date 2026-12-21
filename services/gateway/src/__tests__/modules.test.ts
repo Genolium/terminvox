@@ -1,6 +1,11 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { HttpError } from "../httpUtils.js";
 import { assertAllowedSshTarget, probeSingleHost, stripClientConnectAddress } from "../hostProbe.js";
+import { SyncStore } from "../syncStore.js";
+import { APP_VERSION } from "../version.js";
 import { normalizeVoxAiEndpoint, parseSafeAiJson, resolveVoxAi } from "../voxAi.js";
 
 describe("voxAi pure helpers", () => {
@@ -95,5 +100,61 @@ describe("hostProbe and bastion target guards", () => {
     const loopbackBastion = await probeSingleHost({ id: "h3", address: "127.0.0.1", port: 22 }, 500, true);
     expect(loopbackBastion.reachable).toBe(false);
     expect(loopbackBastion.error).toContain("bastion");
+  });
+});
+
+describe("SyncStore concurrency serialization and APP_VERSION", () => {
+  it("serializes parallel pushEnvelope and appendAudit calls without losing entries or duplicating revisions", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tvx-sync-race-"));
+    try {
+      const store = new SyncStore(dir);
+      await store.init();
+
+      const revs = await Promise.all(
+        Array.from({ length: 10 }, (_, i) =>
+          store.pushEnvelope(
+            "vault_1",
+            {
+              vaultId: "vault_1",
+              recordId: `rec_${i}`,
+              revision: 0,
+              hlc: `${1000 + i}:0:node`,
+              blob: {
+                v: 1,
+                alg: "xchacha20-poly1305",
+                ciphertextB64: `ciphertext_payload_${i}`,
+                nonceB64: `nonce_payload_value_${i}`,
+              },
+            },
+            "scope_a"
+          )
+        )
+      );
+      expect(revs.sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+      await Promise.all(
+        Array.from({ length: 10 }, (_, i) =>
+          store.appendAudit("scope_a", {
+            actorEmail: "ops@example.com",
+            action: `ssh.open.${i}`,
+            target: `host-${i}`,
+          })
+        )
+      );
+
+      const reloaded = new SyncStore(dir);
+      await reloaded.init();
+      const pulled = reloaded.pullEnvelopes("vault_1", 0, "scope_a");
+      expect(pulled.envelopes.map((e) => e.revision)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+      expect(reloaded.listAudits("scope_a")).toHaveLength(10);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("loads APP_VERSION from root package.json", async () => {
+    const pkgRaw = await fs.readFile(path.resolve(process.cwd(), "../../package.json"), "utf8");
+    const pkg = JSON.parse(pkgRaw) as { version: string };
+    expect(APP_VERSION).toBe(pkg.version);
   });
 });

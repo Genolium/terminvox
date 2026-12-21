@@ -1,23 +1,23 @@
-import { useMemo, useRef, useState } from "react";
-import { Button, Input, Modal, SearchField, SegmentedControl, Select, Switch } from "glisse";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Button, Input, Modal, SearchField, SegmentedControl, Select } from "glisse";
 import {
   decryptPayload,
   deriveMasterKeyAsync,
   encryptPayload,
   fromBase64,
   mergeVaultSnapshots,
-  parseItermColorsXml,
   parseSafeJson,
   TERMINVOX_THEMES,
   VaultSnapshotSchema,
   zeroizeBytes,
-  type TerminalTheme,
   type VaultSnapshot,
 } from "@terminvox/core";
-import { normalizeGatewayUrl } from "@terminvox/transport";
-import { DEFAULT_VOXAI_MODELS, formatLocalDateStamp, isMixedContentBlocked, useTerminvoxStore, type SettingsTab } from "../store/useTerminvoxStore";
+import { normalizeGatewayUrl, type GatewayMetrics } from "@terminvox/transport";
+import { backend, formatLocalDateStamp, isMixedContentBlocked, useTerminvoxStore, type SettingsTab } from "../store/useTerminvoxStore";
 import { downloadTextFile } from "../utils/downloadBlob";
-import { formatCsvWithBom, parseCloudInventoryJson } from "../utils/textHelpers";
+import { formatCsvWithBom, formatUptimeCompact } from "../utils/textHelpers";
+import { SettingsAiTab } from "./settings/SettingsAiTab";
+import { SettingsThemesTab } from "./settings/SettingsThemesTab";
 
 function formatAuditTimestamp(ts: number): string {
   try {
@@ -70,21 +70,6 @@ export function SettingsAccountModal() {
 
   const snapshot = useTerminvoxStore((s) => s.snapshot);
   const persistSnapshot = useTerminvoxStore((s) => s.persistSnapshot);
-  const setDefaultTheme = useTerminvoxStore((s) => s.setDefaultTheme);
-  const addCustomTheme = useTerminvoxStore((s) => s.addCustomTheme);
-  const terminalFontSize = useTerminvoxStore((s) => s.terminalFontSize);
-  const setTerminalFontSize = useTerminvoxStore((s) => s.setTerminalFontSize);
-  const cursorBlink = useTerminvoxStore((s) => s.cursorBlink);
-  const setCursorBlink = useTerminvoxStore((s) => s.setCursorBlink);
-  const terminalSyntaxHighlight = useTerminvoxStore((s) => s.terminalSyntaxHighlight);
-  const setTerminalSyntaxHighlight = useTerminvoxStore((s) => s.setTerminalSyntaxHighlight);
-  const copyOnSelect = useTerminvoxStore((s) => s.copyOnSelect);
-  const setCopyOnSelect = useTerminvoxStore((s) => s.setCopyOnSelect);
-  const rightClickPaste = useTerminvoxStore((s) => s.rightClickPaste);
-  const setRightClickPaste = useTerminvoxStore((s) => s.setRightClickPaste);
-
-  const voxAiConfig = useTerminvoxStore((s) => s.voxAiConfig);
-  const setVoxAiConfig = useTerminvoxStore((s) => s.setVoxAiConfig);
 
   // Account auth sub-form when local
   const [authMode, setAuthMode] = useState<"login" | "register">("login");
@@ -123,26 +108,12 @@ export function SettingsAccountModal() {
   const [backupDecryptPw, setBackupDecryptPw] = useState("");
   const [restoringBackup, setRestoringBackup] = useState(false);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
-  const itermInputRef = useRef<HTMLInputElement | null>(null);
+  const [gatewayMetrics, setGatewayMetrics] = useState<GatewayMetrics | null>(null);
+  const [loadingMetrics, setLoadingMetrics] = useState(false);
 
-  // Theme search + category filter + iTerm2 import
-  const [themeQuery, setThemeQuery] = useState("");
-  const [themeFilter, setThemeFilter] = useState<
-    "all" | "dark" | "light" | "custom" | "core" | "dev" | "modern" | "retro" | "specialty"
-  >("all");
-  const [itermName, setItermName] = useState("");
-  const [itermXml, setItermXml] = useState("");
-
-  // Cloud JSON import
+  // Audit filters
   const [auditQuery, setAuditQuery] = useState("");
   const [auditCategory, setAuditCategory] = useState<"all" | "auth" | "ssh" | "sftp" | "tunnel">("all");
-  const [cloudJson, setCloudJson] = useState("");
-  const [cloudMsg, setCloudMsg] = useState<{ text: string; isError: boolean } | null>(null);
-
-  const allThemes: TerminalTheme[] = useMemo(
-    () => [...snapshot.customThemes, ...TERMINVOX_THEMES],
-    [snapshot.customThemes]
-  );
 
   const filteredAudit = useMemo(() => {
     const q = auditQuery.trim().toLowerCase();
@@ -160,24 +131,6 @@ export function SettingsAccountModal() {
       );
     });
   }, [auditLogs, auditCategory, auditQuery]);
-
-  const filteredThemes = useMemo(() => {
-    const q = themeQuery.trim().toLowerCase();
-    return allThemes.filter((t) => {
-      if (themeFilter === "dark" && !t.isDark) return false;
-      if (themeFilter === "light" && t.isDark) return false;
-      if (
-        themeFilter !== "all" &&
-        themeFilter !== "dark" &&
-        themeFilter !== "light" &&
-        t.category !== themeFilter
-      ) {
-        return false;
-      }
-      if (!q) return true;
-      return t.name.toLowerCase().includes(q) || t.category.includes(q) || t.id.toLowerCase().includes(q);
-    });
-  }, [allThemes, themeFilter, themeQuery]);
 
   const handleAuth = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -340,46 +293,6 @@ export function SettingsAccountModal() {
     }
   };
 
-  const handleImportCloudInventory = async () => {
-    setCloudMsg(null);
-    if (!cloudJson.trim()) return;
-    try {
-      const parsedHosts = parseCloudInventoryJson(
-        cloudJson,
-        snapshot.vaults[0]?.id ?? "vault_personal"
-      );
-      if (parsedHosts.length === 0) {
-        setCloudMsg({
-          text: "Не найдено хостов в JSON (поддерживается Tailscale status --json, AWS EC2, Hetzner, DigitalOcean).",
-          isError: true,
-        });
-        return;
-      }
-      const existingKeys = new Set(
-        snapshot.hosts
-          .filter((h) => !h.deleted)
-          .map((h) => `${h.address.toLowerCase()}:${h.port}`)
-      );
-      const imported = parsedHosts.filter(
-        (h) => !existingKeys.has(`${h.address.toLowerCase()}:${h.port}`)
-      );
-      const skipped = parsedHosts.length - imported.length;
-      if (imported.length === 0) {
-        setCloudMsg({
-          text: `Все найденные хосты (${skipped}) уже присутствуют в сейфе.`,
-          isError: false,
-        });
-        return;
-      }
-      await persistSnapshot({ ...snapshot, hosts: [...imported, ...snapshot.hosts] });
-      const skipNote = skipped > 0 ? ` (пропущено дубликатов: ${skipped})` : "";
-      setCloudMsg({ text: `Импортировано облачных хостов: ${imported.length}${skipNote}`, isError: false });
-      setCloudJson("");
-    } catch (err) {
-      setCloudMsg({ text: err instanceof Error ? err.message : "Некорректный JSON.", isError: true });
-    }
-  };
-
   const handleCloseSettings = () => {
     setNewMasterPw("");
     setConfirmMasterPw("");
@@ -392,6 +305,43 @@ export function SettingsAccountModal() {
   };
 
   const mixedContentBlocked = isMixedContentBlocked(syncServerUrl);
+  const canFetchMetrics = gatewayOnline && !mixedContentBlocked && (!gatewayAuthRequired || Boolean(authUser));
+
+  const fetchMetrics = useCallback(async () => {
+    if (!canFetchMetrics || !backend.metrics) return;
+    setLoadingMetrics(true);
+    try {
+      const m = await backend.metrics();
+      setGatewayMetrics(m);
+    } catch {
+      setGatewayMetrics(null);
+    } finally {
+      setLoadingMetrics(false);
+    }
+  }, [canFetchMetrics]);
+
+  useEffect(() => {
+    if (!settingsOpen || settingsTab !== "account") return;
+    if (!canFetchMetrics) {
+      setGatewayMetrics(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingMetrics(true);
+    backend.metrics?.()
+      .then((m) => {
+        if (!cancelled) setGatewayMetrics(m);
+      })
+      .catch(() => {
+        if (!cancelled) setGatewayMetrics(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingMetrics(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [settingsOpen, settingsTab, canFetchMetrics]);
 
   return (
     <Modal
@@ -415,7 +365,7 @@ export function SettingsAccountModal() {
             items={[
               { value: "account", label: "Аккаунт" },
               { value: "security", label: "Безопасность" },
-              { value: "themes", label: `Темы (${allThemes.length})` },
+              { value: "themes", label: `Темы (${TERMINVOX_THEMES.length + snapshot.customThemes.length})` },
               { value: "ai", label: "VoxAI" },
             ]}
           />
@@ -475,6 +425,45 @@ export function SettingsAccountModal() {
                   {!gatewayOnline && gatewayError && (
                     <span style={{ color: "var(--tvx-muted)", fontFamily: "var(--tvx-mono)" }}>({gatewayError})</span>
                   )}
+                </div>
+              )}
+              {canFetchMetrics && gatewayMetrics && (
+                <div
+                  style={{
+                    marginTop: 4,
+                    padding: "5px 9px",
+                    borderRadius: 8,
+                    border: "1px solid var(--tvx-border)",
+                    background: "var(--tvx-subtle)",
+                    fontFamily: "var(--tvx-mono)",
+                    fontSize: 11,
+                    color: "var(--tvx-text-secondary)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span>
+                    {`v${gatewayMetrics.version} · Uptime ${formatUptimeCompact(gatewayMetrics.uptimeSec)} · Сессии: ${gatewayMetrics.scopeSessions} · Туннели: ${gatewayMetrics.activeTunnels} · WS: ${gatewayMetrics.wsClients} · RAM: ${gatewayMetrics.memoryRssMb} МБ`}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Обновить метрики шлюза"
+                    disabled={loadingMetrics}
+                    onClick={() => void fetchMetrics()}
+                    style={{
+                      border: "none",
+                      background: "transparent",
+                      color: "var(--tvx-accent)",
+                      cursor: loadingMetrics ? "default" : "pointer",
+                      fontSize: 12,
+                      padding: "0 2px",
+                    }}
+                  >
+                    ↻
+                  </button>
                 </div>
               )}
               {mixedContentBlocked && (() => {
@@ -985,286 +974,9 @@ export function SettingsAccountModal() {
           </div>
         )}
 
-        {settingsTab === "themes" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Шрифт терминала: {terminalFontSize}px</span>
-                  <Button size="sm" onClick={() => setTerminalFontSize(terminalFontSize - 1)}>
-                    A-
-                  </Button>
-                  <Button size="sm" onClick={() => setTerminalFontSize(terminalFontSize + 1)}>
-                    A+
-                  </Button>
-                </div>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, whiteSpace: "nowrap" }}>
-                  <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Мигающий курсор</span>
-                  <Switch aria-label="Мигающий курсор" checked={cursorBlink} onCheckedChange={setCursorBlink} />
-                </div>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, whiteSpace: "nowrap" }}>
-                  <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Подсветка синтаксиса</span>
-                  <Switch
-                    aria-label="Подсветка синтаксиса"
-                    checked={terminalSyntaxHighlight}
-                    onCheckedChange={setTerminalSyntaxHighlight}
-                  />
-                </div>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, whiteSpace: "nowrap" }}>
-                  <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Копировать выделение</span>
-                  <Switch
-                    aria-label="Копировать при выделении текста"
-                    checked={copyOnSelect}
-                    onCheckedChange={setCopyOnSelect}
-                  />
-                </div>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, whiteSpace: "nowrap" }}>
-                  <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>ПКМ — вставка</span>
-                  <Switch
-                    aria-label="Вставка правой кнопкой мыши"
-                    checked={rightClickPaste}
-                    onCheckedChange={setRightClickPaste}
-                  />
-                </div>
-              </div>
-              <div style={{ width: "100%" }}>
-                <SearchField aria-label="Поиск темы" size="sm" value={themeQuery} onValueChange={setThemeQuery} placeholder="Dracula, Nord..." />
-              </div>
-            </div>
+        {settingsTab === "themes" && <SettingsThemesTab setFeedback={setFeedback} />}
 
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              {(
-                [
-                  ["all", "Все"],
-                  ["dark", "Тёмные"],
-                  ["light", "Светлые"],
-                  ["core", "Core"],
-                  ["dev", "Dev"],
-                  ["modern", "Modern"],
-                  ["retro", "Retro"],
-                  ["specialty", "Specialty"],
-                  ["custom", "Custom"],
-                ] as const
-              ).map(([cat, label]) => (
-                <Button
-                  key={cat}
-                  size="sm"
-                  variant={themeFilter === cat ? "filled" : "glass"}
-                  onClick={() => setThemeFilter(cat)}
-                >
-                  {label}
-                </Button>
-              ))}
-            </div>
-
-            <div
-              style={{
-                maxHeight: 280,
-                overflowY: "auto",
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fill, minmax(195px, 1fr))",
-                gap: 8,
-              }}
-            >
-              {filteredThemes.map((th) => {
-                const isCurrent = snapshot.defaultThemeId === th.id;
-                return (
-                  <button
-                    key={th.id}
-                    type="button"
-                    onClick={() => void setDefaultTheme(th.id)}
-                    style={{
-                      textAlign: "left",
-                      padding: 10,
-                      borderRadius: 10,
-                      border: isCurrent ? "1.5px solid var(--tvx-accent)" : "1px solid var(--tvx-border)",
-                      background: th.background,
-                      color: th.foreground,
-                      cursor: "pointer",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 6,
-                    }}
-                  >
-                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, fontWeight: 600 }}>
-                      <span>{th.name}</span>
-                      {isCurrent && <span style={{ color: "var(--tvx-accent)" }}>●</span>}
-                    </div>
-                    <div
-                      style={{
-                        fontFamily: "var(--tvx-mono)",
-                        fontSize: 10.5,
-                        lineHeight: 1.35,
-                        whiteSpace: "nowrap",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                      }}
-                    >
-                      <span style={{ color: th.brightRed, fontWeight: 700 }}>root</span>
-                      <span style={{ color: th.brightBlack }}>@</span>
-                      <span style={{ color: th.brightMagenta, fontWeight: 700 }}>vps</span>
-                      <span style={{ color: th.brightBlack }}>:</span>
-                      <span style={{ color: th.brightCyan, fontWeight: 700 }}>/etc</span>
-                      <span style={{ color: th.brightRed, fontWeight: 700 }}># </span>
-                      <span style={{ color: th.brightGreen, fontWeight: 700 }}>ls</span>{" "}
-                      <span style={{ color: th.brightYellow, fontWeight: 700 }}>-la</span>
-                    </div>
-                    <div style={{ display: "flex", gap: 3 }}>
-                      {[th.red, th.green, th.yellow, th.blue, th.magenta, th.cyan].map((hex, i) => (
-                        <span key={i} style={{ flex: 1, height: 4, background: hex }} />
-                      ))}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-              <div style={{ flex: "1 1 130px", minWidth: 0 }}>
-                <Input aria-label="Имя .itermcolors темы" size="sm" value={itermName} onValueChange={setItermName} placeholder="Имя темы" />
-              </div>
-              <div style={{ flex: "2 1 170px", minWidth: 0 }}>
-                <Input aria-label="XML .itermcolors" size="sm" value={itermXml} onValueChange={setItermXml} placeholder="XML из .itermcolors..." />
-              </div>
-              <input
-                ref={itermInputRef}
-                type="file"
-                aria-label="Выбрать файл .itermcolors"
-                accept=".itermcolors,application/xml,text/xml"
-                className="tvx-sr-only"
-                onChange={async (e) => {
-                  const file = e.target.files?.[0];
-                  if (!file) return;
-                  try {
-                    const xmlText = await file.text();
-                    const inferredName = itermName.trim() || file.name.replace(/\.itermcolors$/i, "");
-                    const theme = parseItermColorsXml(xmlText, inferredName || "Custom iTerm2");
-                    await addCustomTheme(theme);
-                    await setDefaultTheme(theme.id);
-                    setFeedback(`Тема "${theme.name}" импортирована из файла.`);
-                  } catch (err) {
-                    setFeedback(err instanceof Error ? err.message : "Не удалось разобрать .itermcolors файл.", true);
-                  } finally {
-                    e.target.value = "";
-                  }
-                }}
-              />
-              <Button size="sm" onClick={() => itermInputRef.current?.click()}>
-                Файл .itermcolors
-              </Button>
-              <Button
-                size="sm"
-                onClick={async () => {
-                  if (!itermXml.trim()) return;
-                  try {
-                    const theme = parseItermColorsXml(itermXml, itermName.trim() || "Custom iTerm2");
-                    await addCustomTheme(theme);
-                    await setDefaultTheme(theme.id);
-                    setItermXml("");
-                    setFeedback(`Тема "${theme.name}" добавлена.`);
-                  } catch (err) {
-                    setFeedback(err instanceof Error ? err.message : "Не удалось разобрать XML .itermcolors.", true);
-                  }
-                }}
-              >
-                Импорт XML
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {settingsTab === "ai" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            <div className="tvx-modal-grid">
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <label htmlFor="ai-prov" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Провайдер VoxAI (Ctrl+I)</label>
-                <Select
-                  id="ai-prov"
-                  aria-label="Провайдер ИИ"
-                  size="sm"
-                  value={voxAiConfig.provider}
-                  onValueChange={(v) => setVoxAiConfig({ provider: v as "gemini" | "openai" | "ollama" })}
-                  items={[
-                    { value: "ollama", label: "Ollama (Локально)" },
-                    { value: "gemini", label: "Google Gemini" },
-                    { value: "openai", label: "OpenAI / Compatible" },
-                  ]}
-                />
-              </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <label htmlFor="ai-mod" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>Модель</label>
-                <Input
-                  id="ai-mod"
-                  size="sm"
-                  value={voxAiConfig.model}
-                  onValueChange={(model) => setVoxAiConfig({ model })}
-                  placeholder={DEFAULT_VOXAI_MODELS[voxAiConfig.provider]}
-                />
-              </div>
-            </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <label htmlFor="ai-endpoint" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
-                Endpoint URL (опционально для Self-Hosted Ollama / OpenAI-compatible)
-              </label>
-              <Input
-                id="ai-endpoint"
-                aria-label="Endpoint URL VoxAI"
-                size="sm"
-                value={voxAiConfig.endpoint}
-                onValueChange={(endpoint) => setVoxAiConfig({ endpoint })}
-                placeholder={
-                  voxAiConfig.provider === "ollama"
-                    ? "http://127.0.0.1:11434"
-                    : voxAiConfig.provider === "openai"
-                      ? "https://api.openai.com/v1"
-                      : "По умолчанию (Google Gemini API)"
-                }
-              />
-            </div>
-            <Input
-              aria-label="API ключ VoxAI"
-              size="sm"
-              type="password"
-              value={voxAiConfig.apiKey}
-              onValueChange={(apiKey) => setVoxAiConfig({ apiKey })}
-              placeholder="API ключ Gemini / OpenAI (не требуется для Ollama)"
-            />
-
-            <div style={{ borderTop: "1px solid var(--tvx-border)", paddingTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
-              <label htmlFor="cloud-inv-json" style={{ fontSize: 12.5, fontWeight: 600 }}>
-                Импорт инвентаря из облаков (Tailscale / AWS EC2 / DigitalOcean / Hetzner JSON)
-              </label>
-              <textarea
-                id="cloud-inv-json"
-                rows={4}
-                value={cloudJson}
-                onChange={(e) => setCloudJson(e.target.value)}
-                placeholder="Вставьте вывод `tailscale status --json` или JSON-ответ AWS/Hetzner/DO..."
-                style={{
-                  width: "100%",
-                  padding: 10,
-                  borderRadius: 10,
-                  border: "1px solid var(--tvx-border)",
-                  background: "var(--tvx-bg)",
-                  color: "var(--tvx-text)",
-                  fontFamily: "var(--tvx-mono)",
-                  fontSize: 12,
-                }}
-              />
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <span
-                  role={cloudMsg?.isError ? "alert" : "status"}
-                  style={{ fontSize: 12, color: cloudMsg?.isError ? "var(--tvx-danger)" : "var(--tvx-emerald)" }}
-                >
-                  {cloudMsg?.text || ""}
-                </span>
-                <Button size="sm" variant="filled" onClick={() => void handleImportCloudInventory()}>
-                  Импортировать серверы
-                </Button>
-              </div>
-            </div>
-          </div>
-        )}
+        {settingsTab === "ai" && <SettingsAiTab />}
       </div>
     </Modal>
   );

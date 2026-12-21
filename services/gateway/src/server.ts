@@ -27,6 +27,7 @@ import { SftpManager } from "./sftpManager.js";
 import { isValidOpenSshPublicKey, SshHostKeyError, SshManager } from "./sshManager.js";
 import { SyncStore } from "./syncStore.js";
 import { TunnelManager } from "./tunnelManager.js";
+import { APP_VERSION } from "./version.js";
 import { resolveVoxAi } from "./voxAi.js";
 
 const MIME_TYPES: Record<string, string> = {
@@ -583,7 +584,7 @@ export async function createGatewayServer(dataDir?: string) {
           200,
           {
             ok: true,
-            version: "2.9.0",
+            version: APP_VERSION,
             platform: process.platform,
             cwd: disableHostLocal ? "/" : os.homedir(),
             hostLocalDisabled: disableHostLocal,
@@ -711,7 +712,7 @@ export async function createGatewayServer(dataDir?: string) {
           200,
           {
             ok: true,
-            version: "2.9.0",
+            version: APP_VERSION,
             uptimeSec: Math.max(0, Math.floor((Date.now() - serverStartedAt) / 1000)),
             scopeSessions: countOwnedSessions(scopeKey),
             activeTunnels,

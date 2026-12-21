@@ -867,6 +867,10 @@ const TerminalPane = memo(function TerminalPane({
     const cleanText = stripAnsi(getSessionBuffer(session.id));
     downloadTextFile(`${session.title.replace(/[^a-zA-Z0-9_-]/g, "_")}.log`, cleanText);
   }, [session.id, session.title]);
+  const handleExportRawLog = useCallback(() => {
+    const rawText = getSessionBuffer(session.id);
+    downloadTextFile(`${session.title.replace(/[^a-zA-Z0-9_-]/g, "_")}.ansi`, rawText, "text/plain;charset=utf-8");
+  }, [session.id, session.title]);
   const handleClearTerminal = useCallback(() => {
     clearSessionScrollback(session.id);
     termRef.current?.clear();
@@ -942,6 +946,7 @@ const TerminalPane = memo(function TerminalPane({
         onTogglePulse={handleTogglePulse}
         onToggleRecording={toggleRecording}
         onExportLog={handleExportLog}
+        onExportRawLog={handleExportRawLog}
         onClearTerminal={handleClearTerminal}
         onOpenShare={handleOpenShare}
         onOpenSnippets={handleOpenSnippets}

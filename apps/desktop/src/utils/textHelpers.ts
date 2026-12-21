@@ -69,6 +69,19 @@ export function escapeMarkdownFence(text: string): string {
   return "`".repeat(Math.max(3, maxRun + 1));
 }
 
+export function formatUptimeCompact(uptimeSec: number): string {
+  if (!Number.isFinite(uptimeSec) || uptimeSec <= 0) return "0с";
+  const total = Math.floor(uptimeSec);
+  if (total < 60) return `${total}с`;
+  const days = Math.floor(total / 86_400);
+  const hours = Math.floor((total % 86_400) / 3_600);
+  const minutes = Math.floor((total % 3_600) / 60);
+  const seconds = total % 60;
+  if (days >= 1) return `${days}д ${hours}ч`;
+  if (hours >= 1) return `${hours}ч ${minutes}м`;
+  return `${minutes}м ${seconds}с`;
+}
+
 function isValidInventoryAddress(addr: string): boolean {
   const trimmed = addr.trim();
   if (!trimmed || trimmed.length > 255) return false;

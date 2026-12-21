@@ -51,6 +51,7 @@ export const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   onTogglePulse,
   onToggleRecording,
   onExportLog,
+  onExportRawLog,
   onClearTerminal,
   onOpenShare,
   onOpenSnippets,
@@ -92,6 +93,7 @@ export const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
   onTogglePulse: () => void;
   onToggleRecording: () => void;
   onExportLog: () => void;
+  onExportRawLog?: () => void;
   onClearTerminal: () => void;
   onOpenShare: () => void;
   onOpenSnippets: () => void;
@@ -335,6 +337,15 @@ export const TerminalPaneToolbar = memo(function TerminalPaneToolbar({
               icon: <Download size={13} strokeWidth={1.7} />,
               onSelect: onExportLog,
             },
+            ...(onExportRawLog
+              ? [
+                  {
+                    label: "Скачать сырой лог (.ansi)",
+                    icon: <Download size={13} strokeWidth={1.7} />,
+                    onSelect: onExportRawLog,
+                  },
+                ]
+              : []),
             {
               label: "Очистить буфер терминала",
               icon: <Eraser size={13} strokeWidth={1.7} />,

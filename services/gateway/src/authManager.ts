@@ -85,8 +85,10 @@ export class AuthManager {
           this.usersByEmail.set(u.email.toLowerCase(), u);
         }
       }
-    } catch {
-      // Fresh instance
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        console.warn("[authManager] failed to load users.json:", err instanceof Error ? err.message : String(err));
+      }
     }
     try {
       const rawSessions = await fs.readFile(this.sessionsPath, "utf8");
@@ -122,8 +124,10 @@ export class AuthManager {
       if (migratedLegacy) {
         await this.persistSessions();
       }
-    } catch {
-      // Fresh sessions
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        console.warn("[authManager] failed to load auth-sessions.json:", err instanceof Error ? err.message : String(err));
+      }
     }
   }
 
@@ -280,6 +284,7 @@ export class AuthManager {
     }
     // Enforce per-user session cap by evicting oldest session(s)
     const evictedTokenHashes: string[] = [];
+    const evictedRecords: StoredSessionRecord[] = [];
     const userSessions = Array.from(this.sessions.values())
       .filter((s) => s.userId === userId)
       .sort((a, b) => a.lastSeenAt - b.lastSeenAt);
@@ -288,6 +293,7 @@ export class AuthManager {
       if (oldest) {
         this.sessions.delete(oldest.tokenHash);
         evictedTokenHashes.push(oldest.tokenHash);
+        evictedRecords.push(oldest);
       }
     }
 
@@ -306,6 +312,9 @@ export class AuthManager {
       await this.persistSessions();
     } catch (err) {
       this.sessions.delete(tokenHash);
+      for (const rec of evictedRecords) {
+        this.sessions.set(rec.tokenHash, rec);
+      }
       throw err;
     }
     return { token, evictedTokenHashes };

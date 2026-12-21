@@ -28,6 +28,24 @@ export class SyncStore {
   private auditLogs = new Map<string, AuditLogEntry[]>();
   private rooms = new Map<string, MultiplayerRoom>();
   private roomsBySessionId = new Map<string, Set<string>>();
+  private opQueues = new Map<string, Promise<unknown>>();
+
+  private enqueueOp<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.opQueues.get(key) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    const tracked = next
+      .then(
+        () => undefined,
+        () => undefined
+      )
+      .finally(() => {
+        if (this.opQueues.get(key) === tracked) {
+          this.opQueues.delete(key);
+        }
+      });
+    this.opQueues.set(key, tracked);
+    return next;
+  }
 
   constructor(dataDir = process.env.TERMINVOX_DATA_DIR || path.join(os.homedir(), ".terminvox")) {
     this.dataDir = dataDir;
@@ -184,40 +202,42 @@ export class SyncStore {
       throw new Error("Invalid vaultId");
     }
     const compositeKey = `${scopeKey}:${vaultId}`;
-    let list = this.syncLogs.get(compositeKey);
-    if (!list) {
-      // Try loading from disk first so we never reset revision to 1 over an existing persisted file
-      try {
-        const raw = await fs.readFile(this.syncLogFilePath(scopeKey, vaultId), "utf8");
-        const parsed = parseSafeJson<{ key: string; envelopes: SyncEnvelope[] }>(raw, undefined, 32 * 1024 * 1024);
-        if (parsed && parsed.key === compositeKey && Array.isArray(parsed.envelopes)) {
-          list = parsed.envelopes;
+    return this.enqueueOp(`sync:${compositeKey}`, async () => {
+      let list = this.syncLogs.get(compositeKey);
+      if (!list) {
+        // Try loading from disk first so we never reset revision to 1 over an existing persisted file
+        try {
+          const raw = await fs.readFile(this.syncLogFilePath(scopeKey, vaultId), "utf8");
+          const parsed = parseSafeJson<{ key: string; envelopes: SyncEnvelope[] }>(raw, undefined, 32 * 1024 * 1024);
+          if (parsed && parsed.key === compositeKey && Array.isArray(parsed.envelopes)) {
+            list = parsed.envelopes;
+          }
+        } catch {
+          // Brand-new vault sync log
         }
-      } catch {
-        // Brand-new vault sync log
       }
-    }
-    if (!list) {
-      const prefix = `${scopeKey}:`;
-      let scopeVaultCount = 0;
-      for (const k of this.syncLogs.keys()) {
-        if (k.startsWith(prefix)) scopeVaultCount += 1;
+      if (!list) {
+        const prefix = `${scopeKey}:`;
+        let scopeVaultCount = 0;
+        for (const k of this.syncLogs.keys()) {
+          if (k.startsWith(prefix)) scopeVaultCount += 1;
+        }
+        if (scopeVaultCount >= MAX_VAULTS_PER_SCOPE) {
+          throw new Error(`Vault sync quota exceeded for scope (max ${MAX_VAULTS_PER_SCOPE})`);
+        }
+        list = [];
       }
-      if (scopeVaultCount >= MAX_VAULTS_PER_SCOPE) {
-        throw new Error(`Vault sync quota exceeded for scope (max ${MAX_VAULTS_PER_SCOPE})`);
+      const nextRev = list.length > 0 ? list[list.length - 1].revision + 1 : 1;
+      const stored: SyncEnvelope = { ...envelope, vaultId, revision: nextRev };
+      list.push(stored);
+      // Bound sync history to latest snapshots per vault (each envelope carries full merged snapshot)
+      if (list.length > MAX_SYNC_LOGS_PER_VAULT) {
+        list.splice(0, list.length - MAX_SYNC_LOGS_PER_VAULT);
       }
-      list = [];
-    }
-    const nextRev = list.length > 0 ? list[list.length - 1].revision + 1 : 1;
-    const stored: SyncEnvelope = { ...envelope, vaultId, revision: nextRev };
-    list.push(stored);
-    // Bound sync history to latest snapshots per vault (each envelope carries full merged snapshot)
-    if (list.length > MAX_SYNC_LOGS_PER_VAULT) {
-      list.splice(0, list.length - MAX_SYNC_LOGS_PER_VAULT);
-    }
-    this.syncLogs.set(compositeKey, list);
-    await writeJsonAtomic(this.syncLogFilePath(scopeKey, vaultId), { key: compositeKey, envelopes: list }, true);
-    return nextRev;
+      this.syncLogs.set(compositeKey, list);
+      await writeJsonAtomic(this.syncLogFilePath(scopeKey, vaultId), { key: compositeKey, envelopes: list }, true);
+      return nextRev;
+    });
   }
 
   pullEnvelopes(
@@ -233,27 +253,29 @@ export class SyncStore {
   }
 
   async appendAudit(scopeKey: string, entry: Omit<AuditLogEntry, "id" | "timestamp">): Promise<AuditLogEntry> {
-    let existing = this.auditLogs.get(scopeKey);
-    if (!existing) {
-      try {
-        const raw = await fs.readFile(this.auditFilePath(scopeKey), "utf8");
-        const parsed = parseSafeJson<{ scopeKey: string; entries: AuditLogEntry[] }>(raw);
-        if (parsed && parsed.scopeKey === scopeKey && Array.isArray(parsed.entries)) {
-          existing = parsed.entries;
+    return this.enqueueOp(`audit:${scopeKey}`, async () => {
+      let existing = this.auditLogs.get(scopeKey);
+      if (!existing) {
+        try {
+          const raw = await fs.readFile(this.auditFilePath(scopeKey), "utf8");
+          const parsed = parseSafeJson<{ scopeKey: string; entries: AuditLogEntry[] }>(raw);
+          if (parsed && parsed.scopeKey === scopeKey && Array.isArray(parsed.entries)) {
+            existing = parsed.entries;
+          }
+        } catch {
+          // Brand-new audit log for this scope
         }
-      } catch {
-        // Brand-new audit log for this scope
       }
-    }
-    const item: AuditLogEntry = {
-      id: `aud_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`,
-      timestamp: Date.now(),
-      ...entry,
-    };
-    const list = [item, ...(existing ?? [])].slice(0, 200);
-    this.auditLogs.set(scopeKey, list);
-    await writeJsonAtomic(this.auditFilePath(scopeKey), { scopeKey, entries: list });
-    return item;
+      const item: AuditLogEntry = {
+        id: `aud_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`,
+        timestamp: Date.now(),
+        ...entry,
+      };
+      const list = [item, ...(existing ?? [])].slice(0, 200);
+      this.auditLogs.set(scopeKey, list);
+      await writeJsonAtomic(this.auditFilePath(scopeKey), { scopeKey, entries: list });
+      return item;
+    });
   }
 
   listAudits(scopeKey: string): AuditLogEntry[] {
