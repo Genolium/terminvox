@@ -35,6 +35,7 @@ import {
   pruneTombstones,
   randomUuid,
   renderSnippet,
+  renderSnippetPartial,
   resolveEffectiveHostConfig,
   signEnvelopeDigest,
   tickHlc,
@@ -1609,5 +1610,17 @@ Host *
     expect(highlighted).toContain("\x1b[1;93mRELOADING\x1b[");
     expect(highlighted).toContain("\x1b[1;92mSYNCED\x1b[");
     expect(highlighted.replace(/\x1b\[[0-9;]*m/g, "")).toBe(composeLine);
+  });
+
+  it("Sprint 20: escapes PowerShell typographic single-quote delimiters in |ps filter", () => {
+    const payload = "a'b\u2018c\u2019d\u201ae\u201bf";
+    const rendered = renderSnippet("Write-Host {{msg|ps}}", { msg: payload });
+    expect(rendered).toBe("Write-Host 'a''b\u2018\u2018c\u2019\u2019d\u201a\u201ae\u201b\u201bf'");
+  });
+
+  it("Sprint 20: renderSnippetPartial substitutes user params and pipe defaults while preserving {{host.*}}", () => {
+    const tpl = "echo {{host.label}} {{host.ip|sh}} {{host.env}} {{cmd=a|b|sh}} {{note|ps}}";
+    const partial = renderSnippetPartial(tpl, { note: "it's\u2019ok" });
+    expect(partial).toBe("echo {{host.label}} {{host.ip|sh}} {{host.env}} 'a|b' 'it''s\u2019\u2019ok'");
   });
 });

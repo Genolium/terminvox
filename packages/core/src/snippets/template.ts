@@ -59,7 +59,7 @@ function sanitizeControl(raw: string): string {
 
 function applyFilter(val: string, filter?: SnippetFilter): string {
   if (filter === "sh") return `'${val.replace(/'/g, `'\\''`)}'`;
-  if (filter === "ps") return `'${val.replace(/'/g, "''")}'`;
+  if (filter === "ps") return `'${val.replace(/['\u2018\u2019\u201a\u201b]/g, (q) => q + q)}'`;
   if (filter === "json") return JSON.stringify(val);
   if (filter === "url") return encodeURIComponent(val);
   return val;
@@ -119,6 +119,26 @@ export function renderSnippet(
     } else {
       val = sanitizeControl(parsedTail.defaultValue);
     }
+    return applyFilter(val, parsedTail.filter);
+  });
+}
+
+/**
+ * Substitutes only user-supplied {{var}} placeholders while preserving {{host.*}}
+ * built-in tokens intact for per-host MultiExec expansion.
+ */
+export function renderSnippetPartial(
+  script: string,
+  values: Record<string, string | undefined>
+): string {
+  return script.replace(createParamRegex(), (full, name: string, rawTail = "") => {
+    if (HOST_BUILTINS.has(name) || name.toLowerCase().startsWith("host.")) return full;
+    const parsedTail = parseParamTail(rawTail);
+    if (!parsedTail) return full;
+    const val =
+      Object.prototype.hasOwnProperty.call(values, name) && typeof values[name] === "string"
+        ? sanitizeControl(values[name] as string)
+        : sanitizeControl(parsedTail.defaultValue);
     return applyFilter(val, parsedTail.filter);
   });
 }

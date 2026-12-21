@@ -6,7 +6,10 @@
 
 ## [Unreleased]
 
-### Улучшения и укрепления после `v2.10.0` (Sprints 17–19)
+### Улучшения и укрепления после `v2.10.0` (Sprints 17–20)
+- **Сниппеты, PowerShell-экранирование и декомпозиция (`template.ts`, `StarterPacksModal.tsx`, `SnippetsMultiExecView.tsx`):**
+  - Фильтр `|ps` экранирует ASCII `'` и типографские одиночные кавычки PowerShell (`\u2018`, `\u2019`, `\u201a`, `\u201b`).
+  - Добавлена переиспользуемая `renderSnippetPartial()` для подстановки пользовательских параметров с сохранением `{{host.*}}` (включая значения по умолчанию с `|`); модалка библиотеки шаблонов вынесена в `apps/desktop/src/components/snippets/StarterPacksModal.tsx`; добавлены re-entry блокировки `installingStarter` и `running` в `SnippetsMultiExecView.tsx`.
 - **Мобильная модалка настроек и декомпозиция (`SettingsAccountModal.tsx`, `SettingsSecurityTab.tsx`, `app.css`, `SettingsAiTab.tsx`):**
   - Вкладочная панель на экранах `<= 768px` переведена на симметричную 2×2 сетку (`role="tablist"`, `min-height: 44px`, клавиатурная навигация `ArrowLeft`/`ArrowRight`/`Home`/`End`, `@media (hover: hover)` против залипания hover на тач-экранах); на десктопе — `.tvx-segmented-full`.
   - Вкладка безопасности вынесена в `apps/desktop/src/components/settings/SettingsSecurityTab.tsx` с исправлением токена `var(--tvx-surface-soft)` → `var(--tvx-subtle)`; укорочен placeholder API-ключа в `SettingsAiTab.tsx`.

@@ -7,8 +7,8 @@ import {
   parseSafeJson,
   randomUuid,
   renderSnippet,
+  renderSnippetPartial,
   resolveEffectiveHostConfig,
-  STARTER_SNIPPET_PACKS,
   tickHlc,
   type HostConfig,
   type SnippetRecord,
@@ -19,6 +19,7 @@ import { copyTextSafe } from "../utils/clipboard";
 import { downloadTextFile } from "../utils/downloadBlob";
 import { buildDiffSummary, escapeMarkdownFence } from "../utils/textHelpers";
 import { isDangerousPaste } from "./terminal/xtermHelpers";
+import { StarterPacksModal } from "./snippets/StarterPacksModal";
 
 const HOST_PLACEHOLDER_RE = /\{\{\s*host\./i;
 const MULTIEXEC_DANGER_RE =
@@ -80,15 +81,19 @@ export function SnippetsMultiExecView() {
   const [showDiff, setShowDiff] = useState(false);
   const [starterLibraryOpen, setStarterLibraryOpen] = useState(false);
   const [starterMessage, setStarterMessage] = useState<string | null>(null);
+  const [installingStarter, setInstallingStarter] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const snippetNameWrapRef = useRef<HTMLDivElement | null>(null);
 
   const installStarterPacks = async (packIds: string[]) => {
+    if (installingStarter) return;
+    setInstallingStarter(true);
     setMultiError(null);
     const snap = useTerminvoxStore.getState().snapshot;
     const added = buildStarterSnippets(packIds, defaultVaultId, snap.snippets);
     if (added.length === 0) {
       setStarterMessage("Все шаблоны этого пакета уже установлены.");
+      setInstallingStarter(false);
       return;
     }
     try {
@@ -96,6 +101,8 @@ export function SnippetsMultiExecView() {
       setStarterMessage(`Добавлено шаблонов: ${added.length}.`);
     } catch (err) {
       setMultiError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInstallingStarter(false);
     }
   };
 
@@ -173,7 +180,7 @@ export function SnippetsMultiExecView() {
   );
 
   const executeMultiExec = async () => {
-    if (!multiCmd.trim() || selectedTargetHosts.length === 0) return;
+    if (running || !multiCmd.trim() || selectedTargetHosts.length === 0) return;
     recordCommand(multiCmd);
     setMultiError(null);
     setRunning(true);
@@ -232,7 +239,7 @@ export function SnippetsMultiExecView() {
   };
 
   const handleRunMultiExec = async () => {
-    if (!multiCmd.trim() || selectedTargetHosts.length === 0) return;
+    if (running || !multiCmd.trim() || selectedTargetHosts.length === 0) return;
     if (prodSelectedHosts.length > 0 || isDestructiveMultiCmd) {
       setConfirmMultiOpen(true);
       return;
@@ -915,17 +922,7 @@ export function SnippetsMultiExecView() {
                 if (!paramSnippet) return;
                 if (paramTarget === "multiexec") {
                   // Substitute only user params while leaving {{host.*}} placeholders intact for per-host MultiExec expansion
-                  const partial = paramSnippet.script.replace(
-                    /\{\{\s*([a-zA-Z0-9_.-]+)(?:\s*\|\s*(sh|ps|json|url))?(?:\s*=\s*([^}|]*))?(?:\s*\|\s*(sh|ps|json|url))?\s*\}\}/g,
-                    (full, name: string, f1?: string, defVal?: string, f2?: string) => {
-                      if (HOST_PLACEHOLDER_RE.test(`{{${name}}}`)) return full;
-                      const rawVal = Object.prototype.hasOwnProperty.call(paramValues, name)
-                        ? paramValues[name]
-                        : (defVal ?? "");
-                      const filter = f1 || f2;
-                      return renderSnippet(`{{v${filter ? `|${filter}` : ""}}}`, { v: rawVal });
-                    }
-                  );
+                  const partial = renderSnippetPartial(paramSnippet.script, paramValues);
                   setParamSnippet(null);
                   setMultiCmd(partial);
                   return;
@@ -973,74 +970,13 @@ export function SnippetsMultiExecView() {
         )}
       </Modal>
 
-      <Modal
+      <StarterPacksModal
         open={starterLibraryOpen}
         onOpenChange={setStarterLibraryOpen}
-        title="Библиотека DevOps-шаблонов"
-        size="lg"
-        footer={
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "space-between", width: "100%" }}>
-            <Button onClick={() => setStarterLibraryOpen(false)}>Закрыть</Button>
-            <Button
-              variant="filled"
-              onClick={() => void installStarterPacks(STARTER_SNIPPET_PACKS.map((p) => p.id))}
-            >
-              Установить все ({STARTER_SNIPPET_PACKS.reduce((acc, p) => acc + p.snippets.length, 0)})
-            </Button>
-          </div>
-        }
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          {starterMessage && (
-            <div role="status" style={{ fontSize: 12.5, color: "var(--tvx-emerald)" }}>
-              {starterMessage}
-            </div>
-          )}
-          {STARTER_SNIPPET_PACKS.map((pack) => (
-            <section
-              key={pack.id}
-              aria-label={pack.title}
-              style={{
-                padding: 12,
-                borderRadius: 12,
-                border: "1px solid var(--tvx-border)",
-                background: "var(--tvx-surface)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 8,
-              }}
-            >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <div>
-                  <div style={{ fontSize: 14, fontWeight: 600 }}>{pack.title}</div>
-                  <div style={{ fontSize: 12, color: "var(--tvx-muted)" }}>{pack.description}</div>
-                </div>
-                <Button size="sm" variant="filled" onClick={() => void installStarterPacks([pack.id])}>
-                  Установить пакет ({pack.snippets.length})
-                </Button>
-              </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                {pack.snippets.map((tpl) => (
-                  <div
-                    key={tpl.name}
-                    style={{
-                      padding: "6px 8px",
-                      borderRadius: 8,
-                      background: "var(--tvx-elevated)",
-                      fontSize: 12,
-                    }}
-                  >
-                    <div style={{ fontWeight: 600 }}>{tpl.name}</div>
-                    <div style={{ fontFamily: "var(--tvx-mono)", fontSize: 11.5, color: "var(--tvx-accent)", overflowWrap: "anywhere" }}>
-                      {tpl.script}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </section>
-          ))}
-        </div>
-      </Modal>
+        message={starterMessage}
+        installing={installingStarter}
+        onInstallPacks={(ids) => void installStarterPacks(ids)}
+      />
 
       <Dialog
         open={confirmMultiOpen}
