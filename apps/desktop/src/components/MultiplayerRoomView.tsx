@@ -5,6 +5,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Button, Glass } from "glisse";
 import { getThemeById, TerminalSyntaxHighlighter } from "@terminvox/core";
 import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
+import { mapThemeToXterm } from "./terminal/xtermHelpers";
 
 export function MultiplayerRoomView({ roomId }: { roomId: string }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -17,6 +18,7 @@ export function MultiplayerRoomView({ roomId }: { roomId: string }) {
   const defaultThemeId = useTerminvoxStore((s) => s.snapshot.defaultThemeId);
   const customThemes = useTerminvoxStore((s) => s.snapshot.customThemes);
   const terminalFontSize = useTerminvoxStore((s) => s.terminalFontSize);
+  const cursorBlink = useTerminvoxStore((s) => s.cursorBlink);
   const terminalSyntaxHighlight = useTerminvoxStore((s) => s.terminalSyntaxHighlight);
   const [mode, setMode] = useState<"read-only" | "read-write">("read-only");
   const [roomError, setRoomError] = useState<string | null>(null);
@@ -33,10 +35,10 @@ export function MultiplayerRoomView({ roomId }: { roomId: string }) {
     if (!el) return;
     const theme = getThemeById(defaultThemeId, customThemes);
     const term = new Terminal({
-      cursorBlink: true,
+      cursorBlink,
       fontFamily: '"Geist Mono", "Cascadia Mono", monospace',
       fontSize: terminalFontSize,
-      theme,
+      theme: mapThemeToXterm(theme),
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -59,7 +61,12 @@ export function MultiplayerRoomView({ roomId }: { roomId: string }) {
         setMode(ev.mode);
         setRoomError(null);
       } else if (ev.type === "multiplayer-data" && ev.roomId === roomId) {
-        term.write(highlighter.processChunk(ev.data, term.buffer.active.type === "alternate"));
+        if (ev.data.length > 32_768) {
+          highlighter.reset();
+          term.write(ev.data);
+        } else {
+          term.write(highlighter.processChunk(ev.data, term.buffer.active.type === "alternate"));
+        }
       } else if (ev.type === "multiplayer-error" && ev.roomId === roomId) {
         setRoomError(ev.message);
       }
@@ -109,14 +116,15 @@ export function MultiplayerRoomView({ roomId }: { roomId: string }) {
   useEffect(() => {
     const term = termRef.current;
     if (!term) return;
-    term.options.theme = getThemeById(defaultThemeId, customThemes);
+    term.options.theme = mapThemeToXterm(getThemeById(defaultThemeId, customThemes));
     term.options.fontSize = terminalFontSize;
+    term.options.cursorBlink = cursorBlink;
     try {
       fitRef.current?.fit();
     } catch {
       // Ignore fit timing during unmount
     }
-  }, [defaultThemeId, customThemes, terminalFontSize]);
+  }, [defaultThemeId, customThemes, terminalFontSize, cursorBlink]);
 
   return (
     <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column", background: "var(--tvx-bg)" }}>

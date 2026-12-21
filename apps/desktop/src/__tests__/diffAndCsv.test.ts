@@ -6,8 +6,10 @@ import {
   escapeMarkdownFence,
   exportHostsToCsv,
   formatCsvWithBom,
+  formatEnvVarsText,
   formatUptimeCompact,
   parseCloudInventoryJson,
+  parseEnvVarsText,
 } from "../utils/textHelpers";
 
 describe("LCS unified diff and CSV sanitization helpers", () => {
@@ -211,5 +213,22 @@ describe("LCS unified diff and CSV sanitization helpers", () => {
     expect(formatUptimeCompact(125)).toBe("2м 5с");
     expect(formatUptimeCompact(7320)).toBe("2ч 2м");
     expect(formatUptimeCompact(93600)).toBe("1д 2ч");
+  });
+
+  it("round-trips SetEnv envVars text and rejects invalid keys, controls, and >128 entries", () => {
+    expect(formatEnvVarsText(undefined)).toBe("");
+    expect(formatEnvVarsText({ Z_VAR: "last", A_VAR: "a=1=b" })).toBe("A_VAR=a=1=b\nZ_VAR=last");
+
+    const parsed = parseEnvVarsText("# comment\n\nOPTS=a=1\nAPP_ENV=prod\r\n");
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.envVars).toEqual({ OPTS: "a=1", APP_ENV: "prod" });
+
+    expect(parseEnvVarsText("   \n# only comment").envVars).toBeUndefined();
+    expect(parseEnvVarsText("BROKEN_LINE").error).toContain("KEY=VALUE");
+    expect(parseEnvVarsText("1INVALID=foo").error).toContain("Недопустимое имя");
+    expect(parseEnvVarsText("BAD_CTRL=abc\x07def").error).toContain("управляющие символы");
+
+    const tooMany = Array.from({ length: 129 }, (_, i) => `VAR_${i}=ok`).join("\n");
+    expect(parseEnvVarsText(tooMany).error).toContain("128");
   });
 });

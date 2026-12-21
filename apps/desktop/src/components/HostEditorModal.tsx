@@ -11,6 +11,7 @@ import {
   type HostConfig,
 } from "@terminvox/core";
 import { useTerminvoxStore } from "../store/useTerminvoxStore";
+import { formatEnvVarsText, parseEnvVarsText } from "../utils/textHelpers";
 
 export function HostEditorModal() {
   const hostModalOpen = useTerminvoxStore((s) => s.hostModalOpen);
@@ -40,6 +41,7 @@ export function HostEditorModal() {
   const [keepAliveSec, setKeepAliveSec] = useState("15");
   const [tagsText, setTagsText] = useState("");
   const [notes, setNotes] = useState("");
+  const [envVarsText, setEnvVarsText] = useState("");
   const [environment, setEnvironment] = useState<EnvironmentKind>("dev");
   const [legacyKex, setLegacyKex] = useState(false);
   const [agentForwarding, setAgentForwarding] = useState(false);
@@ -50,7 +52,12 @@ export function HostEditorModal() {
   const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!hostModalOpen) return;
+    if (!hostModalOpen) {
+      setPassword("");
+      setEnvVarsText("");
+      setImportText("");
+      return;
+    }
     setTab(existing ? "host" : hostModalInitialTab);
     setImportResult(null);
     setSaveError(null);
@@ -71,6 +78,7 @@ export function HostEditorModal() {
       setKeepAliveSec(String(existing.keepAliveSec ?? 15));
       setTagsText(existing.tags.join(", "));
       setNotes(existing.notes ?? "");
+      setEnvVarsText(formatEnvVarsText(existing.envVars));
       setEnvironment(existing.environment);
       setLegacyKex(existing.legacyKex);
       setAgentForwarding(existing.agentForwarding);
@@ -89,6 +97,7 @@ export function HostEditorModal() {
       setKeepAliveSec("15");
       setTagsText("");
       setNotes("");
+      setEnvVarsText("");
       setEnvironment("dev");
       setLegacyKex(false);
       setAgentForwarding(false);
@@ -168,6 +177,7 @@ export function HostEditorModal() {
           ? eff.inheritedFrom.jumpHostId
           : null,
       themeName: themeObj.name,
+      envVarCount: Object.keys(parseEnvVarsText(envVarsText).envVars ?? {}).length,
     };
   }, [
     existing,
@@ -186,6 +196,7 @@ export function HostEditorModal() {
     jumpHostId,
     themeId,
     startupSnippetId,
+    envVarsText,
     legacyKex,
     agentForwarding,
     groupsMap,
@@ -250,6 +261,11 @@ export function HostEditorModal() {
         return;
       }
     }
+    const envParsed = parseEnvVarsText(envVarsText);
+    if (envParsed.error) {
+      setSaveError(envParsed.error);
+      return;
+    }
     const tags = tagsText
       .split(",")
       .map((t) => t.trim())
@@ -273,6 +289,7 @@ export function HostEditorModal() {
         keepAliveSec: parsedKeepAlive,
         tags,
         notes: notes.trim(),
+        envVars: envParsed.envVars,
         environment,
         legacyKex,
         agentForwarding,
@@ -520,7 +537,7 @@ export function HostEditorModal() {
             </div>
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="h-keepalive" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>KeepAlive (сек, 0–300)</label>
+            <label htmlFor="h-keepalive" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>KeepAlive (сек, 0–3600)</label>
             <Input id="h-keepalive" value={keepAliveSec} onValueChange={setKeepAliveSec} placeholder="15" />
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -552,6 +569,28 @@ export function HostEditorModal() {
               value={notes}
               onValueChange={setNotes}
               placeholder="Назначение узла, график обслуживания..."
+            />
+          </div>
+          <div style={{ gridColumn: "1 / -1", display: "flex", flexDirection: "column", gap: 4 }}>
+            <label htmlFor="h-envvars" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
+              Переменные окружения (SetEnv, KEY=VALUE построчно)
+            </label>
+            <textarea
+              id="h-envvars"
+              rows={3}
+              value={envVarsText}
+              onChange={(e) => setEnvVarsText(e.target.value)}
+              placeholder={"APP_ENV=production\nLANG=en_US.UTF-8"}
+              style={{
+                width: "100%",
+                padding: 8,
+                borderRadius: 10,
+                border: "1px solid var(--tvx-border)",
+                background: "var(--tvx-bg)",
+                color: "var(--tvx-text)",
+                fontFamily: "var(--tvx-mono)",
+                fontSize: 12,
+              }}
             />
           </div>
           {saveError && (
@@ -591,6 +630,7 @@ export function HostEditorModal() {
                 ? ` · Бастион: ${effectivePreview.jumpLabel}${effectivePreview.jumpSource ? ` (из ${effectivePreview.jumpSource})` : ""}`
                 : ""}
               {` · Тема: ${effectivePreview.themeName}`}
+              {effectivePreview.envVarCount > 0 ? ` · SetEnv: ${effectivePreview.envVarCount}` : ""}
             </div>
           </div>
         </div>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Button, Input, Select, Switch } from "glisse";
 import { resolveEffectiveHostConfig, type TunnelDirection } from "@terminvox/core";
 import { useIsMobile } from "../hooks/useIsMobile";
@@ -74,10 +74,29 @@ export function TunnelStudioView() {
   const [autoStart, setAutoStart] = useState(false);
   const [busyRuleIds, setBusyRuleIds] = useState<Set<string>>(() => new Set());
   const [copiedRuleId, setCopiedRuleId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [startingAuto, setStartingAuto] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const tunnelSummary = useMemo(() => {
+    let activeCount = 0;
+    let totalConns = 0;
+    let totalBytes = 0;
+    for (const t of activeTunnels) {
+      if (t.status === "active") activeCount += 1;
+      totalConns += t.activeConnections;
+      totalBytes += t.bytesRx + t.bytesTx;
+    }
+    return { activeCount, totalConns, totalBytes };
+  }, [activeTunnels]);
 
   const stoppedAutoStartRules = useMemo(
     () => rules.filter((r) => r.autoStart && !activeByRuleId.has(r.id) && hostsById.has(r.hostId)),
@@ -109,14 +128,22 @@ export function TunnelStudioView() {
     return `${rule.bindAddress}:${rule.localPort} ──▶ ${hostLabel} ──▶ ${rule.targetHost}:${rule.targetPort}`;
   };
 
+  const scheduleCopiedClear = (marker: string) => {
+    setCopiedRuleId(marker);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedRuleId((c) => (c === marker ? null : c));
+    }, 1600);
+  };
+
   const copyCliForRule = async (rule: (typeof rules)[number]) => {
     const host = hostsById.get(rule.hostId);
     if (!host) return;
     const eff = resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, defaultThemeId);
     const cmd = buildTunnelCliCommand(rule, host, eff.username);
     if (await copyTextSafe(cmd)) {
-      setCopiedRuleId(`cli:${rule.id}`);
-      window.setTimeout(() => setCopiedRuleId((c) => (c === `cli:${rule.id}` ? null : c)), 1600);
+      scheduleCopiedClear(`cli:${rule.id}`);
     }
   };
 
@@ -124,8 +151,7 @@ export function TunnelStudioView() {
     const hostPart = rule.bindAddress === "0.0.0.0" ? "127.0.0.1" : rule.bindAddress.includes(":") ? `[${rule.bindAddress}]` : rule.bindAddress;
     const val = `http://${hostPart}:${rule.localPort}`;
     if (await copyTextSafe(val)) {
-      setCopiedRuleId(`url:${rule.id}`);
-      window.setTimeout(() => setCopiedRuleId((c) => (c === `url:${rule.id}` ? null : c)), 1600);
+      scheduleCopiedClear(`url:${rule.id}`);
     }
   };
 
@@ -231,6 +257,13 @@ export function TunnelStudioView() {
     }
   };
 
+  const onBuilderKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter" && !creating) {
+      e.preventDefault();
+      void handleCreate();
+    }
+  };
+
   return (
     <div
       className="tvx-page"
@@ -248,34 +281,52 @@ export function TunnelStudioView() {
             Туннели работают в фоне через шифрованный SSH-канал без необходимости держать открытым окно терминала.
           </p>
         </div>
-        {stoppedAutoStartRules.length > 0 && (
-          <Button
-            size="sm"
-            variant="filled"
-            loading={startingAuto}
-            disabled={startingAuto}
-            onClick={async () => {
-              setStartingAuto(true);
-              setErrorMsg(null);
-              try {
-                const res = await startAutoStartTunnels();
-                if (res.started === 0 && res.failed === 0) {
-                  const settled = await Promise.allSettled(stoppedAutoStartRules.map((r) => startTunnel(r)));
-                  const fails = settled.filter((x) => x.status === "rejected").length;
-                  if (fails > 0) setErrorMsg(`Не удалось запустить автозапуск для ${fails} правил(а).`);
-                } else if (res.failed > 0) {
-                  setErrorMsg(`Запущено: ${res.started}, ошибок: ${res.failed}.`);
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          {activeTunnels.length > 0 && (
+            <span
+              role="status"
+              style={{
+                fontFamily: "var(--tvx-mono)",
+                fontSize: 12,
+                padding: "5px 10px",
+                borderRadius: 999,
+                border: "1px solid var(--tvx-border)",
+                background: "var(--tvx-surface)",
+                color: "var(--tvx-emerald)",
+              }}
+            >
+              Активно: {tunnelSummary.activeCount} · {tunnelSummary.totalConns} conn · {formatTrafficBytes(tunnelSummary.totalBytes)}
+            </span>
+          )}
+          {stoppedAutoStartRules.length > 0 && (
+            <Button
+              size="sm"
+              variant="filled"
+              loading={startingAuto}
+              disabled={startingAuto}
+              onClick={async () => {
+                setStartingAuto(true);
+                setErrorMsg(null);
+                try {
+                  const res = await startAutoStartTunnels();
+                  if (res.started === 0 && res.failed === 0) {
+                    const settled = await Promise.allSettled(stoppedAutoStartRules.map((r) => startTunnel(r)));
+                    const fails = settled.filter((x) => x.status === "rejected").length;
+                    if (fails > 0) setErrorMsg(`Не удалось запустить автозапуск для ${fails} правил(а).`);
+                  } else if (res.failed > 0) {
+                    setErrorMsg(`Запущено: ${res.started}, ошибок: ${res.failed}.`);
+                  }
+                } catch (err) {
+                  setErrorMsg(err instanceof Error ? err.message : String(err));
+                } finally {
+                  setStartingAuto(false);
                 }
-              } catch (err) {
-                setErrorMsg(err instanceof Error ? err.message : String(err));
-              } finally {
-                setStartingAuto(false);
-              }
-            }}
-          >
-            Запустить автозапуск ({stoppedAutoStartRules.length})
-          </Button>
-        )}
+              }}
+            >
+              Запустить автозапуск ({stoppedAutoStartRules.length})
+            </Button>
+          )}
+        </div>
       </div>
 
       {/* Builder Bar */}
@@ -290,7 +341,7 @@ export function TunnelStudioView() {
       >
         <div className="tvx-span-full" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
           <label htmlFor="tun-lbl" style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Название</label>
-          <Input id="tun-lbl" size="sm" value={label} onValueChange={setLabel} placeholder="Postgres Primary" />
+          <Input id="tun-lbl" size="sm" value={label} onValueChange={setLabel} onKeyDown={onBuilderKeyDown} placeholder="Postgres Primary" />
         </div>
         <div className="tvx-span-full" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
           <label htmlFor="tun-host" style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>SSH-хост</label>
@@ -326,19 +377,19 @@ export function TunnelStudioView() {
           <label htmlFor="tun-lp" style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>
             {direction === "remote" ? "Удал. порт" : "Лок. порт"}
           </label>
-          <Input id="tun-lp" size="sm" value={localPort} onValueChange={setLocalPort} placeholder={direction === "remote" ? "8080" : "15432"} />
+          <Input id="tun-lp" size="sm" value={localPort} onValueChange={setLocalPort} onKeyDown={onBuilderKeyDown} placeholder={direction === "remote" ? "8080" : "15432"} />
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
           <label htmlFor="tun-th" style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>
             {direction === "remote" ? "Лок. хост" : "Цель"}
           </label>
-          <Input id="tun-th" size="sm" value={targetHost} onValueChange={setTargetHost} disabled={direction === "dynamic"} />
+          <Input id="tun-th" size="sm" value={targetHost} onValueChange={setTargetHost} onKeyDown={onBuilderKeyDown} disabled={direction === "dynamic"} />
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
           <label htmlFor="tun-tp" style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>
             {direction === "remote" ? "Лок. порт" : "Цел. порт"}
           </label>
-          <Input id="tun-tp" size="sm" value={targetPort} onValueChange={setTargetPort} disabled={direction === "dynamic"} placeholder="5432" />
+          <Input id="tun-tp" size="sm" value={targetPort} onValueChange={setTargetPort} onKeyDown={onBuilderKeyDown} disabled={direction === "dynamic"} placeholder="5432" />
         </div>
         <div className="tvx-span-full" style={{ gridColumn: "1 / -1", display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap", paddingTop: 4 }}>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>

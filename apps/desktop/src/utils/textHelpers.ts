@@ -82,6 +82,50 @@ export function formatUptimeCompact(uptimeSec: number): string {
   return `${minutes}м ${seconds}с`;
 }
 
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const ENV_CTRL_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+const MAX_ENV_VARS = 128;
+const MAX_ENV_VALUE_LEN = 2048;
+
+export function formatEnvVarsText(envVars?: Record<string, string>): string {
+  if (!envVars) return "";
+  const keys = Object.keys(envVars).sort((a, b) => a.localeCompare(b));
+  if (keys.length === 0) return "";
+  return keys.map((k) => `${k}=${envVars[k]}`).join("\n");
+}
+
+export function parseEnvVarsText(raw: string): { envVars?: Record<string, string>; error?: string } {
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eqIdx = rawLine.indexOf("=");
+    if (eqIdx <= 0) {
+      return { error: `Некорректная строка окружения: «${trimmed.slice(0, 40)}» (ожидается KEY=VALUE).` };
+    }
+    const key = rawLine.slice(0, eqIdx).trim();
+    const val = rawLine.slice(eqIdx + 1);
+    if (!ENV_KEY_RE.test(key)) {
+      return { error: `Недопустимое имя переменной окружения: «${key.slice(0, 40)}».` };
+    }
+    if (ENV_CTRL_RE.test(val)) {
+      return { error: `Значение переменной «${key}» содержит недопустимые управляющие символы.` };
+    }
+    if (val.length > MAX_ENV_VALUE_LEN) {
+      return { error: `Значение переменной «${key}» превышает лимит ${MAX_ENV_VALUE_LEN} символов.` };
+    }
+    if (!Object.prototype.hasOwnProperty.call(out, key)) {
+      count += 1;
+      if (count > MAX_ENV_VARS) {
+        return { error: `Превышен лимит переменных окружения (${MAX_ENV_VARS}).` };
+      }
+    }
+    out[key] = val;
+  }
+  return count > 0 ? { envVars: out } : { envVars: undefined };
+}
+
 function isValidInventoryAddress(addr: string): boolean {
   const trimmed = addr.trim();
   if (!trimmed || trimmed.length > 255) return false;
