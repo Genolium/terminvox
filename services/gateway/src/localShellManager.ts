@@ -132,11 +132,13 @@ export class LocalShellManager {
     const normalizeCrLf = createCrLfNormalizer();
 
     proc.stdout.on("data", (chunk: Buffer) => {
+      if (this.sessions.get(req.sessionId) !== session) return;
       const text = outDecoder.write(chunk);
       if (text) this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(text, "out") });
     });
 
     proc.stderr.on("data", (chunk: Buffer) => {
+      if (this.sessions.get(req.sessionId) !== session) return;
       const text = errDecoder.write(chunk);
       if (text) this.emit({ type: "data", sessionId: req.sessionId, data: normalizeCrLf(text, "err") });
     });
@@ -193,9 +195,18 @@ export class LocalShellManager {
     const s = this.sessions.get(sessionId);
     if (!s || s.proc.killed || !s.proc.stdin.writable) return false;
 
+    const safeWrite = (chunk: string): boolean => {
+      if (s.proc.killed || !s.proc.stdin.writable) return false;
+      try {
+        s.proc.stdin.write(chunk);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
     if (!s.isWindowsShell) {
-      s.proc.stdin.write(data);
-      return true;
+      return safeWrite(data);
     }
 
     // Strip terminal escape sequences (arrows, function keys) so pipe-mode lineBuffer stays clean
@@ -209,7 +220,7 @@ export class LocalShellManager {
         const line = s.lineBuffer;
         s.lineBuffer = "";
         this.emit({ type: "data", sessionId, data: "\r\n" });
-        if (!s.proc.killed && s.proc.stdin.writable) s.proc.stdin.write(line + "\n");
+        safeWrite(line + "\n");
       } else if (ch === "\n") {
         if (s.pendingCr) {
           s.pendingCr = false;
@@ -218,7 +229,7 @@ export class LocalShellManager {
         const line = s.lineBuffer;
         s.lineBuffer = "";
         this.emit({ type: "data", sessionId, data: "\r\n" });
-        if (!s.proc.killed && s.proc.stdin.writable) s.proc.stdin.write(line + "\n");
+        safeWrite(line + "\n");
       } else if (ch === "\x7f" || ch === "\b") {
         s.pendingCr = false;
         const bufChars = Array.from(s.lineBuffer);
@@ -238,7 +249,7 @@ export class LocalShellManager {
         s.pendingCr = false;
         s.lineBuffer = "";
         this.emit({ type: "data", sessionId, data: "^C\r\n" });
-        if (!s.proc.killed && s.proc.stdin.writable) s.proc.stdin.write("\n");
+        safeWrite("\n");
       } else if (ch >= " " && s.lineBuffer.length < MAX_LINE_BUFFER_CHARS) {
         s.pendingCr = false;
         s.lineBuffer += ch;

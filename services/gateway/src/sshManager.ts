@@ -68,14 +68,14 @@ function parseOpenSshKeyType(raw: Buffer): string {
   return /^[a-z0-9@._-]+$/i.test(alg) ? alg : "ssh-host-key";
 }
 
-function sanitizeShellEnv(envVars?: Record<string, string>): Record<string, string> | undefined {
+export function sanitizeShellEnv(envVars?: Record<string, string>): Record<string, string> | undefined {
   if (!envVars || typeof envVars !== "object") return undefined;
   const out: Record<string, string> = {};
   let count = 0;
   for (const [k, v] of Object.entries(envVars)) {
-    if (count >= 64) break;
+    if (count >= 128) break;
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) continue;
-    if (typeof v !== "string" || v.length > 4096 || v.includes("\0")) continue;
+    if (typeof v !== "string" || v.length > 4096 || /[\r\n\0]/.test(v)) continue;
     out[k] = v;
     count += 1;
   }
@@ -88,7 +88,7 @@ export function buildSshClientConfig(
 ): ConnectConfig {
   const rawKeepAlive = Number(host.keepAliveSec);
   const clampedKeepAlive = Number.isFinite(rawKeepAlive)
-    ? Math.max(0, Math.min(300, Math.round(rawKeepAlive)))
+    ? Math.max(0, Math.min(3600, Math.round(rawKeepAlive)))
     : 15;
   const pinnedAddress = (host as { connectAddress?: string }).connectAddress;
   const cfg: ConnectConfig = {
@@ -234,6 +234,11 @@ export async function connectSshClient(
       if (settled) return;
       settled = true;
       try {
+        (sockStream as { destroy?: () => void } | undefined)?.destroy?.();
+      } catch {
+        // Ignore
+      }
+      try {
         client.end();
       } catch {
         // Ignore
@@ -344,6 +349,7 @@ export function execSshCommand(
     const timer = setTimeout(() => {
       finishError(new Error(`Command timed out after ${safeTimeout}ms`));
     }, safeTimeout);
+    timer.unref?.();
 
     client.exec(command, (err, stream) => {
       if (settled) {
@@ -667,8 +673,12 @@ export class SshManager {
   write(sessionId: string, data: string): boolean {
     const s = this.sessions.get(sessionId);
     if (!s || s.stream.destroyed) return false;
-    s.stream.write(data);
-    return true;
+    try {
+      s.stream.write(data);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   resize(sessionId: string, cols: number, rows: number): void {
@@ -676,7 +686,11 @@ export class SshManager {
     if (!s || s.stream.destroyed) return;
     const safeCols = Math.max(1, Math.min(500, Math.round(cols) || 80));
     const safeRows = Math.max(1, Math.min(200, Math.round(rows) || 24));
-    s.stream.setWindow(safeRows, safeCols, 0, 0);
+    try {
+      s.stream.setWindow(safeRows, safeCols, 0, 0);
+    } catch {
+      // Ignore closed-channel resize error
+    }
   }
 
   close(sessionId: string): boolean {

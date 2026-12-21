@@ -343,6 +343,7 @@ export class SftpManager {
       const timer = setTimeout(() => {
         rs.destroy(new Error("SFTP read stream timed out"));
       }, SFTP_STREAM_IDLE_MS);
+      timer.unref?.();
       const bump = () => timer.refresh?.();
       rs.on("data", (c: Buffer) => {
         bump();
@@ -480,16 +481,25 @@ export class SftpManager {
     fileName: string,
     totalBytes: number,
     rs: NodeJS.ReadableStream,
-    ws: NodeJS.WritableStream
+    ws: NodeJS.WritableStream,
+    upstream?: NodeJS.ReadableStream
   ): Promise<{ bytes: number }> {
     const transferId = `tx_${crypto.randomBytes(6).toString("hex")}`;
     let bytesSent = 0;
     let lastEmitAt = 0;
     const idleTimer = setTimeout(() => {
-      if ("destroy" in rs && typeof rs.destroy === "function") {
-        rs.destroy(new Error("Transfer stream idle timeout"));
+      const timeoutErr = new Error("Transfer stream idle timeout");
+      for (const st of [upstream, rs, ws]) {
+        if (st && "destroy" in st && typeof st.destroy === "function") {
+          try {
+            st.destroy(timeoutErr);
+          } catch {
+            // Ignore
+          }
+        }
       }
     }, SFTP_STREAM_IDLE_MS);
+    idleTimer.unref?.();
 
     rs.on("data", (chunk: string | Buffer) => {
       idleTimer.refresh?.();
@@ -501,7 +511,11 @@ export class SftpManager {
       }
     });
 
-    return pipeline(rs, ws).then(
+    const pipePromise = upstream
+      ? pipeline(upstream, rs as NodeJS.ReadWriteStream, ws)
+      : pipeline(rs, ws);
+
+    return pipePromise.then(
       () => {
         clearTimeout(idleTimer);
         const finalBytes = bytesSent > 0 ? bytesSent : totalBytes;
@@ -619,19 +633,18 @@ export class SftpManager {
       },
     });
     const ws = sftp.createWriteStream(safePath);
-    sourceStream.on("error", (err) => limiter.destroy(err));
-    sourceStream.pipe(limiter);
     return await this.trackTransfer(
       sessionId,
       path.posix.basename(safePath) || "upload",
       expectedSize && expectedSize > 0 ? expectedSize : 0,
       limiter,
-      ws
+      ws,
+      sourceStream
     );
   }
 
   async listLocal(localPath?: string): Promise<{ path: string; entries: SftpEntry[] }> {
-    const target = localPath ? path.resolve(localPath) : os.homedir();
+    const target = localPath ? assertValidLocalPath(localPath) : os.homedir();
     const dirents = (await fsp.readdir(target, { withFileTypes: true })).slice(0, MAX_LOCAL_ENTRIES);
     const entries: SftpEntry[] = [];
 

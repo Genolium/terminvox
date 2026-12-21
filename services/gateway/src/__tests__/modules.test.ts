@@ -3,10 +3,14 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough, Writable } from "node:stream";
 import zlib from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { HttpError } from "../httpUtils.js";
 import { assertAllowedSshTarget, probeSingleHost, stripClientConnectAddress } from "../hostProbe.js";
+import { LocalShellManager } from "../localShellManager.js";
+import { SftpManager } from "../sftpManager.js";
+import { buildSshClientConfig, sanitizeShellEnv, type SshManager } from "../sshManager.js";
 import { matchesIfNoneMatch, serveStaticRequest } from "../staticServer.js";
 import { SyncStore } from "../syncStore.js";
 import { APP_VERSION } from "../version.js";
@@ -296,5 +300,93 @@ describe("staticServer SPA hosting", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await fs.rm(rootDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Sprint 18 gateway SSH/SFTP/LocalShell hardening", () => {
+  it("clamps keepAliveSec to 0..3600 seconds in buildSshClientConfig", () => {
+    const noop = () => {};
+    expect(
+      buildSshClientConfig({ address: "example.com", port: 22, username: "ops", keepAliveSec: 900, trustOnFirstUse: true }, noop)
+        .keepaliveInterval
+    ).toBe(900_000);
+    expect(
+      buildSshClientConfig({ address: "example.com", port: 22, username: "ops", keepAliveSec: 9999, trustOnFirstUse: true }, noop)
+        .keepaliveInterval
+    ).toBe(3_600_000);
+    expect(
+      buildSshClientConfig({ address: "example.com", port: 22, username: "ops", keepAliveSec: 0, trustOnFirstUse: true }, noop)
+        .keepaliveInterval
+    ).toBe(0);
+  });
+
+  it("caps sanitizeShellEnv at 128 entries and rejects invalid keys or CR/LF/NUL values", () => {
+    const env: Record<string, string> = {
+      "1BAD": "x",
+      "A-B": "y",
+      BAD_CR: "a\rb",
+      BAD_LF: "a\nb",
+      BAD_NUL: "a\0b",
+    };
+    for (let i = 0; i < 130; i++) {
+      env[`KEY_${i}`] = `val_${i}`;
+    }
+    const clean = sanitizeShellEnv(env);
+    expect(clean).toBeDefined();
+    expect(Object.keys(clean!)).toHaveLength(128);
+    expect(clean!["1BAD"]).toBeUndefined();
+    expect(clean!["A-B"]).toBeUndefined();
+    expect(clean!.BAD_CR).toBeUndefined();
+    expect(clean!.BAD_LF).toBeUndefined();
+    expect(clean!.BAD_NUL).toBeUndefined();
+    expect(clean!.KEY_0).toBe("val_0");
+    expect(clean!.KEY_127).toBe("val_127");
+    expect(clean!.KEY_128).toBeUndefined();
+  });
+
+  it("rejects NUL-byte paths in SftpManager.listLocal and >512MiB expectedSize in writeRemoteStream", async () => {
+    const mgr = new SftpManager({ getSession: () => undefined } as unknown as SshManager, () => {});
+    await expect(mgr.listLocal("bad\0path")).rejects.toThrow(/Некорректный локальный путь/);
+    const src = new PassThrough();
+    await expect(mgr.writeRemoteStream("s1", "/tmp/big.bin", src, 512 * 1024 * 1024 + 1)).rejects.toThrow(/лимит/);
+    src.destroy();
+  });
+
+  it("destroys upstream sourceStream when downstream SFTP write stream fails mid-transfer", async () => {
+    const failingWs = new Writable({
+      write(_chunk, _enc, cb) {
+        cb(new Error("Simulated SFTP write failure"));
+      },
+    });
+    const fakeSftp = {
+      createWriteStream: () => failingWs,
+      on: () => fakeSftp,
+      end: () => {},
+    };
+    const fakeSsh = {
+      getSession: () => ({
+        client: {
+          once: () => {},
+          off: () => {},
+          sftp: (cb: (err: Error | null, sftp: typeof fakeSftp) => void) => cb(null, fakeSftp),
+        },
+      }),
+    } as unknown as SshManager;
+
+    const events: string[] = [];
+    const mgr = new SftpManager(fakeSsh, (ev) => {
+      if (ev.type === "transfer") events.push(ev.status);
+    });
+    const source = new PassThrough();
+    const uploadPromise = mgr.writeRemoteStream("sess-1", "/tmp/fail.bin", source, 10);
+    source.write(Buffer.from("hello"));
+    await expect(uploadPromise).rejects.toThrow(/Simulated SFTP write failure/);
+    expect(source.destroyed).toBe(true);
+    expect(events).toContain("error");
+  });
+
+  it("returns false cleanly from LocalShellManager.write for unknown session", () => {
+    const mgr = new LocalShellManager(() => {});
+    expect(mgr.write("nonexistent", "ls\n")).toBe(false);
   });
 });

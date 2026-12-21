@@ -106,7 +106,7 @@ export function SettingsAiTab() {
         type="password"
         value={voxAiConfig.apiKey}
         onValueChange={(apiKey) => setVoxAiConfig({ apiKey })}
-        placeholder="API ключ Gemini / OpenAI (не требуется для Ollama)"
+        placeholder="API ключ (не нужен для Ollama)"
       />
 
       <div style={{ borderTop: "1px solid var(--tvx-border)", paddingTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
