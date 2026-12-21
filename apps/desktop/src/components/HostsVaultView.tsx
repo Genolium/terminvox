@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Button, SearchField, Select } from "glisse";
-import { LayoutGrid, List, Star, Wifi } from "lucide-react";
+import { Activity, LayoutGrid, List, Star, Wifi } from "lucide-react";
 import { exportHostsToOpenSshConfig, resolveEffectiveHostConfig, type EnvironmentKind, type HostGroup } from "@terminvox/core";
 import { isTauriEnvironment } from "@terminvox/transport";
 import { useIsMobile } from "../hooks/useIsMobile";
@@ -13,6 +13,10 @@ import { HostGroupModals } from "./hosts/HostGroupModals";
 import { HostGroupSidebar, MobileGroupStrip, type GroupTreeNode } from "./hosts/HostGroupSidebar";
 import { DesktopHostGrid, DesktopHostTable, MobileHostCards, type HostInventoryProps } from "./hosts/HostInventoryViews";
 import { BatchHostActionsBar, ProbeSummaryBar, RecentHostsStrip } from "./hosts/HostQuickStrips";
+
+const VoxPulseFleetView = lazy(() =>
+  import("./hosts/VoxPulseFleetView").then((m) => ({ default: m.VoxPulseFleetView }))
+);
 
 export function HostsVaultView() {
   const isMobile = useIsMobile();
@@ -35,6 +39,9 @@ export function HostsVaultView() {
   const openHostSession = useTerminvoxStore((s) => s.openHostSession);
   const openHostInSftp = useTerminvoxStore((s) => s.openHostInSftp);
   const openLocalShell = useTerminvoxStore((s) => s.openLocalShell);
+  const openSettings = useTerminvoxStore((s) => s.openSettings);
+  const viewMode = useTerminvoxStore((s) => s.hostsViewMode);
+  const setViewMode = useTerminvoxStore((s) => s.setHostsViewMode);
   const gatewayHostLocalDisabled = useTerminvoxStore((s) => s.gatewayHostLocalDisabled);
   const localShellAvailable = isTauriEnvironment() || !gatewayHostLocalDisabled;
   const upsertGroup = useTerminvoxStore((s) => s.upsertGroup);
@@ -48,7 +55,6 @@ export function HostsVaultView() {
   const [selectedGroupId, setSelectedGroupId] = useState<string>("all");
   const [pinnedOnly, setPinnedOnly] = useState(false);
   const [sortBy, setSortBy] = useState<"default" | "name" | "recent" | "rtt" | "env">("default");
-  const [viewMode, setViewMode] = useState<"list" | "grid">("list");
   const [copiedHostId, setCopiedHostId] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
@@ -549,7 +555,28 @@ export function HostsVaultView() {
                 { value: "env", label: "По контуру" },
               ]}
             />
-            {!isMobile && (
+            {isMobile ? (
+              <div style={{ display: "inline-flex", gap: 4 }}>
+                <Button
+                  size="sm"
+                  aria-label="Вид списка"
+                  variant={viewMode !== "fleet" ? "filled" : "glass"}
+                  icon={<List size={13} strokeWidth={1.7} />}
+                  onClick={() => setViewMode("list")}
+                >
+                  Список
+                </Button>
+                <Button
+                  size="sm"
+                  aria-label="Мониторинг VoxPulse Fleet"
+                  variant={viewMode === "fleet" ? "filled" : "glass"}
+                  icon={<Activity size={13} strokeWidth={1.7} />}
+                  onClick={() => setViewMode("fleet")}
+                >
+                  Пульс
+                </Button>
+              </div>
+            ) : (
               <div style={{ display: "inline-flex", gap: 4 }}>
                 <Button
                   size="sm"
@@ -564,6 +591,14 @@ export function HostsVaultView() {
                   variant={viewMode === "grid" ? "filled" : "glass"}
                   icon={<LayoutGrid size={13} strokeWidth={1.7} />}
                   onClick={() => setViewMode("grid")}
+                />
+                <Button
+                  size="sm"
+                  aria-label="Мониторинг VoxPulse Fleet"
+                  title="VoxPulse Fleet — мониторинг серверов"
+                  variant={viewMode === "fleet" ? "filled" : "glass"}
+                  icon={<Activity size={13} strokeWidth={1.7} />}
+                  onClick={() => setViewMode("fleet")}
                 />
               </div>
             )}
@@ -652,6 +687,21 @@ export function HostsVaultView() {
             )}
           </div>
         </div>
+      ) : viewMode === "fleet" ? (
+        <Suspense
+          fallback={
+            <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "var(--tvx-muted)", fontSize: 13 }}>
+              Загрузка VoxPulse Fleet...
+            </div>
+          }
+        >
+          <VoxPulseFleetView
+            hosts={filteredHosts}
+            onOpenHost={openHostSession}
+            onOpenSftp={openHostInSftp}
+            onOpenSettings={() => openSettings("account")}
+          />
+        </Suspense>
       ) : isMobile ? (
         <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 10, minHeight: 0, overflowY: "auto" }}>
           {showSidebar && (

@@ -58,7 +58,21 @@ export interface TransferProgressItem {
   fileName: string;
   bytesSent: number;
   totalBytes: number;
-  status: "running" | "done" | "error";
+  filesDone?: number;
+  totalFiles?: number;
+  status: "running" | "done" | "error" | "cancelled";
+}
+
+export function upsertTransferList(
+  prev: TransferProgressItem[],
+  item: TransferProgressItem,
+  maxItems = 8
+): TransferProgressItem[] {
+  const idx = prev.findIndex((t) => t.transferId === item.transferId);
+  const next = [...prev];
+  if (idx >= 0) next[idx] = item;
+  else next.unshift(item);
+  return next.slice(0, maxItems);
 }
 
 export const MIXED_CONTENT_STATUS =
@@ -86,6 +100,7 @@ export interface TerminvoxState {
   gatewayHostLocalDisabled: boolean;
 
   section: AppSection;
+  hostsViewMode: "list" | "grid" | "fleet";
   paletteOpen: boolean;
   shortcutsOpen: boolean;
   hostModalOpen: boolean;
@@ -130,6 +145,8 @@ export interface TerminvoxState {
   bootstrap: () => Promise<void>;
   refreshGatewayHealth: () => Promise<void>;
   setSection: (sec: AppSection) => void;
+  setHostsViewMode: (mode: "list" | "grid" | "fleet") => void;
+  upsertTransferItem: (item: TransferProgressItem) => void;
   setPaletteOpen: (open: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
   openHostModal: (hostId?: string | null, initialTab?: "host" | "import") => void;

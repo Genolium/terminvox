@@ -12,6 +12,7 @@ import { collectLeafPanes } from "../splitTree";
 import {
   MIXED_CONTENT_STATUS,
   isMixedContentBlocked,
+  upsertTransferList,
   type StoreGet,
   type StoreRuntime,
   type StoreSet,
@@ -37,6 +38,8 @@ import {
 type SyncPreferencesActions = Pick<
   TerminvoxState,
   | "setSection"
+  | "setHostsViewMode"
+  | "upsertTransferItem"
   | "setPaletteOpen"
   | "setShortcutsOpen"
   | "openHostModal"
@@ -73,6 +76,9 @@ export function createSyncPreferencesSlice(
             ? s.unreadTabIds.filter((id) => id !== s.activeTabId)
             : s.unreadTabIds,
       })),
+    setHostsViewMode: (hostsViewMode) => set({ hostsViewMode }),
+    upsertTransferItem: (item) =>
+      set((s) => ({ transfers: upsertTransferList(s.transfers, item) })),
     setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
     setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
     openHostModal: (hostId = null, initialTab = "host") =>

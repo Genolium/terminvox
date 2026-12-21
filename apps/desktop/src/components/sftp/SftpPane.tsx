@@ -41,6 +41,7 @@ export interface SftpPaneProps {
   onCrossDrop: (fromSide: "left" | "right", path: string) => void;
   onDropFiles: (side: "left" | "right", source: string, dirPath: string, files: FileList) => void;
   onCloudUpload: (fromSide: "left" | "right", files: FileList) => void;
+  onCloudUploadFolder: (fromSide: "left" | "right", files: FileList) => void;
   onSelectSource: (side: "left" | "right", val: string) => void;
   onResetDisconnectedSource: (side: "left" | "right", nextSource: string) => void;
   onLoadPane: (side: "left" | "right", source: string, pathVal: string) => void;
@@ -93,6 +94,7 @@ export const SftpPane = memo(function SftpPane({
   onCrossDrop,
   onDropFiles,
   onCloudUpload,
+  onCloudUploadFolder,
   onSelectSource,
   onResetDisconnectedSource,
   onLoadPane,
@@ -115,6 +117,7 @@ export const SftpPane = memo(function SftpPane({
 }: SftpPaneProps) {
   const dragDepthRef = useRef(0);
   const uploadRef = useRef<HTMLInputElement | null>(null);
+  const uploadDirRef = useRef<HTMLInputElement | null>(null);
   const isDropZone = Boolean(source && source !== "local");
 
   const breadcrumbs = useMemo(() => (source ? parseBreadcrumbSegments(pathVal) : []), [source, pathVal]);
@@ -457,14 +460,38 @@ export const SftpPane = memo(function SftpPane({
                 e.target.value = "";
               }}
             />
-            <Button
-              size="sm"
-              variant="filled"
-              disabled={!(oppositeSource && oppositeSource !== "local")}
-              onClick={() => uploadRef.current?.click()}
-            >
-              Выбрать файлы и загрузить на сервер
-            </Button>
+            <input
+              ref={uploadDirRef}
+              type="file"
+              multiple
+              aria-label="Выбрать папку для загрузки по SFTP"
+              className="tvx-sr-only"
+              {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+              onChange={(e) => {
+                const files = e.target.files;
+                if (files && files.length > 0) {
+                  onCloudUploadFolder(side, files);
+                }
+                e.target.value = "";
+              }}
+            />
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+              <Button
+                size="sm"
+                variant="filled"
+                disabled={!(oppositeSource && oppositeSource !== "local")}
+                onClick={() => uploadRef.current?.click()}
+              >
+                Выбрать файлы и загрузить на сервер
+              </Button>
+              <Button
+                size="sm"
+                disabled={!(oppositeSource && oppositeSource !== "local")}
+                onClick={() => uploadDirRef.current?.click()}
+              >
+                Загрузить папку
+              </Button>
+            </div>
           </div>
         ) : (
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
@@ -514,11 +541,16 @@ export const SftpPane = memo(function SftpPane({
             <tbody>
               {visible.map((entry) => {
                 const isChecked = selectedSet.has(entry.path);
+                const canTransferEntry = entry.isDirectory
+                  ? Boolean(oppositeSource && !(oppositeSource === "local" && localFsCloudDisabled))
+                  : source === "local"
+                    ? Boolean(oppositeSource && oppositeSource !== "local")
+                    : true;
                 return (
                   <tr
                     key={entry.path}
                     className="tvx-row-hover"
-                    draggable={!entry.isDirectory}
+                    draggable={canTransferEntry}
                     onDragStart={(e) => {
                       e.dataTransfer.setData(
                         SFTP_DRAG_MIME,
@@ -630,9 +662,10 @@ export const SftpPane = memo(function SftpPane({
                             Переим.
                           </Button>
                         )}
-                        {!entry.isDirectory && (source === "local" ? Boolean(oppositeSource && oppositeSource !== "local") : true) && (
+                        {canTransferEntry && (
                           <Button
                             size="sm"
+                            title={entry.isDirectory ? "Передать папку рекурсивно" : undefined}
                             aria-label={side === "left" ? `Отправить ${entry.name} в правую панель` : `Скачать или передать ${entry.name}`}
                             onClick={() => onTransfer(side, entry)}
                           >

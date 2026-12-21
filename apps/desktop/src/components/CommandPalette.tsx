@@ -46,6 +46,7 @@ function CommandPaletteDialog() {
   const localShellAvailable = isTauriEnvironment() || !gatewayHostLocalDisabled;
   const persistSnapshot = useTerminvoxStore((s) => s.persistSnapshot);
   const setSection = useTerminvoxStore((s) => s.setSection);
+  const setHostsViewMode = useTerminvoxStore((s) => s.setHostsViewMode);
   const setActiveTab = useTerminvoxStore((s) => s.setActiveTab);
   const tabs = useTerminvoxStore((s) => s.tabs);
   const activeTabId = useTerminvoxStore((s) => s.activeTabId);
@@ -280,6 +281,16 @@ function CommandPaletteDialog() {
           ]
         : []),
       {
+        id: "action:voxpulse-fleet",
+        label: "VoxPulse Fleet — мониторинг серверов",
+        hint: "Пульс",
+        run: () => {
+          setHostsViewMode("fleet");
+          setSection("hosts");
+          setPaletteOpen(false);
+        },
+      },
+      {
         id: "action:gateway-metrics",
         label: "Статус и метрики шлюза",
         hint: "Настройки",
@@ -379,6 +390,7 @@ function CommandPaletteDialog() {
     openLocalShell,
     openSettings,
     probeHosts,
+    setHostsViewMode,
     setPaletteOpen,
     setSection,
     setShortcutsOpen,

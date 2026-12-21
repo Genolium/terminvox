@@ -2,12 +2,18 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { useShallow } from "zustand/react/shallow";
 import { Button, Progress, SegmentedControl, Switch } from "glisse";
 import { getThemeById, toBase64 } from "@terminvox/core";
-import { isTauriEnvironment, type SftpEntry } from "@terminvox/transport";
+import type { SftpEntry } from "@terminvox/transport";
 import { useIsMobile } from "../hooks/useIsMobile";
 import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
-import { downloadBlobFile } from "../utils/downloadBlob";
 import { SftpActionModals } from "./sftp/SftpActionModals";
 import { SftpPane } from "./sftp/SftpPane";
+import {
+  createClientTransferId,
+  executeCloudFolderUpload,
+  executeSftpEntryTransfer,
+  invokeTauriCommand,
+  isNativeDesktop,
+} from "./sftp/sftpTransferRunner";
 import {
   formatFileSize,
   getParentDirPath,
@@ -26,26 +32,6 @@ const RemoteFileEditorModal = lazy(() =>
 
 const MAX_BROWSER_UPLOAD_BYTES = 512 * 1024 * 1024;
 const MAX_IMAGE_PREVIEW_BYTES = 5 * 1024 * 1024;
-
-function isNativeDesktop(): boolean {
-  return (
-    isTauriEnvironment() &&
-    typeof navigator !== "undefined" &&
-    !/android|iphone|ipad|ipod/i.test(navigator.userAgent)
-  );
-}
-
-async function invokeTauriCommand<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  const internals = (
-    window as unknown as {
-      __TAURI_INTERNALS__?: { invoke?: <R>(command: string, payload?: Record<string, unknown>) => Promise<R> };
-    }
-  ).__TAURI_INTERNALS__;
-  if (!internals?.invoke) {
-    throw new Error("Tauri IPC недоступен в текущем окне");
-  }
-  return internals.invoke<T>(cmd, args);
-}
 
 export function DualPaneSftpView() {
   const isMobile = useIsMobile();
@@ -72,6 +58,8 @@ export function DualPaneSftpView() {
     [sessionsMap]
   );
   const transfers = useTerminvoxStore((s) => s.transfers);
+  const upsertTransferItem = useTerminvoxStore((s) => s.upsertTransferItem);
+  const activeControllersRef = useRef<Map<string, AbortController>>(new Map());
   const openHostSession = useTerminvoxStore((s) => s.openHostSession);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
   const openSftpDirInTerminal = useTerminvoxStore((s) => s.openSftpDirInTerminal);
@@ -380,55 +368,76 @@ export function DualPaneSftpView() {
     }
   };
 
-  const handleTransfer = async (fromSide: "left" | "right", entry: SftpEntry) => {
-    if (entry.isDirectory) return;
+  const handleCancelTransfer = useCallback((transferId: string) => {
+    const ctrl = activeControllersRef.current.get(transferId);
+    if (ctrl) ctrl.abort();
+    void backend.sftpCancelTransfer(transferId).catch(() => {});
+  }, []);
+
+  const handleTransfer = async (fromSide: "left" | "right", entry: SftpEntry): Promise<{ cancelled?: boolean }> => {
     const src = fromSide === "left" ? leftSource : rightSource;
     const dst = fromSide === "left" ? rightSource : leftSource;
     const dstDir = fromSide === "left" ? rightPath : leftPath;
     const toSide = fromSide === "left" ? "right" : "left";
-    if (!src) return;
+    if (!src) return {};
 
+    const transferId = createClientTransferId();
+    const ctrl = new AbortController();
+    activeControllersRef.current.set(transferId, ctrl);
     try {
-      const safeName = sanitizeFileName(entry.name);
-      if (src === "local" && dst && dst !== "local") {
-        const targetPath = dstDir.endsWith("/") ? `${dstDir}${safeName}` : `${dstDir}/${safeName}`;
-        if (isNativeDesktop()) {
-          const b64 = await invokeTauriCommand<string>("read_local_file_base64", { path: entry.path });
-          await backend.sftpWriteFile(dst, targetPath, b64, false, "base64");
-        } else {
-          await backend.sftpUploadLocal(dst, entry.path, targetPath);
-        }
-        reportStatus(`Загружен на сервер: ${safeName}`);
-        void loadPane(toSide, dst, dstDir);
-      } else if (src !== "local" && (!dst || dst === "local")) {
-        if (isNativeDesktop() && dst === "local") {
-          const sep = dstDir.includes("\\") ? "\\" : "/";
-          const targetPath = dstDir.endsWith(sep) ? `${dstDir}${safeName}` : `${dstDir}${sep}${safeName}`;
-          const file = await backend.sftpReadFile(src, entry.path, "base64");
-          const contentBase64 =
-            file.encoding === "base64" ? file.content : toBase64(new TextEncoder().encode(file.content));
-          await invokeTauriCommand<number>("write_local_file_base64", { path: targetPath, contentBase64 });
-          reportStatus(`Скачан локально: ${targetPath}`);
-          void loadPane(toSide, dst, dstDir);
-        } else if (localFsCloudDisabled || !dst) {
-          const blob = await backend.sftpDownloadBlob(src, entry.path);
-          downloadBlobFile(safeName, blob);
-          reportStatus(`Скачивание начато: ${safeName}`);
-        } else {
-          const sep = dstDir.includes("\\") ? "\\" : "/";
-          const targetPath = dstDir.endsWith(sep) ? `${dstDir}${safeName}` : `${dstDir}${sep}${safeName}`;
-          await backend.sftpDownloadLocal(src, entry.path, targetPath);
-          reportStatus(`Скачан локально: ${targetPath}`);
-          void loadPane(toSide, dst, dstDir);
-        }
-      } else if (src !== "local" && dst && dst !== "local") {
-        const targetPath = dstDir.endsWith("/") ? `${dstDir}${safeName}` : `${dstDir}/${safeName}`;
-        await backend.sftpTransferRemoteToRemote(src, entry.path, dst, targetPath);
-        reportStatus(`Передан по Remote ↔ Remote: ${safeName}`);
+      const outcome = await executeSftpEntryTransfer({
+        backend,
+        entry,
+        src,
+        dst,
+        dstDir,
+        localFsCloudDisabled,
+        transferId,
+        signal: ctrl.signal,
+        upsertTransfer: upsertTransferItem,
+      });
+      reportStatus(outcome.message, false);
+      if (outcome.shouldReloadTarget && dst) {
         void loadPane(toSide, dst, dstDir);
       }
+      return { cancelled: outcome.cancelled };
     } catch (err) {
       reportStatus(err instanceof Error ? err.message : String(err), true);
+      return {};
+    } finally {
+      activeControllersRef.current.delete(transferId);
+    }
+  };
+
+  const handleCloudUploadFolder = async (fromSide: "left" | "right", files: FileList) => {
+    const targetSide = fromSide === "left" ? "right" : "left";
+    const targetSession = targetSide === "right" ? rightSource : leftSource;
+    const targetDir = targetSide === "right" ? rightPath : leftPath;
+    if (!targetSession || targetSession === "local") return;
+
+    const transferId = createClientTransferId();
+    const ctrl = new AbortController();
+    activeControllersRef.current.set(transferId, ctrl);
+    try {
+      const res = await executeCloudFolderUpload({
+        backend,
+        sessionId: targetSession,
+        remoteBaseDir: targetDir,
+        files,
+        transferId,
+        signal: ctrl.signal,
+        upsertTransfer: upsertTransferItem,
+      });
+      reportStatus(
+        res.cancelled
+          ? `Загрузка папки отменена (успело: ${res.files})`
+          : `Загружена папка: ${res.files} файл(ов), ${res.dirs} папок`
+      );
+      void loadPane(targetSide, targetSession, targetDir);
+    } catch (err) {
+      reportStatus(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      activeControllersRef.current.delete(transferId);
     }
   };
 
@@ -449,9 +458,10 @@ export function DualPaneSftpView() {
     entriesList: SftpEntry[],
     selected: Set<string>
   ) => {
-    const chosen = entriesList.filter((e) => selected.has(e.path) && !e.isDirectory);
+    const chosen = entriesList.filter((e) => selected.has(e.path));
     for (const item of chosen) {
-      await handleTransfer(fromSide, item);
+      const outcome = await handleTransfer(fromSide, item);
+      if (outcome.cancelled) break;
     }
   };
 
@@ -620,6 +630,9 @@ export function DualPaneSftpView() {
       void handleDropFiles(side, src, dirPath, files);
     },
     onCloudUpload: handleCloudUpload,
+    onCloudUploadFolder: (fromSide: "left" | "right", files: FileList) => {
+      void handleCloudUploadFolder(fromSide, files);
+    },
     onSelectSource: (side: "left" | "right", val: string) => {
       void handleSelectSource(side, val);
     },
@@ -683,7 +696,7 @@ export function DualPaneSftpView() {
         <div>
           <h2 style={{ fontSize: 16, fontWeight: 600 }}>VoxTransfer · Двухпанельный SFTP</h2>
           <p style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>
-            Local ↔ Remote, прямой стриминг Remote ↔ Remote и Drag-and-Drop загрузка с компьютера.
+            Local ↔ Remote (файлы и папки), прямой стриминг Remote ↔ Remote, отмена передач и Drag-and-Drop.
           </p>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
@@ -776,25 +789,62 @@ export function DualPaneSftpView() {
             gap: 6,
           }}
         >
-          {transfers
+          {[...transfers]
             .filter((t) => !dismissedTransferIds.has(t.transferId))
-            .slice(0, 2)
+            .sort((a, b) => Number(b.status === "running") - Number(a.status === "running"))
+            .slice(0, 4)
             .map((tx) => {
-            const pct = tx.totalBytes > 0 ? Math.min(100, Math.round((tx.bytesSent / tx.totalBytes) * 100)) : 100;
+            const pct =
+              tx.totalBytes > 0
+                ? Math.min(100, Math.round((tx.bytesSent / tx.totalBytes) * 100))
+                : tx.totalFiles && tx.totalFiles > 0 && typeof tx.filesDone === "number"
+                  ? Math.min(100, Math.round((tx.filesDone / tx.totalFiles) * 100))
+                  : tx.status === "done"
+                    ? 100
+                    : 0;
+            const statusColor =
+              tx.status === "error"
+                ? "var(--tvx-danger)"
+                : tx.status === "cancelled"
+                  ? "var(--tvx-warning)"
+                  : tx.status === "running"
+                    ? "var(--tvx-accent)"
+                    : "var(--tvx-emerald)";
+            const statusLabel =
+              tx.status === "running"
+                ? "передача"
+                : tx.status === "done"
+                  ? "готово"
+                  : tx.status === "cancelled"
+                    ? "отменено"
+                    : "ошибка";
+            const filesLabel =
+              typeof tx.totalFiles === "number"
+                ? ` · ${tx.filesDone ?? 0}/${tx.totalFiles} файл.`
+                : "";
             return (
               <div key={tx.transferId} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, gap: 8 }}>
-                  <span>{tx.fileName}</span>
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, gap: 8, flexWrap: "wrap" }}>
+                  <span style={{ overflowWrap: "anywhere" }}>{tx.fileName}</span>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <span
                       style={{
                         fontFamily: "var(--tvx-mono)",
-                        color: tx.status === "error" ? "var(--tvx-danger)" : "var(--tvx-emerald)",
+                        color: statusColor,
                       }}
                     >
-                      {formatFileSize(tx.bytesSent)} / {formatFileSize(tx.totalBytes)} ({pct}% · {tx.status})
+                      {`${formatFileSize(tx.bytesSent)} / ${formatFileSize(tx.totalBytes)}${filesLabel} (${pct}% · ${statusLabel})`}
                     </span>
-                    {tx.status !== "running" && (
+                    {tx.status === "running" ? (
+                      <Button
+                        size="sm"
+                        destructive
+                        aria-label={`Отменить передачу ${tx.fileName}`}
+                        onClick={() => handleCancelTransfer(tx.transferId)}
+                      >
+                        Отменить
+                      </Button>
+                    ) : (
                       <Button
                         size="sm"
                         aria-label={`Скрыть передачу ${tx.fileName}`}
@@ -811,7 +861,7 @@ export function DualPaneSftpView() {
                     )}
                   </div>
                 </div>
-                <Progress aria-label={`Прогресс ${tx.fileName}`} value={tx.bytesSent} max={Math.max(tx.totalBytes, 1)} />
+                <Progress aria-label={`Прогресс ${tx.fileName}`} value={pct} max={100} />
               </div>
             );
           })}

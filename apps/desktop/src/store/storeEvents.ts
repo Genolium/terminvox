@@ -1,7 +1,7 @@
 import type { TerminalServerEvent } from "@terminvox/transport";
 import { collectLeafPanes, type WorkspaceTab } from "./splitTree";
 import { appendSessionBuffer, extractCwdFromTerminalData, notifySessionListeners } from "./sessionBuffer";
-import type { StoreGet, StoreRuntime, StoreSet, TransferProgressItem } from "./storeTypes";
+import { upsertTransferList, type StoreGet, type StoreRuntime, type StoreSet, type TransferProgressItem } from "./storeTypes";
 
 export function subscribeGatewayEvents(set: StoreSet, get: StoreGet, rt: StoreRuntime): void {
   if (rt.eventSubscribed) return;
@@ -77,18 +77,16 @@ export function subscribeGatewayEvents(set: StoreSet, get: StoreGet, rt: StoreRu
       });
     } else if (ev.type === "transfer") {
       set((s) => {
-        const idx = s.transfers.findIndex((t) => t.transferId === ev.transferId);
-        const next = [...s.transfers];
         const item: TransferProgressItem = {
           transferId: ev.transferId,
           fileName: ev.fileName,
           bytesSent: ev.bytesSent,
           totalBytes: ev.totalBytes,
+          ...(typeof ev.filesDone === "number" ? { filesDone: ev.filesDone } : {}),
+          ...(typeof ev.totalFiles === "number" ? { totalFiles: ev.totalFiles } : {}),
           status: ev.status,
         };
-        if (idx >= 0) next[idx] = item;
-        else next.unshift(item);
-        return { transfers: next.slice(0, 6) };
+        return { transfers: upsertTransferList(s.transfers, item) };
       });
     } else if (ev.type === "sync-update") {
       const st = get();
