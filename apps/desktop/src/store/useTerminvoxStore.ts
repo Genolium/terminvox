@@ -38,26 +38,87 @@ import {
   type DeviceSessionInfo,
   type HostProbeResult,
   type SshConnectRequest,
-  type SshJumpHostConfig,
   type StoredVaultPayload,
   type TerminalServerEvent,
 } from "@terminvox/transport";
+import {
+  appendTreeNode,
+  collectLeafPanes,
+  getActiveTabSessionId,
+  removeTreePane,
+  replaceLeafSession,
+  updateSplitNodeRatio,
+  type SplitNode,
+  type WorkspaceTab,
+} from "./splitTree";
+import {
+  appendSessionBuffer,
+  clearSessionBuffer,
+  clearSessionScrollback,
+  emitBufferedChunkToListeners,
+  extractCwdFromTerminalData,
+  getSessionBuffer,
+  getSessionBufferLength,
+  notifySessionListeners,
+  subscribeSessionData,
+} from "./sessionBuffer";
+import {
+  ACCOUNT_MODE_KEY,
+  AUTOLOCK_KEY,
+  CMD_HISTORY_KEY,
+  COPY_ON_SELECT_KEY,
+  CURSOR_BLINK_KEY,
+  DEFAULT_MODEL_VALUES,
+  DEFAULT_VOXAI_MODELS,
+  ENCRYPTED_LOCAL_VAULT_KEY,
+  FONT_SIZE_KEY,
+  GATEWAY_URL_KEY,
+  MAX_CMD_HISTORY,
+  MAX_JUMP_HOPS,
+  ONBOARDING_DONE_KEY,
+  PLAIN_VAULT_KEY,
+  RIGHT_CLICK_PASTE_KEY,
+  SYNTAX_HIGHLIGHT_KEY,
+  VOXAI_STORAGE_KEY,
+  buildSshHostConnectPayload,
+  createEmptySnapshot,
+  deleteLocalFallbackEncryptedVault,
+  formatLocalDateStamp,
+  loadLocalFallbackEncryptedVault,
+  loadSavedAiConfig,
+  loadSavedCommandHistory,
+  loadSavedSyncRevision,
+  parseAutoLockMinutes,
+  safeStorageGet,
+  safeStorageRemove,
+  safeStorageSet,
+  saveLocalFallbackEncryptedVault,
+  saveSyncRevision,
+  type VoxAiConfig,
+} from "./vaultStorage";
+
+export {
+  DEFAULT_VOXAI_MODELS,
+  ENCRYPTED_LOCAL_VAULT_KEY,
+  PLAIN_VAULT_KEY,
+  buildSshHostConnectPayload,
+  clearSessionScrollback,
+  collectLeafPanes,
+  createEmptySnapshot,
+  extractCwdFromTerminalData,
+  formatLocalDateStamp,
+  getActiveTabSessionId,
+  getSessionBuffer,
+  subscribeSessionData,
+  type SplitNode,
+  type VoxAiConfig,
+  type WorkspaceTab,
+};
 
 export type AppSection = "hosts" | "shell" | "sftp" | "tunnels" | "keychain" | "snippets";
 export type AppLifecycle = "booting" | "onboarding" | "locked" | "ready";
 export type AccountMode = "unconfigured" | "local" | "cloud";
 export type SettingsTab = "account" | "security" | "themes" | "ai";
-
-export type SplitNode =
-  | { kind: "leaf"; paneId: string; sessionId: string }
-  | { kind: "split"; id: string; direction: "vertical" | "horizontal"; ratio: number; first: SplitNode; second: SplitNode };
-
-export interface WorkspaceTab {
-  id: string;
-  title: string;
-  root: SplitNode;
-  activePaneId: string;
-}
 
 export interface LiveSession {
   id: string;
@@ -91,246 +152,7 @@ export interface TransferProgressItem {
   status: "running" | "done" | "error";
 }
 
-export interface VoxAiConfig {
-  provider: "gemini" | "openai" | "ollama";
-  apiKey: string;
-  endpoint: string;
-  model: string;
-}
-
-const ONBOARDING_DONE_KEY = "terminvox_onboarding_done";
-const ACCOUNT_MODE_KEY = "terminvox_account_mode";
-export const PLAIN_VAULT_KEY = "terminvox_plain_local_vault";
-export const ENCRYPTED_LOCAL_VAULT_KEY = "terminvox_encrypted_local_vault";
-const FONT_SIZE_KEY = "terminvox_font_size";
-const CURSOR_BLINK_KEY = "terminvox_cursor_blink";
-const SYNTAX_HIGHLIGHT_KEY = "terminvox_syntax_highlight";
-const COPY_ON_SELECT_KEY = "terminvox_copy_on_select";
-const RIGHT_CLICK_PASTE_KEY = "terminvox_right_click_paste";
-const AUTOLOCK_KEY = "terminvox_autolock_minutes";
-const GATEWAY_URL_KEY = "terminvox_gateway_url";
-const VOXAI_STORAGE_KEY = "terminvox_voxai_config";
-const CMD_HISTORY_KEY = "terminvox_cmd_history";
-const MAX_CMD_HISTORY = 300;
-
-function safeStorageGet(key: string): string | null {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function safeStorageSet(key: string, value: string): void {
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    // Ignore storage quota or restricted privacy contexts
-  }
-}
-
-function safeStorageRemove(key: string): void {
-  try {
-    localStorage.removeItem(key);
-  } catch {
-    // Ignore
-  }
-}
-
-function loadLocalFallbackEncryptedVault(): StoredVaultPayload | null {
-  const raw = safeStorageGet(ENCRYPTED_LOCAL_VAULT_KEY);
-  if (!raw) return null;
-  try {
-    const parsed = parseSafeJson<Partial<StoredVaultPayload>>(raw);
-    if (
-      parsed &&
-      typeof parsed.saltB64 === "string" &&
-      parsed.saltB64.length > 0 &&
-      parsed.blob &&
-      typeof parsed.blob === "object" &&
-      typeof parsed.blob.ciphertextB64 === "string" &&
-      typeof parsed.blob.nonceB64 === "string" &&
-      typeof parsed.updatedAt === "number"
-    ) {
-      return parsed as StoredVaultPayload;
-    }
-  } catch {
-    // Ignore malformed local encrypted fallback
-  }
-  return null;
-}
-
-function saveLocalFallbackEncryptedVault(payload: StoredVaultPayload): void {
-  safeStorageSet(ENCRYPTED_LOCAL_VAULT_KEY, JSON.stringify(payload));
-}
-
-function deleteLocalFallbackEncryptedVault(): void {
-  safeStorageRemove(ENCRYPTED_LOCAL_VAULT_KEY);
-}
-
-function parseAutoLockMinutes(): number {
-  const raw = safeStorageGet(AUTOLOCK_KEY);
-  if (raw === null) return 15;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 1440 ? parsed : 15;
-}
-
-function loadSavedCommandHistory(): string[] {
-  try {
-    const raw = safeStorageGet(CMD_HISTORY_KEY);
-    if (!raw) return [];
-    const parsed = parseSafeJson<unknown>(raw);
-    if (Array.isArray(parsed)) {
-      return parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 1).slice(0, MAX_CMD_HISTORY);
-    }
-  } catch {
-    // Fallback cleanly
-  }
-  return [];
-}
-
-export function formatLocalDateStamp(date = new Date()): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-}
-
-export function createEmptySnapshot(): VaultSnapshot {
-  const now = Date.now();
-  const hlc = `${now}:0:desktop`;
-  return {
-    version: 1,
-    vaults: [{ id: "vault_personal", name: "Личный сейф", kind: "personal", role: "owner", updatedAt: now, hlc }],
-    groups: [],
-    hosts: [],
-    identities: [],
-    keys: [],
-    knownHosts: [],
-    tunnels: [],
-    snippets: [],
-    workspaces: [],
-    customThemes: [],
-    defaultThemeId: "terminvox-aether",
-    commandHistory: [],
-  };
-}
-
 export const backend = createTransportBackend();
-
-const MAX_JUMP_HOPS = 3;
-
-export function buildSshHostConnectPayload(
-  snapshot: VaultSnapshot,
-  host: HostConfig,
-  trustOnFirstUse: boolean,
-  overrides?: { password?: string; passphrase?: string }
-): SshConnectRequest["host"] {
-  const groupsMap = new Map(snapshot.groups.map((g) => [g.id, g]));
-  const idsMap = new Map(snapshot.identities.map((i) => [i.id, i]));
-  const keysMap = new Map(snapshot.keys.map((k) => [k.id, k]));
-  const hostsMap = new Map(snapshot.hosts.map((h) => [h.id, h]));
-  const eff = resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
-
-  const known = snapshot.knownHosts.find(
-    (k) => !k.deleted && k.host === host.address && k.port === host.port
-  );
-
-  const visited = new Set<string>([host.id]);
-  const buildJumpHop = (jumpId: string | undefined, depth: number): SshJumpHostConfig | undefined => {
-    if (!jumpId || depth >= MAX_JUMP_HOPS || visited.has(jumpId)) return undefined;
-    const jHost = hostsMap.get(jumpId);
-    if (!jHost || jHost.deleted) return undefined;
-    visited.add(jumpId);
-    const jEff = resolveEffectiveHostConfig(jHost, groupsMap, idsMap, keysMap, snapshot.defaultThemeId);
-    const jKnown = snapshot.knownHosts.find(
-      (k) => !k.deleted && k.host === jHost.address && k.port === jHost.port
-    );
-    return {
-      address: jHost.address,
-      port: jHost.port,
-      username: jEff.username,
-      password: jEff.password,
-      privateKeyPem: jEff.privateKeyPem,
-      passphrase: jEff.passphrase,
-      expectedFingerprintSha256: jKnown?.fingerprintSha256,
-      trustOnFirstUse: jKnown ? false : true,
-      jumpHost: buildJumpHop(jEff.jumpHostId, depth + 1),
-    };
-  };
-
-  return {
-    address: host.address,
-    port: host.port,
-    username: eff.username,
-    password: overrides?.password ?? eff.password,
-    privateKeyPem: eff.privateKeyPem,
-    certificate: eff.certificate,
-    passphrase: overrides?.passphrase ?? eff.passphrase,
-    proxy: eff.proxy,
-    envVars: eff.envVars,
-    legacyKex: host.legacyKex,
-    agentForwarding: host.agentForwarding,
-    keepAliveSec: host.keepAliveSec,
-    expectedFingerprintSha256: trustOnFirstUse ? undefined : known?.fingerprintSha256,
-    trustOnFirstUse,
-    jumpHost: buildJumpHop(eff.jumpHostId, 0),
-  };
-}
-
-const MAX_SESSION_BUFFER_CHARS = 256_000;
-const dataListeners = new Map<string, Set<(chunk: string) => void>>();
-const sessionBuffers = new Map<string, { chunks: string[]; headIdx: number; totalLen: number }>();
-
-export function getSessionBuffer(sessionId: string): string {
-  const entry = sessionBuffers.get(sessionId);
-  if (!entry || entry.headIdx >= entry.chunks.length) return "";
-  if (entry.headIdx === 0 && entry.chunks.length === 1) return entry.chunks[0];
-  const joined = entry.headIdx === 0 ? entry.chunks.join("") : entry.chunks.slice(entry.headIdx).join("");
-  entry.chunks = [joined];
-  entry.headIdx = 0;
-  entry.totalLen = joined.length;
-  return joined;
-}
-
-export function clearSessionScrollback(sessionId: string): void {
-  sessionBuffers.delete(sessionId);
-}
-
-function appendSessionBuffer(sessionId: string, chunk: string): void {
-  if (!chunk) return;
-  const normalizedChunk =
-    chunk.length > MAX_SESSION_BUFFER_CHARS ? chunk.slice(chunk.length - MAX_SESSION_BUFFER_CHARS) : chunk;
-  let entry = sessionBuffers.get(sessionId);
-  if (!entry) {
-    entry = { chunks: [normalizedChunk], headIdx: 0, totalLen: normalizedChunk.length };
-    sessionBuffers.set(sessionId, entry);
-    return;
-  }
-  entry.chunks.push(normalizedChunk);
-  entry.totalLen += normalizedChunk.length;
-  while (entry.totalLen > MAX_SESSION_BUFFER_CHARS && entry.chunks.length - entry.headIdx > 1) {
-    const head = entry.chunks[entry.headIdx];
-    if (entry.totalLen - head.length >= MAX_SESSION_BUFFER_CHARS) {
-      entry.chunks[entry.headIdx] = "";
-      entry.headIdx += 1;
-      entry.totalLen -= head.length;
-    } else {
-      const trim = entry.totalLen - MAX_SESSION_BUFFER_CHARS;
-      entry.chunks[entry.headIdx] = head.slice(trim);
-      entry.totalLen = MAX_SESSION_BUFFER_CHARS;
-      break;
-    }
-  }
-  if (entry.headIdx >= 64) {
-    entry.chunks = entry.chunks.slice(entry.headIdx);
-    entry.headIdx = 0;
-  }
-}
-
-function clearSessionBuffer(sessionId: string): void {
-  sessionBuffers.delete(sessionId);
-}
 
 const MIXED_CONTENT_STATUS =
   "Блокировка Mixed Content: со страницы HTTPS браузер запрещает HTTP-шлюз. Откройте напрямую сам сервер или настройте HTTPS.";
@@ -342,188 +164,6 @@ export function isMixedContentBlocked(url: string, err?: unknown): boolean {
   } catch {
     return false;
   }
-}
-
-function emitBufferedChunkToListeners(sessionId: string, chunk: string): void {
-  appendSessionBuffer(sessionId, chunk);
-  const subs = dataListeners.get(sessionId);
-  if (subs) {
-    for (const cb of subs) cb(chunk);
-  }
-}
-
-export function extractCwdFromTerminalData(chunk: string): string | null {
-  if (!chunk || !chunk.includes("\x1b]")) return null;
-  let latest: string | null = null;
-  const osc7 = /\x1b\]7;file:\/\/[^/\x07\x1b]*\/([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
-  for (const m of chunk.matchAll(osc7)) {
-    const raw = m[1] ?? "";
-    if (!raw) {
-      latest = "/";
-      continue;
-    }
-    try {
-      const decoded = decodeURIComponent(raw);
-      if (/^[A-Za-z]:/.test(decoded)) {
-        latest = decoded.replace(/\//g, "\\");
-      } else {
-        latest = decoded.startsWith("/") ? decoded : `/${decoded}`;
-      }
-    } catch {
-      latest = raw.startsWith("/") ? raw : `/${raw}`;
-    }
-  }
-  if (latest) return latest.replace(/[\x00-\x1f\x7f]/g, "") || null;
-
-  const oscTitle = /\x1b\][02];[^:\x07\x1b]+:\s*(~[^\x07\x1b]*|\/[^\x07\x1b]*|[A-Za-z]:\\[^\x07\x1b]*)(?:\x07|\x1b\\)/g;
-  for (const m of chunk.matchAll(oscTitle)) {
-    const cleaned = m[1]?.replace(/[\x00-\x1f\x7f]/g, "").trim();
-    if (cleaned) latest = cleaned;
-  }
-  return latest;
-}
-
-export function subscribeSessionData(sessionId: string, cb: (chunk: string) => void): () => void {
-  const set = dataListeners.get(sessionId) ?? new Set();
-  set.add(cb);
-  dataListeners.set(sessionId, set);
-  return () => {
-    set.delete(cb);
-    if (set.size === 0 && dataListeners.get(sessionId) === set) {
-      dataListeners.delete(sessionId);
-    }
-  };
-}
-
-function appendTreeNode(
-  root: SplitNode,
-  targetPaneId: string,
-  dir: "vertical" | "horizontal",
-  newLeaf: SplitNode
-): SplitNode {
-  if (root.kind === "leaf") {
-    if (root.paneId === targetPaneId) {
-      return {
-        kind: "split",
-        id: `split_${randomUuid().slice(0, 8)}`,
-        direction: dir,
-        ratio: 0.5,
-        first: root,
-        second: newLeaf,
-      };
-    }
-    return root;
-  }
-  return {
-    ...root,
-    first: appendTreeNode(root.first, targetPaneId, dir, newLeaf),
-    second: appendTreeNode(root.second, targetPaneId, dir, newLeaf),
-  };
-}
-
-function removeTreePane(root: SplitNode | null, paneId: string): SplitNode | null {
-  if (!root) return null;
-  if (root.kind === "leaf") {
-    return root.paneId === paneId ? null : root;
-  }
-  const first = removeTreePane(root.first, paneId);
-  const second = removeTreePane(root.second, paneId);
-  if (!first) return second;
-  if (!second) return first;
-  return { ...root, first, second };
-}
-
-function replaceLeafSession(root: SplitNode, paneId: string, sessionId: string): SplitNode {
-  if (root.kind === "leaf") {
-    return root.paneId === paneId ? { ...root, sessionId } : root;
-  }
-  return {
-    ...root,
-    first: replaceLeafSession(root.first, paneId, sessionId),
-    second: replaceLeafSession(root.second, paneId, sessionId),
-  };
-}
-
-function updateSplitNodeRatio(root: SplitNode, splitId: string, ratio: number): SplitNode {
-  if (root.kind === "leaf") return root;
-  const clamped = Math.max(0.2, Math.min(0.8, ratio));
-  if (root.id === splitId) {
-    return { ...root, ratio: clamped };
-  }
-  return {
-    ...root,
-    first: updateSplitNodeRatio(root.first, splitId, clamped),
-    second: updateSplitNodeRatio(root.second, splitId, clamped),
-  };
-}
-
-export function collectLeafPanes(node: SplitNode | null): Array<{ paneId: string; sessionId: string }> {
-  if (!node) return [];
-  if (node.kind === "leaf") return [{ paneId: node.paneId, sessionId: node.sessionId }];
-  return [...collectLeafPanes(node.first), ...collectLeafPanes(node.second)];
-}
-
-export function getActiveTabSessionId(tabs: WorkspaceTab[], activeTabId: string | null): string | null {
-  const tab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
-  if (!tab) return null;
-  const leaves = collectLeafPanes(tab.root);
-  return leaves.find((l) => l.paneId === tab.activePaneId)?.sessionId ?? leaves[0]?.sessionId ?? null;
-}
-
-export const DEFAULT_VOXAI_MODELS: Record<VoxAiConfig["provider"], string> = {
-  ollama: "qwen2.5-coder:7b",
-  gemini: "gemini-2.5-flash",
-  openai: "gpt-4o-mini",
-};
-
-const DEFAULT_MODEL_VALUES = new Set(Object.values(DEFAULT_VOXAI_MODELS));
-
-function loadSavedAiConfig(): VoxAiConfig {
-  try {
-    const raw = safeStorageGet(VOXAI_STORAGE_KEY);
-    if (raw) {
-      const parsed = parseSafeJson<Partial<VoxAiConfig>>(raw);
-      const provider: VoxAiConfig["provider"] =
-        parsed.provider === "gemini" || parsed.provider === "openai" || parsed.provider === "ollama"
-          ? parsed.provider
-          : "ollama";
-      const rawModel = (parsed.model || "").trim();
-      const model =
-        !rawModel || (DEFAULT_MODEL_VALUES.has(rawModel) && rawModel !== DEFAULT_VOXAI_MODELS[provider])
-          ? DEFAULT_VOXAI_MODELS[provider]
-          : rawModel;
-      return {
-        provider,
-        apiKey: parsed.apiKey || "",
-        endpoint: parsed.endpoint || "http://127.0.0.1:11434",
-        model,
-      };
-    }
-  } catch {
-    // Fallback to defaults
-  }
-  return {
-    provider: "ollama",
-    apiKey: "",
-    endpoint: "http://127.0.0.1:11434",
-    model: DEFAULT_VOXAI_MODELS.ollama,
-  };
-}
-
-function loadSavedSyncRevision(userId: string | undefined): number {
-  if (!userId) return 0;
-  try {
-    const raw = safeStorageGet(`terminvox_sync_rev_${userId}`);
-    const parsed = raw ? Number.parseInt(raw, 10) : 0;
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function saveSyncRevision(userId: string | undefined, rev: number): void {
-  if (!userId) return;
-  safeStorageSet(`terminvox_sync_rev_${userId}`, String(rev));
 }
 
 let bootstrapInFlight: Promise<void> | null = null;
@@ -786,16 +426,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
             };
           });
         }
-        const subs = dataListeners.get(ev.sessionId);
-        if (subs) {
-          for (const cb of subs) {
-            try {
-              cb(ev.data);
-            } catch {
-              // Isolate listener failure
-            }
-          }
-        }
+        notifySessionListeners(ev.sessionId, ev.data);
       } else if (ev.type === "exit") {
         set((s) => {
           const cur = s.sessions[ev.sessionId];
@@ -2108,7 +1739,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           clearSessionBuffer(sessionId);
           return sessionId;
         }
-        if ((sessionBuffers.get(sessionId)?.totalLen ?? 0) === 0 && info.initialBuffer) {
+        if (getSessionBufferLength(sessionId) === 0 && info.initialBuffer) {
           emitBufferedChunkToListeners(sessionId, info.initialBuffer);
         }
         set((s) => {

@@ -4,10 +4,11 @@ import { LayoutGrid, List, Star, Wifi } from "lucide-react";
 import { exportHostsToOpenSshConfig, resolveEffectiveHostConfig, TERMINVOX_THEMES, type EnvironmentKind, type HostGroup } from "@terminvox/core";
 import { isTauriEnvironment } from "@terminvox/transport";
 import { useIsMobile } from "../hooks/useIsMobile";
-import { useTerminvoxStore } from "../store/useTerminvoxStore";
+import { formatLocalDateStamp, useTerminvoxStore } from "../store/useTerminvoxStore";
 import { copyTextSafe } from "../utils/clipboard";
 import { downloadTextFile } from "../utils/downloadBlob";
 import { buildSshCliCommand } from "../utils/sshCommand";
+import { exportHostsToCsv } from "../utils/textHelpers";
 
 export function HostsVaultView() {
   const isMobile = useIsMobile();
@@ -46,6 +47,7 @@ export function HostsVaultView() {
   const [viewMode, setViewMode] = useState<"list" | "grid">("list");
   const [copiedHostId, setCopiedHostId] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const searchWrapRef = useRef<HTMLDivElement | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
   const [selectedHostIds, setSelectedHostIds] = useState<Set<string>>(() => new Set());
@@ -58,10 +60,33 @@ export function HostsVaultView() {
     };
   }, []);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+      const input = searchWrapRef.current?.querySelector("input");
+      if (!input) return;
+      e.preventDefault();
+      input.focus();
+      input.select();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   const handleExportSshConfig = () => {
     const configText = exportHostsToOpenSshConfig(activeHosts, groupsMap, idsMap);
     if (!configText.trim()) return;
     downloadTextFile("terminvox-ssh-config", configText);
+  };
+
+  const handleExportCsv = () => {
+    if (activeHosts.length === 0) return;
+    const csv = exportHostsToCsv(activeHosts, groupsMap, idsMap, keysMap, defaultThemeId);
+    downloadTextFile(`terminvox-hosts-${formatLocalDateStamp()}.csv`, csv, "text/csv;charset=utf-8");
   };
 
   const handleDuplicateHost = async (host: typeof activeHosts[number]) => {
@@ -382,18 +407,20 @@ export function HostsVaultView() {
           <p style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>
             {activeHosts.length > 0
               ? `Серверов: ${activeHosts.length} · Групп: ${activeGroups.length}. Клик открывает новую вкладку терминала.`
-              : "Сейф чист. Добавьте первый SSH-сервер или запустите локальный терминал."}
+              : localShellAvailable
+                ? "Сейф чист. Добавьте первый SSH-сервер или запустите локальный терминал."
+                : "Сейф чист. Добавьте первый SSH-сервер или импортируйте ~/.ssh/config."}
           </p>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", width: isMobile ? "100%" : "auto" }}>
-          <div style={{ width: isMobile ? "100%" : 250 }}>
+          <div ref={searchWrapRef} style={{ width: isMobile ? "100%" : 250 }}>
             <SearchField
               aria-label="Поиск хостов"
               size="sm"
               value={query}
               onValueChange={setQuery}
-              placeholder="Имя, IP, тег..."
+              placeholder="Имя, IP, тег... (/)"
             />
           </div>
           <Button size="sm" onClick={() => openGroupEditor(null)}>
@@ -412,6 +439,9 @@ export function HostsVaultView() {
               </Button>
               <Button size="sm" onClick={handleExportSshConfig} title="Экспортировать SSH-хосты в формат ~/.ssh/config">
                 Экспорт ssh config
+              </Button>
+              <Button size="sm" onClick={handleExportCsv} title="Экспортировать инвентарь хостов в CSV (без паролей и ключей)">
+                Экспорт CSV
               </Button>
             </>
           )}

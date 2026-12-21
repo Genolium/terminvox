@@ -1393,7 +1393,7 @@ export function TerminalWorkspace() {
       style={{
         width: "100%",
         height: "100%",
-        paddingTop: isMobile ? "calc(50px + var(--tvx-safe-top))" : "calc(56px + var(--tvx-safe-top))",
+        paddingTop: isMobile ? "calc(58px + var(--tvx-safe-top))" : "calc(56px + var(--tvx-safe-top))",
         paddingBottom: isMobile ? "calc(62px + var(--tvx-safe-bottom))" : "var(--tvx-safe-bottom)",
         display: "flex",
         flexDirection: "column",

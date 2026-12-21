@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
+import type { HostConfig, HostGroup, IdentityRecord } from "@terminvox/core";
 import {
   buildDiffSummary,
   csvSafeCell,
   escapeMarkdownFence,
+  exportHostsToCsv,
   formatCsvWithBom,
   parseCloudInventoryJson,
 } from "../utils/textHelpers";
@@ -150,5 +152,55 @@ describe("LCS unified diff and CSV sanitization helpers", () => {
     expect(awsHosts[0].label).toBe("prod-gateway");
     expect(awsHosts[0].address).toBe("198.51.100.77");
     expect(awsHosts[0].tags).toEqual(["aws-ec2", "infra"]);
+  });
+
+  it("exports hosts to formula-safe UTF-8 BOM CSV without leaking secrets", () => {
+    const groups = new Map<string, HostGroup>([
+      ["g1", { id: "g1", vaultId: "v1", parentId: null, name: "Production", username: "deploy", updatedAt: 1, hlc: "1:0:d" }],
+    ]);
+    const ids = new Map<string, IdentityRecord>([
+      [
+        "id1",
+        {
+          id: "id1",
+          vaultId: "v1",
+          label: "Ops",
+          username: "ubuntu",
+          password: "SUPER_SECRET_PASSWORD",
+          updatedAt: 1,
+          hlc: "1:0:d",
+        },
+      ],
+    ]);
+    const hosts: HostConfig[] = [
+      {
+        id: "h1",
+        vaultId: "v1",
+        groupId: "g1",
+        identityId: "id1",
+        label: "=HYPERLINK(\"https://evil\")",
+        address: "198.51.100.10",
+        port: 2222,
+        protocol: "ssh",
+        environment: "prod",
+        tags: ["web", "edge"],
+        notes: "+cmd|calc",
+        password: "INLINE_SECRET_PASSWORD",
+        legacyKex: false,
+        agentForwarding: false,
+        keepAliveSec: 15,
+        updatedAt: 1,
+        hlc: "1:0:d",
+      },
+    ];
+
+    const csv = exportHostsToCsv(hosts, groups, ids, new Map(), "terminvox-aether");
+    expect(csv.startsWith("\uFEFF")).toBe(true);
+    expect(csv).toContain("ubuntu");
+    expect(csv).toContain("Production");
+    expect(csv).toContain("\"'=HYPERLINK");
+    expect(csv).toContain("\"'+cmd|calc\"");
+    expect(csv).not.toContain("SUPER_SECRET_PASSWORD");
+    expect(csv).not.toContain("INLINE_SECRET_PASSWORD");
   });
 });

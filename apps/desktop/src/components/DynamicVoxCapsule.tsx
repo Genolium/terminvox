@@ -148,7 +148,7 @@ export function DynamicVoxCapsule() {
                   flexShrink: 0,
                 }}
               >
-                Войти · VoxSync
+                Войти
               </button>
             ) : (
               activeMeta && (
@@ -168,7 +168,7 @@ export function DynamicVoxCapsule() {
             )}
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
             <Button
               size="sm"
               aria-label="Быстрый поиск и команды"

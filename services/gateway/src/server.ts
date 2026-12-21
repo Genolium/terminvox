@@ -1,9 +1,7 @@
 import crypto from "node:crypto";
-import dns from "node:dns/promises";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -13,7 +11,6 @@ import zlib from "node:zlib";
 import { WebSocket, WebSocketServer } from "ws";
 import { EncryptedBlobSchema, parseSafeJson, SyncEnvelopeSchema, type SyncEnvelope } from "@terminvox/core";
 import type {
-  HostProbeResult,
   HostProbeTarget,
   LocalShellRequest,
   SshConnectRequest,
@@ -21,21 +18,16 @@ import type {
   TerminalServerEvent,
 } from "@terminvox/transport";
 import { AuthError, AuthManager } from "./authManager.js";
+import { assertAllowedSshTarget, probeSingleHost } from "./hostProbe.js";
+import { HttpError } from "./httpUtils.js";
 import { generateOpenSshKeypairAsync } from "./keygen.js";
 import { LocalShellManager } from "./localShellManager.js";
+import { isLoopbackOrMetadata } from "./netSecurity.js";
 import { SftpManager } from "./sftpManager.js";
 import { isValidOpenSshPublicKey, SshHostKeyError, SshManager } from "./sshManager.js";
 import { SyncStore } from "./syncStore.js";
-import { classifyIpOrHost, isLoopbackOrMetadata, stripHostZone } from "./netSecurity.js";
 import { TunnelManager } from "./tunnelManager.js";
-
-class HttpError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
-    super(message);
-    this.status = status;
-  }
-}
+import { resolveVoxAi } from "./voxAi.js";
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -55,32 +47,6 @@ const WS_HEARTBEAT_MS = 30_000;
 const WS_AUTH_DEADLINE_MS = 10_000;
 const MAX_ROUTE_RATE_BUCKETS = 10_000;
 const MAX_SSH_CONFIG_BYTES = 2 * 1024 * 1024;
-const MAX_AI_RESPONSE_BYTES = 2 * 1024 * 1024;
-
-async function readBoundedText(res: Response, maxBytes: number): Promise<string> {
-  const body = res.body;
-  if (!body) return "";
-  const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => {});
-          throw new HttpError(502, "Ответ VoxAI превышает допустимый размер");
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString("utf8");
-}
 
 function sha256Hex(raw: string): string {
   return crypto.createHash("sha256").update(raw, "utf8").digest("hex");
@@ -237,64 +203,6 @@ function resolveDefaultStaticDir(): string | null {
   if (explicit && fsSync.existsSync(explicit)) return path.resolve(explicit);
   const candidate = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../apps/desktop/dist");
   return fsSync.existsSync(candidate) ? candidate : null;
-}
-
-function classifyIpOrHostname(hostname: string, blockPrivate: boolean): "metadata" | "private" | null {
-  const cls = classifyIpOrHost(hostname);
-  if (cls === "metadata") return "metadata";
-  if (!blockPrivate) return null;
-  if (cls === "loopback" || cls === "private") return "private";
-  return null;
-}
-
-async function assertValidEndpointUrl(rawUrl: string, disableHostLocal = false): Promise<string> {
-  let u: URL;
-  try {
-    u = new URL(rawUrl);
-  } catch {
-    throw new HttpError(400, "Invalid AI endpoint URL");
-  }
-  if (u.protocol !== "http:" && u.protocol !== "https:") {
-    throw new HttpError(400, "Invalid AI endpoint protocol");
-  }
-  if (u.username || u.password) {
-    throw new HttpError(400, "Endpoint URL must not contain embedded credentials");
-  }
-
-  const blockPrivate = disableHostLocal && process.env.TERMINVOX_ALLOW_PRIVATE_AI !== "1";
-  const hostReason = classifyIpOrHostname(u.hostname, blockPrivate);
-  if (hostReason === "metadata") {
-    throw new HttpError(403, "Access to cloud metadata or link-local endpoint is forbidden");
-  }
-  if (hostReason === "private") {
-    throw new HttpError(403, "Access to private/loopback AI endpoint is disabled on bastion host");
-  }
-
-  const cleanHost = stripHostZone(u.hostname);
-  if (!net.isIP(cleanHost)) {
-    try {
-      const resolved = await dns.lookup(cleanHost, { all: true });
-      if (resolved.length === 0 && blockPrivate) {
-        throw new HttpError(403, "Unable to verify resolved AI endpoint IP in hardened mode");
-      }
-      for (const entry of resolved) {
-        const ipReason = classifyIpOrHostname(entry.address, blockPrivate);
-        if (ipReason === "metadata") {
-          throw new HttpError(403, "Resolved AI endpoint points to forbidden cloud metadata/link-local address");
-        }
-        if (ipReason === "private") {
-          throw new HttpError(403, "Resolved AI endpoint points to forbidden private/loopback address");
-        }
-      }
-    } catch (err) {
-      if (err instanceof HttpError) throw err;
-      if (blockPrivate) {
-        throw new HttpError(403, "Unable to verify resolved AI endpoint IP in hardened mode");
-      }
-    }
-  }
-
-  return `${u.origin}${u.pathname.replace(/\/+$/, "")}`;
 }
 
 export async function createGatewayServer(dataDir?: string) {
@@ -1582,369 +1490,6 @@ export async function createGatewayServer(dataDir?: string) {
 }
 
 const gzipAsync = promisify(zlib.gzip);
-
-function normalizeVoxAiEndpoint(rawBase: string, suffixes: string[]): string {
-  let clean = rawBase.replace(/\/+$/, "");
-  for (const sfx of suffixes) {
-    if (clean.toLowerCase().endsWith(sfx)) {
-      clean = clean.slice(0, -sfx.length).replace(/\/+$/, "");
-      break;
-    }
-  }
-  return clean;
-}
-
-type PinnableSshHost = SshConnectRequest["host"] & { connectAddress?: string };
-
-function stripClientConnectAddress(node: SshConnectRequest["host"]): PinnableSshHost {
-  const copy = { ...(node as Record<string, unknown>) } as Record<string, unknown>;
-  delete copy.connectAddress;
-  if (copy.jumpHost && typeof copy.jumpHost === "object") {
-    copy.jumpHost = stripClientConnectAddress(copy.jumpHost as SshConnectRequest["host"]);
-  }
-  return copy as PinnableSshHost;
-}
-
-async function assertAllowedSshTarget(
-  rawHost: SshConnectRequest["host"],
-  disableHostLocal: boolean
-): Promise<PinnableSshHost> {
-  const sanitized = stripClientConnectAddress(rawHost);
-  if (!disableHostLocal) return sanitized;
-
-  // Walk to outermost hop without mutating input object so we can pin its validated IP
-  const chain: PinnableSshHost[] = [sanitized];
-  let cur: PinnableSshHost = sanitized;
-  let depth = 0;
-  while (cur.jumpHost && depth < 4) {
-    const next = cur.jumpHost as PinnableSshHost;
-    chain.push(next);
-    cur = next;
-    depth += 1;
-  }
-
-  const checkAndResolve = async (rawAddr: string): Promise<string | undefined> => {
-    const clean = stripHostZone(rawAddr);
-    if (!clean) return undefined;
-    if (isLoopbackOrMetadata(clean)) {
-      throw new HttpError(403, "Подключение к loopback и metadata-адресам шлюза отключено в облачном Bastion-режиме");
-    }
-    if (net.isIP(clean)) {
-      return clean;
-    }
-    let resolved;
-    try {
-      resolved = await dns.lookup(clean, { all: true });
-    } catch {
-      throw new HttpError(403, "Не удалось безопасно разрешить DNS-имя целевого SSH-хоста в Bastion-режиме");
-    }
-    if (!resolved || resolved.length === 0) {
-      throw new HttpError(403, "Целевой SSH-адрес не вернул IP-записи в Bastion-режиме");
-    }
-    for (const entry of resolved) {
-      if (isLoopbackOrMetadata(entry.address)) {
-        throw new HttpError(403, "Целевой SSH-адрес разрешается в запрещённый loopback или metadata IP");
-      }
-    }
-    return resolved[0].address;
-  };
-
-  const pinnedOuter = await checkAndResolve(cur.address);
-  if (pinnedOuter) {
-    cur.connectAddress = pinnedOuter;
-  }
-  if (sanitized.proxy?.host && !sanitized.jumpHost) {
-    await checkAndResolve(sanitized.proxy.host);
-  }
-  return sanitized;
-}
-
-function parseSafeAiJson(raw: string): { command: string; explanation: string; risk: "safe" | "modifies" | "destructive" } | null {
-  try {
-    const obj = JSON.parse(raw) as Record<string, unknown>;
-    if (typeof obj.command === "string" && typeof obj.explanation === "string") {
-      const risk = obj.risk === "modifies" || obj.risk === "destructive" ? obj.risk : "safe";
-      return { command: obj.command, explanation: obj.explanation, risk };
-    }
-  } catch {
-    // Fall through
-  }
-  return null;
-}
-
-async function resolveVoxAi(
-  params: {
-    provider: "gemini" | "openai" | "ollama";
-    apiKey?: string;
-    endpoint?: string;
-    model?: string;
-    prompt: string;
-    osHint?: string;
-    terminalTail?: string;
-  },
-  disableHostLocal = false
-): Promise<{ command: string; explanation: string; risk: "safe" | "modifies" | "destructive" }> {
-  if (params.prompt.length > 16_000) {
-    throw new HttpError(400, "Запрос VoxAI превышает допустимый лимит (16 000 символов)");
-  }
-  const sys = `You are VoxAI inside Terminvox SSH. Convert the user's request into a single exact shell command for ${params.osHint || "Linux"}. Reply strictly as JSON: {"command":"...","explanation":"...","risk":"safe|modifies|destructive"}.`;
-  const cleanTail = typeof params.terminalTail === "string" ? params.terminalTail.trim().slice(-4000) : "";
-  const userPrompt = cleanTail
-    ? `Request: ${params.prompt}\n\nRecent terminal output:\n\`\`\`\n${cleanTail}\n\`\`\``
-    : `Request: ${params.prompt}`;
-  const timeoutSignal = AbortSignal.timeout(15_000);
-
-  const mapFetchError = (err: unknown, label: string): HttpError => {
-    if (err instanceof HttpError) return err;
-    if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
-      return new HttpError(504, `VoxAI (${label}) превысил таймаут ответа`);
-    }
-    return new HttpError(502, `VoxAI (${label}) недоступен: ${err instanceof Error ? err.message : String(err)}`);
-  };
-
-  if (params.provider === "ollama") {
-    const base = normalizeVoxAiEndpoint(
-      await assertValidEndpointUrl(params.endpoint || "http://127.0.0.1:11434", disableHostLocal),
-      ["/api/generate", "/api/chat"]
-    );
-    try {
-      const res = await fetch(`${base}/api/generate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        redirect: "error",
-        signal: timeoutSignal,
-        body: JSON.stringify({
-          model: params.model || "qwen2.5-coder:7b",
-          prompt: `${sys}\n${userPrompt}`,
-          stream: false,
-          format: "json",
-        }),
-      });
-      if (!res.ok) {
-        if (params.endpoint) {
-          throw new HttpError(502, `VoxAI (Ollama) вернул HTTP ${res.status}`);
-        }
-      } else {
-        const rawText = await readBoundedText(res, MAX_AI_RESPONSE_BYTES);
-        const json = parseSafeJson<{ response?: string }>(rawText, undefined, MAX_AI_RESPONSE_BYTES);
-        const parsed = json.response ? parseSafeAiJson(json.response) : null;
-        if (parsed) return parsed;
-        if (params.endpoint) {
-          throw new HttpError(502, "VoxAI (Ollama) вернул некорректный JSON");
-        }
-      }
-    } catch (err) {
-      if (err instanceof HttpError || params.endpoint) throw mapFetchError(err, "Ollama");
-    }
-  }
-
-  if (params.provider === "gemini" && params.apiKey) {
-    const model = encodeURIComponent(params.model || "gemini-2.5-flash");
-    let res: Response;
-    try {
-      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": params.apiKey,
-        },
-        redirect: "error",
-        signal: timeoutSignal,
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: `${sys}\n${userPrompt}` }] }],
-          generationConfig: { responseMimeType: "application/json" },
-        }),
-      });
-    } catch (err) {
-      throw mapFetchError(err, "Gemini");
-    }
-    if (!res.ok) {
-      throw new HttpError(502, `VoxAI (Gemini) вернул HTTP ${res.status}`);
-    }
-    const rawText = await readBoundedText(res, MAX_AI_RESPONSE_BYTES);
-    const data = parseSafeJson<{
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    }>(rawText, undefined, MAX_AI_RESPONSE_BYTES);
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-    const parsed = text ? parseSafeAiJson(text) : null;
-    if (parsed) return parsed;
-    throw new HttpError(502, "VoxAI (Gemini) вернул некорректный JSON");
-  }
-
-  if (params.provider === "openai" && params.apiKey) {
-    const base = normalizeVoxAiEndpoint(
-      await assertValidEndpointUrl(params.endpoint || "https://api.openai.com/v1", disableHostLocal),
-      ["/chat/completions"]
-    );
-    let res: Response;
-    try {
-      res = await fetch(`${base}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${params.apiKey}`,
-        },
-        redirect: "error",
-        signal: timeoutSignal,
-        body: JSON.stringify({
-          model: params.model || "gpt-4o-mini",
-          response_format: { type: "json_object" },
-          messages: [
-            { role: "system", content: sys },
-            { role: "user", content: userPrompt },
-          ],
-        }),
-      });
-    } catch (err) {
-      throw mapFetchError(err, "OpenAI");
-    }
-    if (!res.ok) {
-      throw new HttpError(502, `VoxAI (OpenAI) вернул HTTP ${res.status}`);
-    }
-    const rawText = await readBoundedText(res, MAX_AI_RESPONSE_BYTES);
-    const data = parseSafeJson<{ choices?: Array<{ message?: { content?: string } }> }>(
-      rawText,
-      undefined,
-      MAX_AI_RESPONSE_BYTES
-    );
-    const text = data.choices?.[0]?.message?.content;
-    const parsed = text ? parseSafeAiJson(text) : null;
-    if (parsed) return parsed;
-    throw new HttpError(502, "VoxAI (OpenAI) вернул некорректный JSON");
-  }
-
-  const q = params.prompt.toLowerCase();
-  if (q.includes("порт") || q.includes("port") || q.includes("8080")) {
-    return {
-      command: "ss -lptn | grep -E 'LISTEN|State'",
-      explanation: "Показывает все открытые слушающие TCP-порты и PID процессов (безопасное чтение).",
-      risk: "safe",
-    };
-  }
-  if (q.includes("диск") || q.includes("disk") || q.includes("место") || q.includes("файл")) {
-    return {
-      command: "df -hT && du -sh /* 2>/dev/null | sort -hr | head -n 10",
-      explanation: "Выводит занятость разделов и топ-10 самых тяжёлых директорий.",
-      risk: "safe",
-    };
-  }
-  if (q.includes("docker") || q.includes("контейнер")) {
-    return {
-      command: "docker ps --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'",
-      explanation: "Список запущенных Docker-контейнеров, их статус и проброшенные порты.",
-      risk: "safe",
-    };
-  }
-  return {
-    command: "journalctl -n 50 --no-pager",
-    explanation: "Укажите API-ключ Gemini/OpenAI или локальный Ollama в настройках VoxAI для генерации произвольных команд.",
-    risk: "safe",
-  };
-}
-
-async function probeSingleHost(
-  target: HostProbeTarget,
-  timeoutMs: number,
-  disableHostLocal: boolean
-): Promise<HostProbeResult> {
-  const id = typeof target?.id === "string" ? target.id : "";
-  const address = typeof target?.address === "string" ? target.address.trim() : "";
-  const port = Number(target?.port);
-  if (!id || !address || !Number.isInteger(port) || port < 1 || port > 65535) {
-    return { id, reachable: false, error: "Invalid host/port" };
-  }
-
-  const hostClass = classifyIpOrHost(address);
-  if (hostClass === "metadata") {
-    return { id, reachable: false, error: "Forbidden metadata/link-local target" };
-  }
-  if (disableHostLocal && hostClass === "loopback") {
-    return { id, reachable: false, error: "Loopback probe disabled on bastion" };
-  }
-
-  let connectHost = stripHostZone(address);
-  if (!net.isIP(connectHost)) {
-    try {
-      const addrs = await dns.lookup(connectHost, { all: true });
-      for (const a of addrs) {
-        const cls = classifyIpOrHost(a.address);
-        if (cls === "metadata") {
-          return { id, reachable: false, error: "Resolved to forbidden metadata IP" };
-        }
-        if (disableHostLocal && cls === "loopback") {
-          return { id, reachable: false, error: "Resolved to loopback in bastion mode" };
-        }
-      }
-      if (addrs[0]?.address) connectHost = addrs[0].address;
-    } catch (err) {
-      return { id, reachable: false, error: err instanceof Error ? err.message : "DNS resolution failed" };
-    }
-  }
-
-  return await new Promise<HostProbeResult>((resolve) => {
-    const started = performance.now();
-    let settled = false;
-    let banner = "";
-    const socket = net.createConnection({ host: connectHost, port });
-    socket.setTimeout(timeoutMs);
-
-    const finish = (res: HostProbeResult) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(bannerWaitTimer);
-      try {
-        socket.destroy();
-      } catch {
-        // Ignore
-      }
-      resolve(res);
-    };
-
-    let bannerWaitTimer: ReturnType<typeof setTimeout> | undefined;
-    let connectRttMs = 0;
-
-    socket.once("connect", () => {
-      connectRttMs = Math.max(1, Math.round(performance.now() - started));
-      // Briefly wait up to 250ms for optional SSH-2.0 banner without failing TCP reachability
-      bannerWaitTimer = setTimeout(() => {
-        finish({ id, reachable: true, rttMs: connectRttMs });
-      }, 250);
-    });
-
-    socket.on("data", (chunk: Buffer) => {
-      banner += chunk.toString("utf8");
-      const lineBreak = banner.indexOf("\n");
-      if (lineBreak !== -1 || banner.length >= 160) {
-        const cleanBanner = banner
-          .slice(0, lineBreak === -1 ? 160 : lineBreak)
-          .replace(/[\x00-\x1f\x7f]/g, "")
-          .trim();
-        finish({
-          id,
-          reachable: true,
-          rttMs: connectRttMs || Math.max(1, Math.round(performance.now() - started)),
-          banner: cleanBanner || undefined,
-        });
-      }
-    });
-
-    socket.once("timeout", () => {
-      if (connectRttMs > 0) {
-        finish({ id, reachable: true, rttMs: connectRttMs });
-      } else {
-        finish({ id, reachable: false, error: "Connection timed out" });
-      }
-    });
-
-    socket.once("error", (err) => {
-      if (connectRttMs > 0) {
-        finish({ id, reachable: true, rttMs: connectRttMs });
-      } else {
-        finish({ id, reachable: false, error: err.message });
-      }
-    });
-  });
-}
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {

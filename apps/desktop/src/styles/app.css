@@ -160,6 +160,11 @@ textarea:focus-visible,
   text-overflow: ellipsis;
   overflow: hidden;
   white-space: nowrap;
+  background-image: none;
+}
+
+.lg-select select::picker-icon {
+  display: none;
 }
 
 .lg-select select::-ms-expand {
@@ -262,7 +267,7 @@ textarea:focus-visible,
 
 @media (max-width: 768px) {
   :root {
-    --tvx-page-pad-top: calc(58px + var(--tvx-safe-top));
+    --tvx-page-pad-top: calc(68px + var(--tvx-safe-top));
     --tvx-page-pad-bottom: calc(74px + var(--tvx-safe-bottom));
     --tvx-page-pad-x: 12px;
   }

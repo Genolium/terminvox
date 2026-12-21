@@ -1,4 +1,12 @@
-import { parseSafeJson, randomUuid, type HostConfig } from "@terminvox/core";
+import {
+  parseSafeJson,
+  randomUuid,
+  resolveEffectiveHostConfig,
+  type HostConfig,
+  type HostGroup,
+  type IdentityRecord,
+  type SshKeyRecord,
+} from "@terminvox/core";
 
 export function csvSafeCell(val: unknown): string {
   const s = String(val ?? "");
@@ -11,6 +19,46 @@ export function formatCsvWithBom(header: string[], rows: unknown[][]): string {
     "\uFEFF" +
     [header.map(csvSafeCell).join(","), ...rows.map((r) => r.map(csvSafeCell).join(","))].join("\r\n")
   );
+}
+
+/**
+ * Exports host inventory metadata into a formula-safe UTF-8 BOM CSV.
+ * Passwords, passphrases, and private keys are never included.
+ */
+export function exportHostsToCsv(
+  hosts: readonly HostConfig[],
+  groupsMap: ReadonlyMap<string, HostGroup>,
+  idsMap: ReadonlyMap<string, IdentityRecord>,
+  keysMap: ReadonlyMap<string, SshKeyRecord>,
+  defaultThemeId: string
+): string {
+  const header = [
+    "Название",
+    "Адрес",
+    "Порт",
+    "Пользователь",
+    "Протокол",
+    "Среда",
+    "Группа",
+    "Теги",
+    "Заметки",
+  ];
+  const rows = hosts.map((host) => {
+    const eff = resolveEffectiveHostConfig(host, groupsMap, idsMap, keysMap, defaultThemeId);
+    const groupName = host.groupId ? (groupsMap.get(host.groupId)?.name ?? "") : "";
+    return [
+      host.label,
+      host.address,
+      host.port,
+      eff.username,
+      host.protocol,
+      host.environment,
+      groupName,
+      host.tags.join(", "),
+      host.notes ?? "",
+    ];
+  });
+  return formatCsvWithBom(header, rows);
 }
 
 export function escapeMarkdownFence(text: string): string {
