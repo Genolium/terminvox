@@ -332,7 +332,7 @@ async function main() {
   await download.saveAs(${JSON.stringify(backupFile)});
   await page.getByText("Зашифрованная резервная копия (.tvx.json) сохранена.").waitFor({ state: "visible", timeout: 5000 });
   await page.getByText("Аккаунт", { exact: true }).first().click();
-  await page.getByPlaceholder("Действие, цель или email...").waitFor({ state: "visible", timeout: 5000 });
+  await page.getByPlaceholder("Поиск в аудите...").waitFor({ state: "visible", timeout: 5000 });
   await page.getByRole("button", { name: "SFTP", exact: true }).first().waitFor({ state: "visible", timeout: 5000 });
   await page.getByRole("button", { name: "Готово" }).click();
 

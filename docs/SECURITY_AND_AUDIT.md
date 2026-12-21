@@ -1,4 +1,4 @@
-# Аудит надёжности и безопасности Terminvox (`v2.10.1`)
+# Аудит надёжности и безопасности Terminvox (`v2.11.0`)
 
 Документ фиксирует результаты помодульных аудитов (`v2.3.0` → `v2.4.0` → `v2.5.0` → `v2.6.0`) всех 6 компонентов (`@terminvox/core`, `@terminvox/transport`, `@terminvox/gateway`, `@terminvox/cli`, `@terminvox/desktop`, `src-tauri`) на гонки состояний, утечки ресурсов, необработанные исключения, проблемы с кодировками/часовыми поясами, производительность и уязвимости OWASP Top 10.
 
@@ -232,3 +232,12 @@
 - **TunnelManager и AuthManager (`tunnelManager.ts`, `authManager.ts`):** `try/catch` вокруг `client.forwardOut` (`-L`/`-D`) и записи SOCKS5, ограничение half-open сокетов `failSocks` (`finish` + `2s` guard), неблокирующий `stop()` (`2s`), фильтрация повреждённых/null записей в `users.json` и `auth-sessions.json`.
 - **Транспорт и мобильный UI (`wsTransport.ts`, `SettingsAccountModal.tsx`, `SettingsAuditPanel.tsx`, `SettingsSecurityTab.tsx`, `app.css`):** отложенное открытие WS при смене origin до ответа `health()`, `unref()` таймеров, zero-extra-copy срез `ArrayBuffer` в `sftpUploadBlob()`, вынос `SettingsSecurityTab.tsx` (замена неопределённого токена `--tvx-surface-soft` → `--tvx-subtle`) и `SettingsAuditPanel.tsx` (защита от non-finite timestamp и busy-лок `Обновить`), блокировки `busy`/`revokingId`/`revokingOthers` в аккаунте, 2×2 мобильная сетка вкладок (`44px`, `@media (hover: hover)`) и регрессионный E2E-контроль.
 - **Верификация:** `typecheck` exit `0`, **132/132 JS-тестов** (`core` `27/27`, `transport` `12/12`, `gateway` `36/36`, `desktop` `47/47`, `cli` `10/10`), `cargo clippy --all-targets -- -D warnings` (`0` замечаний), `cargo test` (**17/17**), `npm run build` exit `0`, `npm run unslop` (`0` находок в `47` файлах), `npm audit --omit=dev --audit-level=high` (`0 vulnerabilities`), двухфазный `npm run test:e2e` exit `0` (`0` ошибок консоли/страницы/HTTP).
+
+---
+
+## 12. Усиления восьмого этапа (`v2.11.0`)
+
+- **Team Vaults E2EE (`teamStore.ts`, `teamRoutes.ts`, `teamVaultCrypto.ts`, `TeamVaultsPanel.tsx`):** нулевое разглашение через клиентские пары `X25519` + `Ed25519`, обёртка ключа сейфа `X25519 + HKDF-SHA256` (v2 KEM с привязкой `vaultId`), подпись конвертов `Ed25519`, проверка ролей (`connect-only` не может делать `push` → `403`), `409` на устаревший `keyVersion`, обязательная ротация `keyVersion + 1` при удалении участника (удалённый ключ больше не расшифровывает новые конверты) и `zeroizeBytes` в `finally`.
+- **Отмена передач и SSRF/scope-изоляция SFTP (`sftpFolderTransfer.ts`, `sftpRoutes.ts`, `sessionsTunnelsRoutes.ts`):** `activeTransfers` проверяет владельца до отмены; рекурсивные операции пропускают симлинки и блокируют самовложение каталогов; `POST /api/pulse/fleet` проверяет `assertSessionAccess` и SSRF-лимиты на каждом хосте.
+- **Проверка обновлений GitHub Releases (`updates/semver.ts`, `updateChecker.ts`, `UpdateCheckerCard.tsx`):** строгий allowlist HTTPS URL (`https://github.com/` и `https://objects.githubusercontent.com/`), валидация `TERMINVOX_UPDATE_REPO`, честное отключение неподписанного автообновления (`signedAutoUpdateSupported: false`) и исправленная классификация платформ (`darwin` проверяется до `win`).
+- **Верификация:** `typecheck` exit `0`, `npm run build` exit `0`, **144/144 JS-тестов** (`core` `28/28`, `transport` `13/13`, `gateway` `39/39`, `desktop` `54/54`, `cli` `10/10`), `cargo clippy --all-targets -- -D warnings` (`0` замечаний), `cargo test` (**18/18**), `npm run unslop` (`0` находок в `69` файлах), `npm audit --omit=dev --audit-level=high` (`0 vulnerabilities`), двухфазный `npm run test:e2e` exit `0` (`0` ошибок консоли/страницы/HTTP).

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const FALLBACK_VERSION = "2.10.1";
+const FALLBACK_VERSION = "2.11.0";
 
 function readPackageVersion(): string {
   const baseDir = path.dirname(fileURLToPath(import.meta.url));

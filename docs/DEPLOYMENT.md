@@ -1,4 +1,4 @@
-# Руководство по развёртыванию (`v2.10.1`)
+# Руководство по развёртыванию (`v2.11.0`)
 
 Terminvox поддерживает три сценария запуска: **Web PWA (GitHub Pages)**, **Self-Hosted сервер / Bastion (Docker)** и **Нативные приложения (`Tauri v2` для 5 платформ)**.
 
@@ -43,6 +43,7 @@ curl -i http://127.0.0.1:47821/api/health
 - `TERMINVOX_DISABLE_HOST_LOCAL=1` — **обязательно для публичного сервера**: отключает локальный шелл контейнера, ФС контейнера и приватные AI-эндпоинты (для разрешения локального Ollama добавьте `TERMINVOX_ALLOW_PRIVATE_AI=1`).
 - `TERMINVOX_REQUIRE_AUTH=1` — **включено по умолчанию в Dockerfile и docker-compose.yml**: требует Bearer-аутентификации на всех приватных маршрутах шлюза (кроме `/api/health`, `/api/auth/login`, `/api/auth/register`). Для изолированной домашней LAN можно явно задать `TERMINVOX_REQUIRE_AUTH=0`.
 - `TERMINVOX_LOG_JSON=1` — включает структурированный вывод access-логов в JSON (без query-параметров, токенов и тел запросов).
+- `TERMINVOX_UPDATE_REPO` — переопределение репозитория GitHub для `GET /api/updates/latest` (по умолчанию `Genolium/terminvox`; автоустановка без подписи отключена, `signedAutoUpdateSupported: false`).
 - `TERMINVOX_ALLOWED_ORIGINS` — дополнительные разрешённые `Origin` через запятую (запросы к собственному `Host` сервера и `https://genolium.github.io` разрешены автоматически).
 
 ### Вариант A: Автоматический HTTPS через Caddy (рекомендуется для домена + GitHub Pages)

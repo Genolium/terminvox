@@ -4,14 +4,35 @@
 
 ---
 
-## [Unreleased]
+## `v2.11.0` — Modular Architecture, Recursive SFTP + Cancel, VoxPulse Fleet, Team Vaults E2EE & Update Checker
 
-### Декомпозиция крупных модулей и исправления (`@terminvox/desktop`)
+### Декомпозиция крупных модулей и исправления (Wave 1 & Wave A)
 - **`HostsVaultView.tsx` (`1263` → `735` LOC):** выделены `components/hosts/HostQuickStrips.tsx` (`162` LOC: `RecentHostsStrip`, `ProbeSummaryBar`, `BatchHostActionsBar`) и `components/hosts/HostInventoryViews.tsx` (`548` LOC: `MobileHostCards`, `DesktopHostGrid`, `DesktopHostTable`) с сохранением всех `aria-label`, сортировок, RTT-бейджей и действий.
 - **`DualPaneSftpView.tsx` (`1361` → `868` LOC):** инлайновый `renderPane` заменён мемоизированным `components/sftp/SftpPane.tsx` (`686` LOC) с локальными `dragDepthRef`/`uploadRef`, мемоизированными `breadcrumbs` и сводкой `summarizeSftpEntries`.
 - **`TerminalWorkspace.tsx` (`1491` → `227` LOC):** выделены `components/terminal/TerminalPane.tsx` (`694` LOC: `TerminalPane`, `SplitLeafPane`), `components/terminal/useXtermInstance.ts` (`505` LOC: строго `[sessionId]`-зависимый lifecycle xterm.js с ref-обёртками колбэков, `WebglAddon`, live syntax/theme/font sync) и `components/terminal/useTerminalPaneTools.ts` (`206` LOC: `useCastRecorder`, `useVoxPulsePoller`, `useVoxAiSession`, `useSessionShare`).
-- **`useTerminvoxStore.ts` (`2662` → `220` LOC):** переведён в чистый barrel/композитор с `store/storeTypes.ts` (`278` LOC), `store/storeEvents.ts` (`118` LOC) и слайсами `store/slices/{authVaultSlice,vaultCrudSlice,sessionsTunnelsSlice,syncPreferencesSlice}.ts` (`678`/`461`/`788`/`386` LOC) при сохранении всех публичных экспортов.
-- **Исправление `batchMoveHostsToGroup` (`vaultCrudSlice.ts`):** убран ошибочный вызов `cleanupDeletedHostsResources()`, из-за которого перемещение хостов в группу сбрасывало `hostProbes` и останавливало активные туннели; добавлен регрессионный тест в `storeSessions.test.ts` (`48/48` desktop tests).
+- **`useTerminvoxStore.ts` (`2662` → `220` LOC):** переведён в чистый barrel/композитор с `store/storeTypes.ts`, `store/storeEvents.ts` и слайсами `store/slices/{authVaultSlice,vaultCrudSlice,sessionsTunnelsSlice,syncPreferencesSlice}.ts` при сохранении всех публичных экспортов.
+- **Исправление `batchMoveHostsToGroup` (`vaultCrudSlice.ts`):** убран ошибочный вызов `cleanupDeletedHostsResources()`, из-за которого перемещение хостов в группу сбрасывало `hostProbes` и останавливало активные туннели; добавлен регрессионный тест в `storeSessions.test.ts`.
+- **Декомпозиция `services/gateway/src/server.ts`, `apps/desktop/src-tauri/src/lib.rs`, `apps/cli/src/tvx.ts`, `CommandPalette.tsx` и `SnippetsMultiExecView.tsx`:**
+  - Gateway (`1421` → `484` LOC): выделены `gatewayContext.ts`, `wsDispatcher.ts`, `routes/{authRoutes,sessionsTunnelsRoutes,sftpRoutes,vaultMiscRoutes}.ts`.
+  - Rust (`1207` → `369` LOC): выделены `platform.rs`, `local_fs.rs`, `pty.rs`.
+  - CLI (`1183` → `194` LOC): выделены `cliUtils.ts`, `commands/{authCommands,sftpCommands,tunnelCommands,opsCommands}.ts`.
+  - Desktop UI: `palette/{paletteFuzzy,PaletteResultsList}.tsx`, `snippets/MultiExecPanel.tsx`; в `SettingsAuditPanel.tsx` сокращён placeholder поиска до `"Поиск в аудите..."` против усечения на мобильном экране `390×844`.
+
+### Рекурсивный SFTP, отмена передач и VoxPulse Fleet (Wave B)
+- **Рекурсивная передача каталогов SFTP (`sftpFolderTransfer.ts`, `sftpTransferRunner.ts`, `local_fs.rs`):** `Local ↔ Remote` и `Remote ↔ Remote` передача папок (с пропуском симлинков и защитой от копирования каталога в самого себя), загрузка папок через `webkitdirectory` в браузере, перетаскивание директорий и нативная Rust-команда `mkdir_local_fs` (`18` `cargo test`).
+- **Отмена активных передач:** сквозной `AbortController` в `@terminvox/transport`, привязка `res.once("close")` на POST-маршрутах, реестр `activeTransfers` со scope-изоляцией и `POST /api/sftp/transfers/cancel`; в UI отображаются до 4 передач (активные первыми), счётчик `filesDone/totalFiles` и кнопка «Отменить».
+- **VoxPulse Fleet (`VoxPulseFleetView.tsx`, `voxPulseFleetUtils.ts`, `POST /api/pulse/fleet`):** параллельный безагентный опрос до 25 хостов (concurrency 5) с `loadAvg` (`===LOAD===`), ленивой загрузкой дашборда, 3-позиционным переключателем `List / Grid / Fleet` на десктопе (`List / Пульс` на мобильном) и командой `CommandPalette`.
+
+### Командные сейфы E2EE и проверка обновлений (Wave C)
+- **Team Vaults E2EE (`core`, `transport`, `gateway`, `TeamVaultsPanel.tsx`, `teamVaultCrypto.ts`):** клиентские ключи `X25519` + `Ed25519`, обёртка ключа сейфа через `X25519 + HKDF-SHA256` (v2 KEM с привязкой `vaultId`), подпись конвертов `Ed25519` (`buildTeamEnvelopeDigest`), отпечаток `ED25519:<HEX>` (`computeTeamKeyFingerprint`), детерминированное CRDT-слияние `teamKeypair`, роли `owner`/`admin`/`editor`/`connect-only`, отказ `403` на push для `connect-only`, `409` при устаревшем `keyVersion`, принудительная ротация ключа при удалении участника и затирание ключей в RAM через `zeroizeBytes`.
+- **Проверка обновлений через GitHub Releases (`updates/semver.ts`, `updateChecker.ts`, `GET /api/updates/latest`, `UpdateCheckerCard.tsx`):** семантическое сравнение версий, строгая фильтрация HTTPS URL (`github.com` / `objects.githubusercontent.com`), подбор артефакта под платформу (`darwin` проверен до `win`, исправлен баг `darwin.includes("win")`), честный режим `signedAutoUpdateSupported: false` (ручная загрузка с GitHub Releases, без неподписанной автоустановки) и команда в `CommandPalette`.
+
+### Верификация `v2.11.0`
+- `typecheck`: `0` ошибок (все 5 workspaces); `npm run build`: exit `0`.
+- Автотесты: `@terminvox/core` (`28/28`), `@terminvox/transport` (`13/13`), `@terminvox/gateway` (`39/39`: `18` модульных + `21` интеграционных), `@terminvox/desktop` (`54/54`, 9 файлов), `@terminvox/cli` (`10/10`) — итого **144/144**.
+- Rust: `cargo clippy --all-targets -- -D warnings` (`0` замечаний) и `cargo test` (**18/18**).
+- `npm run unslop`: `0` находок в `69` файлах; `npm audit --omit=dev --audit-level=high`: `0 vulnerabilities`.
+- Двухфазный `npm run test:e2e` (локальный + hardened Bastion, с обновлённым селектором `"Поиск в аудите..."`): exit `0`, **0 ошибок консоли/страницы/HTTP**.
 
 ---
 
