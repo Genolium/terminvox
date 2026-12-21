@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Button, Checkbox, Dialog, Input, Modal, SearchField, Select } from "glisse";
+import { Button, Checkbox, SearchField, Select } from "glisse";
 import { LayoutGrid, List, Star, Wifi } from "lucide-react";
-import { exportHostsToOpenSshConfig, resolveEffectiveHostConfig, TERMINVOX_THEMES, type EnvironmentKind, type HostGroup } from "@terminvox/core";
+import { exportHostsToOpenSshConfig, resolveEffectiveHostConfig, type EnvironmentKind, type HostGroup } from "@terminvox/core";
 import { isTauriEnvironment } from "@terminvox/transport";
 import { useIsMobile } from "../hooks/useIsMobile";
 import { formatLocalDateStamp, useTerminvoxStore } from "../store/useTerminvoxStore";
@@ -9,6 +9,7 @@ import { copyTextSafe } from "../utils/clipboard";
 import { downloadTextFile } from "../utils/downloadBlob";
 import { buildSshCliCommand } from "../utils/sshCommand";
 import { exportHostsToCsv } from "../utils/textHelpers";
+import { HostGroupModals } from "./hosts/HostGroupModals";
 
 export function HostsVaultView() {
   const isMobile = useIsMobile();
@@ -1349,166 +1350,39 @@ export function HostsVaultView() {
         </div>
       )}
 
-      {/* Group Editor Modal */}
-      <Modal
-        open={groupModalOpen}
-        onOpenChange={setGroupModalOpen}
-        title={editingGroup ? `Группа: ${editingGroup.name}` : "Новая группа хостов"}
-        size="sm"
-        footer={
-          <div style={{ display: "flex", justifyContent: "space-between", width: "100%", gap: 8, flexWrap: "wrap" }}>
-            {editingGroup ? (
-              confirmDeleteGroup ? (
-                <div style={{ display: "flex", gap: 6 }}>
-                  <Button
-                    destructive
-                    variant="filled"
-                    onClick={async () => {
-                      setVaultError(null);
-                      try {
-                        await deleteGroup(editingGroup.id);
-                        if (selectedGroupId === editingGroup.id) {
-                          setSelectedGroupId("all");
-                        }
-                        setConfirmDeleteGroup(false);
-                        setGroupModalOpen(false);
-                      } catch (err) {
-                        setVaultError(err instanceof Error ? err.message : String(err));
-                      }
-                    }}
-                  >
-                    Подтвердить
-                  </Button>
-                  <Button onClick={() => setConfirmDeleteGroup(false)}>Отмена</Button>
-                </div>
-              ) : (
-                <Button destructive onClick={() => setConfirmDeleteGroup(true)}>
-                  Удалить
-                </Button>
-              )
-            ) : (
-              <span />
-            )}
-            <div style={{ display: "flex", gap: 8 }}>
-              <Button onClick={() => setGroupModalOpen(false)}>Отмена</Button>
-              <Button variant="filled" onClick={() => void handleSaveGroup()}>
-                Сохранить
-              </Button>
-            </div>
-          </div>
-        }
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="grp-name" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
-              Название группы
-            </label>
-            <Input id="grp-name" value={grpName} onValueChange={setGrpName} placeholder="Production · EU" />
-          </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="grp-parent" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
-              Родительская группа (вложенное наследование)
-            </label>
-            <Select
-              id="grp-parent"
-              aria-label="Родительская группа"
-              value={grpParentId}
-              onValueChange={setGrpParentId}
-              items={[
-                { value: "", label: "Корневой уровень" },
-                ...parentGroupCandidates.map(({ group: pg, depth }) => ({
-                  value: pg.id,
-                  label: `${depth > 0 ? `${"— ".repeat(depth)}` : ""}${pg.name}`,
-                })),
-              ]}
-            />
-          </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="grp-user" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
-              Имя пользователя по умолчанию (наследуется хостами)
-            </label>
-            <Input id="grp-user" value={grpUser} onValueChange={setGrpUser} placeholder="ubuntu" />
-          </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="grp-key" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
-              SSH-ключ группы
-            </label>
-            <Select
-              id="grp-key"
-              aria-label="Ключ группы"
-              value={grpKeyId}
-              onValueChange={setGrpKeyId}
-              items={[
-                { value: "", label: "Не задан" },
-                ...snapKeys.filter((k) => !k.deleted).map((k) => ({ value: k.id, label: k.label })),
-              ]}
-            />
-          </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="grp-jump" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
-              Jump Host (Бастион) для всей группы
-            </label>
-            <Select
-              id="grp-jump"
-              aria-label="Jump Host группы"
-              value={grpJumpId}
-              onValueChange={setGrpJumpId}
-              items={[
-                { value: "", label: "Прямое подключение" },
-                ...activeHosts.map((h) => ({ value: h.id, label: h.label })),
-              ]}
-            />
-          </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <label htmlFor="grp-theme" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
-              Цветовая тема группы
-            </label>
-            <Select
-              id="grp-theme"
-              aria-label="Тема группы"
-              value={grpThemeId}
-              onValueChange={setGrpThemeId}
-              items={[
-                { value: "", label: "Глобальная тема" },
-                ...customThemes.map((t) => ({ value: t.id, label: `${t.name} (iTerm)` })),
-                ...TERMINVOX_THEMES.map((t) => ({ value: t.id, label: t.name })),
-              ]}
-            />
-          </div>
-          {vaultError && (
-            <div role="alert" style={{ fontSize: 12.5, color: "var(--tvx-danger)" }}>
-              {vaultError}
-            </div>
-          )}
-        </div>
-      </Modal>
-
-      <Dialog
-        open={batchConfirmDelete}
-        onOpenChange={setBatchConfirmDelete}
-        title={`Удалить выбранные хосты (${selectedHosts.length})?`}
-        description="Выбранные серверы будут перемещены в корзину синхронизации."
-        actions={
-          <>
-            <Button onClick={() => setBatchConfirmDelete(false)}>Отмена</Button>
-            <Button
-              variant="filled"
-              destructive
-              onClick={async () => {
-                setVaultError(null);
-                try {
-                  await batchDeleteHosts(selectedHosts.map((h) => h.id));
-                  setSelectedHostIds(new Set());
-                  setBatchConfirmDelete(false);
-                } catch (err) {
-                  setVaultError(err instanceof Error ? err.message : String(err));
-                }
-              }}
-            >
-              Удалить
-            </Button>
-          </>
-        }
+      <HostGroupModals
+        groupModalOpen={groupModalOpen}
+        setGroupModalOpen={setGroupModalOpen}
+        editingGroup={editingGroup}
+        confirmDeleteGroup={confirmDeleteGroup}
+        setConfirmDeleteGroup={setConfirmDeleteGroup}
+        grpName={grpName}
+        setGrpName={setGrpName}
+        grpParentId={grpParentId}
+        setGrpParentId={setGrpParentId}
+        grpUser={grpUser}
+        setGrpUser={setGrpUser}
+        grpKeyId={grpKeyId}
+        setGrpKeyId={setGrpKeyId}
+        grpJumpId={grpJumpId}
+        setGrpJumpId={setGrpJumpId}
+        grpThemeId={grpThemeId}
+        setGrpThemeId={setGrpThemeId}
+        parentGroupCandidates={parentGroupCandidates}
+        snapKeys={snapKeys}
+        activeHosts={activeHosts}
+        customThemes={customThemes}
+        selectedGroupId={selectedGroupId}
+        setSelectedGroupId={setSelectedGroupId}
+        vaultError={vaultError}
+        setVaultError={setVaultError}
+        handleSaveGroup={handleSaveGroup}
+        deleteGroup={deleteGroup}
+        batchConfirmDelete={batchConfirmDelete}
+        setBatchConfirmDelete={setBatchConfirmDelete}
+        selectedHosts={selectedHosts}
+        batchDeleteHosts={batchDeleteHosts}
+        setSelectedHostIds={setSelectedHostIds}
       />
     </div>
   );

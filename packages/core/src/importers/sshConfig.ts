@@ -23,10 +23,15 @@ export interface ImportedHostDraft {
   proxyJump?: string;
   agentForwarding?: boolean;
   keepAliveSec?: number;
+  envVars?: Record<string, string>;
   localForwards: ImportedForwardRule[];
   remoteForwards?: ImportedForwardRule[];
   dynamicForwards?: ImportedDynamicForward[];
 }
+
+const SSH_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const SSH_ENV_CTRL_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+const MAX_IMPORTED_ENV_VARS = 128;
 
 export interface QuickConnectTarget {
   protocol: "ssh" | "local";
@@ -255,6 +260,7 @@ export function parseOpenSshConfig(configText: string): ImportedHostDraft[] {
     proxyJumpExplicitNone?: boolean;
     agentForwarding?: boolean;
     keepAliveSec?: number;
+    envVars: Record<string, string>;
     localForwards: ImportedForwardRule[];
     remoteForwards: ImportedForwardRule[];
     dynamicForwards: ImportedDynamicForward[];
@@ -264,6 +270,7 @@ export function parseOpenSshConfig(configText: string): ImportedHostDraft[] {
     aliases,
     isMatch,
     seenKeys: new Set(),
+    envVars: {},
     localForwards: [],
     remoteForwards: [],
     dynamicForwards: [],
@@ -327,6 +334,21 @@ export function parseOpenSshConfig(configText: string): ImportedHostDraft[] {
       if (parts.length >= 1) {
         const bind = parseForwardBind(parts[0]);
         if (bind) current.dynamicForwards.push(bind);
+      }
+      continue;
+    }
+
+    if (key === "setenv") {
+      const parts = splitShellTokens(rawVal);
+      for (const tok of parts) {
+        const eqIdx = tok.indexOf("=");
+        if (eqIdx <= 0) continue;
+        const envKey = tok.slice(0, eqIdx);
+        const envVal = tok.slice(eqIdx + 1);
+        if (!SSH_ENV_KEY_RE.test(envKey) || envVal.length > 4096 || SSH_ENV_CTRL_RE.test(envVal)) continue;
+        if (!(envKey in current.envVars) && Object.keys(current.envVars).length < MAX_IMPORTED_ENV_VARS) {
+          current.envVars[envKey] = envVal;
+        }
       }
       continue;
     }
@@ -410,6 +432,7 @@ export function parseOpenSshConfig(configText: string): ImportedHostDraft[] {
     let proxyJumpSeen = false;
     let agentForwarding: boolean | undefined;
     let keepAliveSec: number | undefined;
+    const envVars: Record<string, string> = {};
     const localForwards: ImportedForwardRule[] = [];
     const remoteForwards: ImportedForwardRule[] = [];
     const dynamicForwards: ImportedDynamicForward[] = [];
@@ -440,6 +463,11 @@ export function parseOpenSshConfig(configText: string): ImportedHostDraft[] {
       if (keepAliveSec === undefined && s.keepAliveSec !== undefined) {
         keepAliveSec = s.keepAliveSec;
       }
+      for (const [k, v] of Object.entries(s.envVars)) {
+        if (!(k in envVars) && Object.keys(envVars).length < MAX_IMPORTED_ENV_VARS) {
+          envVars[k] = v;
+        }
+      }
       if (s.localForwards.length > 0) localForwards.push(...s.localForwards);
       if (s.remoteForwards.length > 0) remoteForwards.push(...s.remoteForwards);
       if (s.dynamicForwards.length > 0) dynamicForwards.push(...s.dynamicForwards);
@@ -456,6 +484,7 @@ export function parseOpenSshConfig(configText: string): ImportedHostDraft[] {
     };
     if (agentForwarding !== undefined) draft.agentForwarding = agentForwarding;
     if (keepAliveSec !== undefined) draft.keepAliveSec = keepAliveSec;
+    if (Object.keys(envVars).length > 0) draft.envVars = envVars;
     if (remoteForwards.length > 0) draft.remoteForwards = remoteForwards;
     if (dynamicForwards.length > 0) draft.dynamicForwards = dynamicForwards;
     drafts.push(draft);
@@ -702,6 +731,7 @@ export function buildImportedEntities(
       legacyKex: false,
       agentForwarding: draft.agentForwarding ?? false,
       keepAliveSec: draft.keepAliveSec ?? 15,
+      envVars: draft.envVars && Object.keys(draft.envVars).length > 0 ? { ...draft.envVars } : undefined,
       updatedAt: now,
       hlc: `${now}:0:local`,
     });
@@ -837,6 +867,14 @@ export function exportHostsToOpenSshConfig(
     if (h.agentForwarding) lines.push("  ForwardAgent yes");
     if (Number.isInteger(h.keepAliveSec) && h.keepAliveSec > 0 && h.keepAliveSec !== 15) {
       lines.push(`  ServerAliveInterval ${h.keepAliveSec}`);
+    }
+    for (const [envKey, envVal] of Object.entries(eff.envVars ?? {})) {
+      if (!SSH_ENV_KEY_RE.test(envKey) || envVal.length > 4096 || SSH_ENV_CTRL_RE.test(envVal)) continue;
+      if (/[\s"'\\]/.test(envVal)) {
+        lines.push(`  SetEnv ${envKey}="${envVal.replace(/["\\]/g, "\\$&")}"`);
+      } else {
+        lines.push(`  SetEnv ${envKey}=${envVal}`);
+      }
     }
 
     for (const tun of tunnelsByHost.get(h.id) ?? []) {

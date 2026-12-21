@@ -56,6 +56,8 @@ pub struct LocalFsEntry {
     pub path: String,
     pub is_directory: bool,
     pub is_symlink: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symlink_target: Option<String>,
     pub size: u64,
     pub mode: u32,
     pub mode_octal: String,
@@ -233,6 +235,13 @@ fn list_local_fs_sync(path: Option<String>) -> Result<LocalFsListResult, String>
             Err(_) => continue,
         };
         let is_symlink = sym_meta.file_type().is_symlink();
+        let symlink_target = if is_symlink {
+            std::fs::read_link(&full_path)
+                .ok()
+                .map(|t| strip_windows_verbatim_prefix(&t))
+        } else {
+            None
+        };
         let meta = if is_symlink {
             std::fs::metadata(&full_path).unwrap_or(sym_meta)
         } else {
@@ -264,6 +273,7 @@ fn list_local_fs_sync(path: Option<String>) -> Result<LocalFsListResult, String>
             path: strip_windows_verbatim_prefix(&full_path),
             is_directory,
             is_symlink,
+            symlink_target,
             size,
             mode,
             mode_octal,
@@ -1083,6 +1093,7 @@ mod tests {
                 ]
             );
             assert!(listed.entries.iter().find(|e| e.name == "linkDir").unwrap().is_symlink);
+            assert!(listed.entries.iter().find(|e| e.name == "linkDir").unwrap().symlink_target.is_some());
         } else {
             assert_eq!(
                 names,
@@ -1166,5 +1177,31 @@ mod tests {
         write_bytes_atomic(&long_target, b"long-ok").unwrap();
         assert_eq!(std::fs::read(&long_target).unwrap(), b"long-ok");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_fs_entry_serializes_symlink_target_conditionally() {
+        let link = super::LocalFsEntry {
+            name: "current".to_string(),
+            path: "/srv/current".to_string(),
+            is_directory: true,
+            is_symlink: true,
+            symlink_target: Some("/srv/releases/v2".to_string()),
+            size: 0,
+            mode: 0o120777,
+            mode_octal: "0777".to_string(),
+            uid: 0,
+            gid: 0,
+            mtime_ms: 0,
+        };
+        let link_json = serde_json::to_string(&link).unwrap();
+        assert!(link_json.contains("\"symlinkTarget\":\"/srv/releases/v2\""));
+
+        let regular = super::LocalFsEntry {
+            symlink_target: None,
+            ..link
+        };
+        let regular_json = serde_json::to_string(&regular).unwrap();
+        assert!(!regular_json.contains("symlinkTarget"));
     }
 }

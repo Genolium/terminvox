@@ -134,9 +134,9 @@ const TOKEN_SCANNER_RE = new RegExp(
     `(?<httpMethod>\\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)(?=\\s+\\/))`,
     `(?<httpStatusPrefix>(?:HTTP\\/[12](?:\\.\\d)?"?\\s+|status[=:]\\s*|code[=:]\\s*))(?<httpStatus>[2345]\\d{2})(?=\\b)`,
     // 7. Status / severity keywords (use explicit bracket groups instead of lookbehind for maximum WebView compatibility)
-    `(?<kwErr>\\b(?:ERROR|ERR|FATAL|CRITICAL|CRIT|FAIL|FAILED|FAILURE|PANIC|DENIED|REFUSED|UNAUTHORIZED|FORBIDDEN|EXCEPTION|TRACEBACK|KILLED|DEAD|OOM|DOWN|CrashLoopBackOff|ImagePullBackOff|ErrImagePull|OOMKilled|Evicted|CreateContainerConfigError)\\b|\\[(?:error|crit|emerg|alert)\\])`,
-    `(?<kwWarn>\\b(?:WARN|WARNING|DEPRECATED|TIMEOUT|RETRY|RETRYING|ALERT|PENDING|STALE|ContainerCreating|PodInitializing|Terminating)\\b|\\[(?:warn|warning)\\])`,
-    `(?<kwOk>\\b(?:OK|SUCCESS|SUCCEEDED|ACTIVE|RUNNING|HEALTHY|CONNECTED|READY|PASSED|ONLINE|LISTEN|LISTENING|ESTABLISHED|ENABLED|UP|DONE|COMPLETED|TRUE|true|active|running|healthy|completed)\\b)`,
+    `(?<kwErr>\\b(?:ERROR|ERR|FATAL|CRITICAL|CRIT|FAIL|FAILED|FAILURE|PANIC|DENIED|REFUSED|UNAUTHORIZED|FORBIDDEN|EXCEPTION|TRACEBACK|KILLED|DEAD|OOM|DOWN|UNHEALTHY|DEGRADED|BACKOFF|SEGFAULT|EXITED|ABORTED|CrashLoopBackOff|ImagePullBackOff|ErrImagePull|OOMKilled|Evicted|CreateContainerConfigError)\\b|\\[(?:error|crit|emerg|alert)\\])`,
+    `(?<kwWarn>\\b(?:WARN|WARNING|DEPRECATED|TIMEOUT|RETRY|RETRYING|ALERT|PENDING|STALE|STARTING|STOPPING|RELOADING|RESTARTING|SCALING|DRIFTED|ContainerCreating|PodInitializing|Terminating)\\b|\\[(?:warn|warning)\\])`,
+    `(?<kwOk>\\b(?:OK|SUCCESS|SUCCEEDED|ACTIVE|RUNNING|HEALTHY|CONNECTED|READY|PASSED|ONLINE|LISTEN|LISTENING|ESTABLISHED|ENABLED|UP|DONE|COMPLETED|SYNCED|APPLIED|VERIFIED|TRUE|true|active|running|healthy|completed)\\b)`,
     `(?<kwInfo>\\b(?:INFO|NOTICE|DEBUG|TRACE|FALSE|NULL|NONE|DISABLED|INACTIVE|false|null|disabled|inactive)\\b|\\[(?:info|notice|debug)\\])`,
     // 8. Login/meta labels
     `(?<metaLabel>^(?:Last login:|lastlog:|Welcome to)|\\bfrom\\b(?=\\s+(?:\\d{1,3}\\.){3}\\d{1,3}|\\s+[A-Za-z0-9.-]+$))`,
@@ -497,6 +497,15 @@ export function highlightTerminalLine(
 
   const lsCols = tryHighlightMultiColumnLs(line, rst);
   if (lsCols !== null) return lsCols;
+
+  // 6b. Docker Compose / multi-service prefixed log lines (`api-1  | 2026-... ERROR ...`)
+  if (line.includes(" | ")) {
+    const composeMatch = /^([a-zA-Z0-9][a-zA-Z0-9._-]{0,48})(\s+\|\s)(.*)$/.exec(line);
+    if (composeMatch) {
+      const [, svc, pipeSep, body] = composeMatch;
+      return paint("1;36", svc, rst) + paint("90", pipeSep, rst) + highlightGeneralTokens(body, rst);
+    }
+  }
 
   // 7. Structured YAML / key: value output lines (e.g. kubectl describe, docker inspect, YAML configs)
   if (line.includes(":")) {

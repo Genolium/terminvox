@@ -1,14 +1,31 @@
 #!/usr/bin/env node
 import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
 import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath } from "node:url";
 import { parseOpenSshConfig, parseQuickConnect, TERMINVOX_THEMES, type PortForwardRule } from "@terminvox/core";
 import { WsBridgeTransport, normalizeGatewayUrl, type SshConnectRequest } from "@terminvox/transport";
 
-const CLI_VERSION = "2.9.0";
+function readCliVersion(): string {
+  const baseDir = path.dirname(fileURLToPath(import.meta.url));
+  for (const rel of ["../../../package.json", "../../package.json"]) {
+    try {
+      const parsed = JSON.parse(fsSync.readFileSync(path.resolve(baseDir, rel), "utf8")) as { version?: unknown };
+      if (typeof parsed.version === "string" && parsed.version.trim().length > 0) {
+        return parsed.version.trim();
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return "2.9.0";
+}
+
+const CLI_VERSION = readCliVersion();
 const MAX_PASSWORD_STDIN_BYTES = 4096;
 const MAX_SFTP_STREAM_BYTES = 512 * 1024 * 1024;
 

@@ -1563,4 +1563,51 @@ Host * !bastion
     const third = buildStarterSnippets(["docker", "linux"], "vault_1", [...first, ...second], 3000);
     expect(third.length).toBe(0);
   });
+
+  it("Sprint 12: round-trips OpenSSH SetEnv safely and highlights Compose logs & v2.1 statuses without altering text", () => {
+    const cfg = `
+Host web-1
+  HostName 198.51.100.40
+  User deploy
+  SetEnv APP_ENV=prod GREETING="hello world"
+  SetEnv INJECT="bad\x07value"
+
+Host *
+  SetEnv LC_ALL=C.UTF-8 BAD-KEY=1
+  SetEnv APP_ENV=shared
+`;
+    const drafts = parseOpenSshConfig(cfg);
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0].envVars).toEqual({
+      LC_ALL: "C.UTF-8",
+      APP_ENV: "prod",
+      GREETING: "hello world",
+    });
+
+    const { hosts } = buildImportedEntities(drafts, "vault_1");
+    expect(hosts[0].envVars).toEqual(drafts[0].envVars);
+
+    const exported = exportHostsToOpenSshConfig(hosts);
+    expect(exported).toContain("SetEnv LC_ALL=C.UTF-8");
+    expect(exported).toContain("SetEnv APP_ENV=prod");
+    expect(exported).toContain('SetEnv GREETING="hello world"');
+    expect(exported).not.toContain("BAD-KEY");
+    expect(exported).not.toContain("INJECT");
+
+    const reimported = parseOpenSshConfig(exported);
+    expect(reimported[0].envVars).toEqual({
+      LC_ALL: "C.UTF-8",
+      APP_ENV: "prod",
+      GREETING: "hello world",
+    });
+
+    const composeLine = "api-1  | 2026-12-21T01:00:00Z ERROR UNHEALTHY DEGRADED RELOADING SYNCED";
+    const highlighted = highlightTerminalLine(composeLine);
+    expect(highlighted).toContain("\x1b[1;36mapi-1\x1b[");
+    expect(highlighted).toContain("\x1b[1;91mUNHEALTHY\x1b[");
+    expect(highlighted).toContain("\x1b[1;91mDEGRADED\x1b[");
+    expect(highlighted).toContain("\x1b[1;93mRELOADING\x1b[");
+    expect(highlighted).toContain("\x1b[1;92mSYNCED\x1b[");
+    expect(highlighted.replace(/\x1b\[[0-9;]*m/g, "")).toBe(composeLine);
+  });
 });
