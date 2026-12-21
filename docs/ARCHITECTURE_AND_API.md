@@ -1,4 +1,4 @@
-# Архитектура и API Terminvox (`v2.9.0`)
+# Архитектура и API Terminvox (`v2.10.0`)
 
 ## 1. Общая гексагональная архитектура
 
@@ -55,7 +55,7 @@ Booting ──(найден vault.enc.json)────────────�
 ### Авторизация и аудит
 | Метод | Путь | Описание |
 |---|---|---|
-| `GET` / `HEAD` | `/api/health` | Статус шлюза, версия `2.9.0`, платформа, флаг `hostLocalDisabled`, флаг `authRequired`, заголовок `X-Request-Id`, `Cache-Control: no-store` |
+| `GET` / `HEAD` | `/api/health` | Статус шлюза, версия `2.10.0`, платформа, флаг `hostLocalDisabled`, флаг `authRequired`, заголовок `X-Request-Id`, `Cache-Control: no-store` |
 | `GET` | `/api/metrics` | Метрики рантайма (`uptimeSec`, `scopeSessions`, `activeTunnels`, `wsClients`, `memoryRssMb`, `nodeVersion`), защищён Bearer-аутентификацией при `TERMINVOX_REQUIRE_AUTH=1` |
 | `POST` | `/api/auth/register` | Регистрация (`email`, `password`, `displayName`, `deviceName`) с защитой от дублирующих гонок и rate limit |
 | `POST` | `/api/auth/login` | Вход (`email`, `password` <= 512 символов) + rate limit 10 попыток/мин (`TERMINVOX_TRUST_PROXY=1` учитывает `X-Forwarded-For`) |
@@ -98,7 +98,7 @@ Booting ──(найден vault.enc.json)────────────�
 
 Серверные события: `data`, `exit`, `error`, `transfer`, `pong`, `sync-update`, `multiplayer-meta`, `multiplayer-data`, `multiplayer-error`.
 
-Дополнительно в `v2.7.0`–`v2.9.0`:
+Дополнительно в `v2.7.0`–`v2.10.0`:
 - `netSecurity.ts` выполняет канонический разбор IPv6/IPv4 (включая IPv4-mapped, NAT64, `6to4`, Teredo, `fe80::/10`, `0.0.0.0/8`, `fd00:0ec2::254`, `*.localhost`) и пиннинг проверенного DNS IP (`connectAddress`) на всех 4 SSH-эндпоинтах (`assertAllowedSshTarget`).
 - `Dockerfile` и `docker-compose.yml` по умолчанию включают `TERMINVOX_REQUIRE_AUTH=1` и привязывают порт к `127.0.0.1:47821`.
 - Квоты и лимиты: WS client cap `256`, `SyncStore` (`MAX_VAULTS_PER_SCOPE = 64`, `MAX_ROOMS_PER_SCOPE = 16`, изоляция повреждённых файлов), route rate limits (`/api/sessions/ssh` `60/min`, `/api/multiexec` `20/min`, `/api/keys/copy-id` `20/min`, `/api/multiplayer/rooms` `30/min`, `POST /api/audit` `60/min`).

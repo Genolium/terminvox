@@ -13,6 +13,7 @@ import { createCrLfNormalizer } from "../localShellManager.js";
 import { classifyIpOrHost, isLoopbackOrMetadata, isRestrictedBastionIp } from "../netSecurity.js";
 import { createGatewayServer } from "../server.js";
 import { SyncStore } from "../syncStore.js";
+import { APP_VERSION } from "../version.js";
 
 const { Server: SshServer, utils: sshUtils } = ssh2Pkg;
 
@@ -1691,7 +1692,7 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
       wsClients: number;
     };
     expect(mJson.ok).toBe(true);
-    expect(mJson.version).toBe("2.9.0");
+    expect(mJson.version).toBe(APP_VERSION);
     expect(mJson.uptimeSec).toBeGreaterThanOrEqual(0);
     expect(mJson.memoryRssMb).toBeGreaterThan(0);
 

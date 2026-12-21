@@ -22,7 +22,7 @@ function readCliVersion(): string {
       // Try next candidate
     }
   }
-  return "2.9.0";
+  return "2.10.0";
 }
 
 const CLI_VERSION = readCliVersion();

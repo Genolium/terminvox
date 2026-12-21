@@ -4,7 +4,7 @@
 
 ---
 
-## `[Unreleased]` — Post-`v2.9.0` Hardening, Modularization, Observability & Live UI Polish (Sprints 7–14)
+## `v2.10.0` — Hardened Bastion UX, Modular Architecture, Observability, SetEnv & Live Visual Polish
 
 ### Новые возможности и UX (`@terminvox/core`, `@terminvox/desktop`, `@terminvox/cli`, Rust)
 - **Starter DevOps Packs (`packages/core/src/snippets/starterPacks.ts`):** 4 встроенных пакета (14 `|sh`-экранированных шаблонов) и модальная «Библиотека шаблонов» в `SnippetsMultiExecView`, плюс кнопка **«В сниппеты»** для переноса команды MultiExec в форму сниппета с автофокусом.
@@ -12,12 +12,20 @@
 - **Хосты, терминал и SFTP:** безопасный экспорт хостов в CSV (`exportHostsToCsv`, UTF-8 BOM, без секретов), быстрый фокус поиска `/` (capture-phase, без ввода символа), переключение сплит-панелей `Alt+[` / `Alt+]`, автозапуск туннелей (`startAutoStartTunnels()`), инспекция целей симлинков (`readlink` в шлюзе и нативно в Rust `LocalFsEntry.symlink_target` + 17 `cargo test`), фильтр по типу объектов (`Все`/`Папки`/`Файлы`/`Ссылки`), сводный футер панелей SFTP, открытие по `Enter` и фикс зависимостей клавиатурного `useEffect` (`newFileTarget`, `chmodTarget`), сырой ANSI-экспорт (`.ansi`) рядом со stripped `.log`, закрытие вкладок средней кнопкой мыши и очистка `zoomedByTab`.
 - **CommandPalette (`Ctrl+K`) и Settings Metrics:** добавлены быстрые команды (`snippets`, `tunnels`, `keychain`, `export-csv`, `export-ssh-config`, `gateway-metrics`, `syntax-toggle`), `scrollIntoView({ block: "nearest" })` и auth-gated живая панель метрик шлюза в `SettingsAccountModal`.
 - **CLI `tvx`:** добавлены `tvx metrics [--json]`, `tvx sftp get`/`put` (стриминг до `512 MiB`), `tvx tunnel start <L|R|D>`, динамический `readCliVersion()`, вывод auth/bastion-режима и метрик в `tvx doctor`, `tvx probe --timeout <500..5000>` и формульно-безопасный `tvx import-ssh-config --csv`.
+- **HostEditor (`SetEnv`), Keychain, Tunnels & Multiplayer (Sprint 15):** добавлен редактор переменных окружения `SetEnv` (`formatEnvVarsText`/`parseEnvVarsText`, валидация ключей/control-chars/лимит 128, превью `SetEnv: N`), исправлена подпись `KeepAlive (сек, 0–3600)` и явная очистка `password`/`envVarsText`/`importText` при закрытии модалки; в `KeychainSecurityView` добавлены busy-локи (`generatingKey`, `importingKey`, `copyingKeyId`), счётчик/предупреждение связей при удалении `Identity` (`identityUsageMap`) и кнопка `Скачать .pub` (строго публичный ключ); в `TunnelStudioView` добавлена очистка таймера копирования, `Enter`-создание в билдере и сводный индикатор активных туннелей/соединений/трафика; в `MultiplayerRoomView` выровнены `mapThemeToXterm`, живой `cursorBlink` и сброс хайлайтера на чанках `> 32 КБ`.
 - **Исправления живого браузерного аудита:** устранена ошибка старта при `authRequired: true` (оффлайн E2EE-фолбэк `ENCRYPTED_LOCAL_VAULT_KEY`, `health()` до открытия WS), скрыт локальный шелл в Cloud Bastion (включая empty-state), удалена двойная стрелка `<select>` (`::picker-icon` + `background-image: none`), исправлено усечение `Terminvox` и верхний отступ на мобильном экране `390×844`.
 
 ### Архитектура, надёжность, наблюдаемость и эксплуатация (`@terminvox/gateway`, `@terminvox/desktop`, `scripts/`)
 - **Сериализация и hardening стора/шлюза:** `SyncStore.enqueueOp()` устраняет TOCTOU-гонки при параллельных `pushEnvelope`/`appendAudit` (без unhandled rejections); `TunnelManager` (`unref()` таймеров `-R`/`-D`, `once("close", release)`), `AuthManager` (логирование non-`ENOENT`, откат сессии при сбое сохранения); единый источник версии `services/gateway/src/version.ts`; `useTerminvoxStore` — защита от двойного `unlockVault` и затирание прежнего ключа, `refreshTunnels`/`refreshAuditLogs` при merge-входе в `loginAccount`, остановка туннелей и очистка `hostProbes` в `deleteHost`/`batchDeleteHosts`, полная очистка auth/audit/tunnels при смене origin в `setSyncServerUrl`.
 - **Декомпозиция монолитов:** `useTerminvoxStore.ts` → `store/{splitTree,sessionBuffer,vaultStorage}.ts`; `services/gateway/src/server.ts` → `{httpUtils,voxAi,hostProbe,staticServer,version}.ts` (`staticServer.ts` с проверкой `realpath` для fallback `index.html`, RFC `If-None-Match` `304` без `Content-Length`, `Vary: Accept-Encoding` до веток `304`/`HEAD`/gzip); `DualPaneSftpView.tsx` → `sftp/{sftpUtils,SftpActionModals}.tsx`; `SettingsAccountModal.tsx` → `settings/{SettingsThemesTab,SettingsAiTab}.tsx`; `HostsVaultView.tsx` → `hosts/{HostGroupModals,HostGroupSidebar}.tsx`; `TerminalWorkspace.tsx` → `terminal/TerminalTabBar.tsx`.
 - **Наблюдаемость и smoke-тест:** `GET /api/metrics` (auth-gated), `X-Request-Id` валидация/эхо, `TERMINVOX_LOG_JSON=1`, Nginx `location = /api/sftp/upload-stream` (`512m` + `proxy_request_buffering off`), скрипт `npm run smoke:prod` (`scripts/smoke-prod.mjs`) и двухфазный `npm run test:e2e` (локальный + hardened Bastion).
+
+### Верификация `v2.10.0`
+- `typecheck`: `0` ошибок (все 5 workspaces).
+- Автотесты: `@terminvox/core` (`25/25`), `@terminvox/transport` (`11/11`), `@terminvox/gateway` (`29/29`), `@terminvox/desktop` (`47/47`, 7 файлов), `@terminvox/cli` (`10/10`) — итого **122/122**.
+- Rust: `cargo clippy --all-targets -- -D warnings` (`0` замечаний) и `cargo test` (**17/17**).
+- `npm run build`, `npm run unslop` (`0` находок в `44` файлах), `npm audit --omit=dev --audit-level=high` (`0 vulnerabilities`).
+- Двухфазный `npm run test:e2e` (локальный + hardened Bastion `authRequired=true, hostLocalDisabled=true`): **0 ошибок консоли/страницы/HTTP**.
 
 ---
 

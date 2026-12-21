@@ -1,4 +1,4 @@
-# Аудит надёжности и безопасности Terminvox (`v2.9.0`)
+# Аудит надёжности и безопасности Terminvox (`v2.10.0`)
 
 Документ фиксирует результаты помодульных аудитов (`v2.3.0` → `v2.4.0` → `v2.5.0` → `v2.6.0`) всех 6 компонентов (`@terminvox/core`, `@terminvox/transport`, `@terminvox/gateway`, `@terminvox/cli`, `@terminvox/desktop`, `src-tauri`) на гонки состояний, утечки ресурсов, необработанные исключения, проблемы с кодировками/часовыми поясами, производительность и уязвимости OWASP Top 10.
 
@@ -197,7 +197,7 @@
 
 ---
 
-## 10. Усиления после `v2.9.0` (Sprints 7–14)
+## 10. Усиления шестого этапа и верификация (`v2.10.0`)
 
 - **Auth-Required / Offline E2EE Fallback (`wsTransport.ts`, `useTerminvoxStore.ts`):** при `TERMINVOX_REQUIRE_AUTH=1` клиент проверяет `health()` до открытия WebSocket и защищённых REST-вызовов, а локально зашифрованный сейф сохраняется/разблокируется через `ENCRYPTED_LOCAL_VAULT_KEY` без отправки паролей и без ошибок `401` при старте.
 - **Экспорт хостов CSV без секретов (`textHelpers.ts`, `HostsVaultView.tsx`):** функция `exportHostsToCsv()` формирует UTF-8 BOM CSV с нейтрализацией CSV formula injection (`=`, `+`, `-`, `@`, пробелы/переводы строк) и полностью исключает пароли, passphrase и приватные ключи.
@@ -215,3 +215,10 @@
   - `unlockVault` защищён от параллельного double-submit (`unlockInFlight`) и затирает предыдущий `masterKey` через `zeroizeBytes()`; `deleteHost`/`batchDeleteHosts` останавливают активные туннели удалённых хостов и очищают `hostProbes`; `setSyncServerUrl` при смене origin сбрасывает `authUser`, `authDevices`, `auditLogs`, `activeTunnels` и `autoStartDoneKey`.
   - Импорт/экспорт `SetEnv` в `sshConfig.ts` проверяет ключи по `SSH_ENV_KEY_RE`, отвергает управляющие символы, ограничивает число переменных (`<= 128`) и безопасно квотирует значения при экспорте.
   - `tvx import-ssh-config --csv` нейтрализует формулы (`=`, `+`, `-`, `@`, `\t`, `\r`) с помощью `csvEscapeCell()`.
+- **Усиление форм, ключей и Multiplayer (`HostEditorModal.tsx`, `KeychainSecurityView.tsx`, `textHelpers.ts`, `MultiplayerRoomView.tsx`):**
+  - `parseEnvVarsText()` валидирует имена ключей (`ENV_KEY_RE`), запрещает управляющие символы, ограничивает длину значений (`<= 2048`) и количество переменных (`<= 128`); `HostEditorModal` явно очищает `password`/`envVarsText`/`importText` при закрытии окна.
+  - `KeychainSecurityView` блокирует повторные отправки (`generatingKey`, `importingKey`, `copyingKeyId`), предупреждает о зависимостях при удалении `Identity` и ограничивает выгрузку `Скачать .pub` строго публичными ключами (`ssh-`/`ecdsa-`/`sk-`).
+- **Верификация `v2.10.0`:**
+  - `typecheck`: `0` ошибок (все 5 workspaces); `npm audit --omit=dev --audit-level=high`: `0 vulnerabilities`; `npm run unslop`: `0` находок в `44` файлах.
+  - Тесты: `@terminvox/core` (`25/25`), `@terminvox/transport` (`11/11`), `@terminvox/gateway` (`29/29`), `@terminvox/desktop` (`47/47`), `@terminvox/cli` (`10/10`) — итого **122/122**; Rust `cargo clippy --all-targets -- -D warnings` (`0` замечаний) и `cargo test` (**17/17**).
+  - Двухфазный `npm run test:e2e` (локальный + hardened Bastion): пройден с `0` ошибок консоли/страницы/HTTP.
