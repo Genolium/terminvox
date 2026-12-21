@@ -29,11 +29,11 @@ Terminvox объединяет быстрый нативный терминал,
 
 ## Ключевые возможности
 
-- **Инвентарь хостов с наследованием:** группировка серверов, закладки (`Pinned` / избранное и недавние), живой TCP-пробник (`POST /api/hosts/probe`), переключение режимов Grid/List, контуры окружений (`PROD`, `Staging`, `Dev`), каскадное наследование логина, ключа, Bastion/Jump-хоста и темы, импорт из `~/.ssh/config` и PuTTY `.reg`.
-- **Терминал нового поколения:** вкладки с сохранением буфера и `cwd`, горизонтальные и вертикальные сплиты с PointerCapture/клавиатурным ресайзом, **потоковый 16-цветный синтаксис-хайлайтер** (Kubernetes, YAML, HTTP, `ls -la`, логи, JSON, diff), copy-on-select, right-click paste, поиск со счётчиком совпадений и `Aa` / RegExp, запись `.cast`, **VoxPulse** (живая дельта + автообновление 5s), **VoxAI** (Ollama, Gemini, OpenAI, «Объяснить ошибку» и оценка риска команды), **Multiplayer** и шпаргалка горячих клавиш (`?` / `Ctrl+/`).
-- **Двухпанельный SFTP (`VoxTransfer`):** передача `Local ↔ Remote` и `Remote ↔ Remote`, мультивыделение, кросс-панельный Drag-and-Drop (`<= 15 МБ`), кликабельные breadcrumbs, сортировка/фильтр, быстрый предпросмотр изображений/файлов, ленивый редактор кода `CodeMirror 6` (`Ctrl/Cmd+S` и индикатор несохранённых изменений), визуальный `chmod` (`r/w/x`) и сохранение через `sudo -n tee`.
-- **VoxTunnel и Keychain:** фоновые SSH-туннели `-L`, `-R` и динамический `-D` (`SOCKS5`) с форматированием трафика и live-поллингом, генератор и импорт ключей (`Ed25519`, `ECDSA`, `RSA`), профили `Identities`, `ssh-copy-id` и защита `TOFU / MitM`.
-- **Сниппеты, MultiExec и CLI (`tvx`):** параметризованные шаблоны `{{var=default}}` и контекст `{{host.*}}`, группировка по папкам и тегам, отчёты `.md`/`.json`, экспорт/импорт зашифрованного сейфа `.tvx.json` и CLI `tvx` (`probe`, `tunnels`, `tunnel stop`, `themes`, `ai`, `doctor`, `--json`).
+- **Инвентарь хостов с наследованием:** вложенные группы серверов (`parentId`), живое предпросмотр итоговой конфигурации (Effective Config), импорт из `~/.ssh/config`, PuTTY `.reg` и облаков (Tailscale, Hetzner Cloud, DigitalOcean, AWS EC2), закладки (`Pinned`), сводка доступности TCP-пробника (`POST /api/hosts/probe`), атомарные массовые операции, копирование `ssh -J` команд, режимы Grid/List, контуры окружений (`PROD`, `Staging`, `Dev`).
+- **Терминал нового поколения:** вкладки с сохранением буфера и `cwd`, горизонтальные и вертикальные сплиты с неразрушающим CSS-зумом и PointerCapture/клавиатурным ресайзом, **потоковый 16-цветный синтаксис-хайлайтер v2** (Kubernetes, YAML, HTTP, локализованный `ls -la`, логи, JSON, diff, защита `atLineStart`), физические горячие клавиши `e.code` (работают на русской раскладке), встроенный пикер сниппетов (`Ctrl+Shift+S`), запись и **плеер воспроизведения Asciicast v2 (`.cast`)**, Smart Auto-Reconnect, панель безопасности мультиввода (`Broadcast Safety Bar`), **VoxPulse**, **VoxAI** и **Multiplayer** (`multiplayer-leave`).
+- **Двухпанельный SFTP (`VoxTransfer`):** потоковая передача `Local ↔ Remote` до `512 МБ` (`/api/sftp/download-stream`, `/api/sftp/upload-stream`) и `Remote ↔ Remote`, кросс-панельный Drag-and-Drop в обе стороны, закладки путей, синхронизация «В терминал», кликабельные breadcrumbs, сортировка/фильтр, предпросмотр изображений/`.svg`, ленивый редактор кода `CodeMirror 6` (определение бинарных файлов, переключение и сохранение CRLF/LF, `Ctrl/Cmd+S`), визуальный `chmod` (`r/w/x`) и `sudo -n tee`.
+- **VoxTunnel и Keychain:** фоновые SSH-туннели `-L`, `-R` и `-D` (`SOCKS5`) с явным lifecycle (`start`/`stop`/`restart`), проверкой конфликтов портов, `bindAddress`/`autoStart`, копированием `ssh -L/-R/-D` и локального URL; генератор/импорт ключей с pure-JS SHA-256 fingerprint (`@noble/hashes/sha256`), определением алгоритма по `openssh-key-v1`, сертификатами/passphrase, инспектором «Используется в», поиском по `Known Hosts` и `TOFU / MitM`.
+- **Сниппеты, MultiExec и CLI (`tvx`):** шаблоны `{{var=default|sh|ps|json|url}}` и контекст `{{host.*}}`, per-host подстановка в MultiExec, подтверждение для PROD/разрушительных команд, вывод `stdout` + `stderr` и единый **Diff-просмотр ответов** относительно базового хоста, безопасный экспорт `.md`/`.json`, экспорт/импорт E2EE-сейфа `.tvx.json` с предпросмотром изменений и CLI `tvx` (`exec`, `ssh-copy-id`, `sftp`, `probe`, `tunnels`, `tunnel stop`, `revoke`, `themes`, `ai`, `doctor`, `--json`).
 
 ## Интерфейс (Десктоп)
 
@@ -141,5 +141,6 @@ npm run test
 npm run build
 npm run test:e2e
 npm run unslop
+cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 ```

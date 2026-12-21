@@ -8,7 +8,7 @@ import { StringDecoder } from "node:string_decoder";
 import { parseOpenSshConfig, parseQuickConnect, TERMINVOX_THEMES } from "@terminvox/core";
 import { WsBridgeTransport, normalizeGatewayUrl, type SshConnectRequest } from "@terminvox/transport";
 
-const CLI_VERSION = "2.8.1";
+const CLI_VERSION = "2.9.0";
 const MAX_PASSWORD_STDIN_BYTES = 4096;
 
 const rawArgs = process.argv.slice(2);

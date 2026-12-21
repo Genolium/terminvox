@@ -1,4 +1,4 @@
-# Архитектура и API Terminvox (`v2.6.0`)
+# Архитектура и API Terminvox (`v2.9.0`)
 
 ## 1. Общая гексагональная архитектура
 
@@ -55,7 +55,7 @@ Booting ──(найден vault.enc.json)────────────�
 ### Авторизация и аудит
 | Метод | Путь | Описание |
 |---|---|---|
-| `GET` / `HEAD` | `/api/health` | Статус шлюза, версия `2.6.0`, платформа, флаг `hostLocalDisabled`, флаг `authRequired`, `Cache-Control: no-store` |
+| `GET` / `HEAD` | `/api/health` | Статус шлюза, версия `2.9.0`, платформа, флаг `hostLocalDisabled`, флаг `authRequired`, `Cache-Control: no-store` |
 | `POST` | `/api/auth/register` | Регистрация (`email`, `password`, `displayName`, `deviceName`) с защитой от дублирующих гонок и rate limit |
 | `POST` | `/api/auth/login` | Вход (`email`, `password` <= 512 символов) + rate limit 10 попыток/мин (`TERMINVOX_TRUST_PROXY=1` учитывает `X-Forwarded-For`) |
 | `GET` | `/api/auth/me` | Текущий профиль и список активных устройств (`DeviceSessionInfo` с `id`, `Bearer`) |
@@ -79,6 +79,7 @@ Booting ──(найден vault.enc.json)────────────�
 | `POST` | `/api/sessions/local` | Запуск локальной консоли (отключается при `TERMINVOX_DISABLE_HOST_LOCAL=1`) |
 | `DELETE` | `/api/sessions/:id` | Закрытие сессии (проверяет владение `sessionOwners`) |
 | `POST` | `/api/sftp/list`, `read`, `write`, `mkdir`, `delete`, `rename`, `chmod`, `remote-to-remote` | Полный набор операций SFTP (`read` поддерживает `encoding: "utf8" \| "base64"`, валидация путей, `write` принимает JSON до `24 MiB` для файлов до `15 МБ`, защита от симлинков; на Desktop локальная панель работает через нативный Rust IPC `list_local_fs` / `read_local_file_base64` / `write_local_file_base64`) |
+| `GET` / `POST` | `/api/sftp/download-stream`, `/api/sftp/upload-stream` | Потоковая передача файлов до `512 MiB` (`Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `pipeline`, контроль квот/ошибок и очистка при обрыве соединения) |
 | `GET` / `POST` / `DELETE` | `/api/tunnels`, `/api/tunnels/start`, `/api/tunnels/:id` | Проброс портов `-L`, `-R` и RFC 1928 `-D SOCKS5` с изоляцией владельцев (`tunnelOwners`) |
 | `POST` | `/api/keys/generate`, `/api/keys/copy-id` | Генерация `Ed25519`/`RSA`/`ECDSA` (валидация алгоритма) и безопасный `ssh-copy-id` |
 | `POST` | `/api/multiexec` | Параллельный запуск команды на группе серверов |
@@ -91,13 +92,15 @@ Booting ──(найден vault.enc.json)────────────�
 - `{"type":"auth","token":"tvx_..."}` — авторизация сокета (без передачи токена в URL; сервер отвечает `{"type":"auth-ok"}` или закрывает сокет при отзыве сессии).
 - `{"type":"stdin","sessionId":"...","data":"..."}` — ввод в терминал (проверяет `sessionOwners`).
 - `{"type":"resize","sessionId":"...","cols":120,"rows":34}` — изменение PTY (`1..500 × 1..200`).
-- `{"type":"multiplayer-join","roomId":"vox_..."}` / `{"type":"multiplayer-stdin","roomId":"vox_...","data":"..."}` (ввод принимается только от подписанного участника при `mode: "read-write"`).
+- `{"type":"multiplayer-join","roomId":"vox_..."}` / `{"type":"multiplayer-leave","roomId":"vox_..."}` / `{"type":"multiplayer-stdin","roomId":"vox_...","data":"..."}` (ввод принимается только от подписанного участника при `mode: "read-write"`).
+- `{"type":"ping"}` — heartbeat keep-alive (сервер отвечает `{"type":"pong"}`, клиент держит watchdog 25s/55s).
 
-Серверные события: `data`, `exit`, `error`, `transfer`, `sync-update`, `multiplayer-meta`, `multiplayer-data`, `multiplayer-error`.
+Серверные события: `data`, `exit`, `error`, `transfer`, `pong`, `sync-update`, `multiplayer-meta`, `multiplayer-data`, `multiplayer-error`.
 
-Дополнительно в `v2.7.0`–`v2.8.0`:
+Дополнительно в `v2.7.0`–`v2.9.0`:
+- `netSecurity.ts` выполняет канонический разбор IPv6/IPv4 (включая IPv4-mapped, NAT64, `6to4`, Teredo, `fe80::/10`, `0.0.0.0/8`, `fd00:0ec2::254`, `*.localhost`) и пиннинг проверенного DNS IP (`connectAddress`) на всех 4 SSH-эндпоинтах (`assertAllowedSshTarget`).
+- `Dockerfile` и `docker-compose.yml` по умолчанию включают `TERMINVOX_REQUIRE_AUTH=1` и привязывают порт к `127.0.0.1:47821`.
+- Квоты и лимиты: WS client cap `256`, `SyncStore` (`MAX_VAULTS_PER_SCOPE = 64`, `MAX_ROOMS_PER_SCOPE = 16`, изоляция повреждённых файлов), route rate limits (`/api/sessions/ssh` `60/min`, `/api/multiexec` `20/min`, `/api/keys/copy-id` `20/min`, `/api/multiplayer/rooms` `30/min`, `POST /api/audit` `60/min`).
 - `broadcastEvent()` маршрутизирует события за `O(1)` через индекс `clientsByScope`.
-- Отдача статических файлов объединена в один `stat` с асинхронным сжатием `gzip`, сохранением заголовка `Vary: Origin, Accept-Encoding` и пропуском тела для `HEAD`.
-- Логи синхронизации в `syncStore.ts` хранятся в компактном JSON (`MAX_SYNC_LOGS_PER_VAULT = 20`); `DELETE /api/sessions/:id` сразу удаляет комнаты мультиплеера и уведомляет подписчиков.
-- Сервер ограничивает `POST /api/audit` (`60/min`) и фиксирует чувствительные операции (`sftp.delete`, `tunnel.start`, `key.copy_id`, `multiexec.run`).
+- Отдача статических файлов объединена в один `stat` с асинхронным сжатием `gzip`, сохранением заголовка `Vary: Origin, Accept-Encoding`, слабым `ETag` (`304`), `realpath`-проверкой симлинков и пропуском тела для `HEAD`.
 - `SshJumpHostConfig` поддерживает рекурсивные JumpHost-цепочки до 3 переходов с проверкой отпечатков `knownHosts` на каждом уровне.

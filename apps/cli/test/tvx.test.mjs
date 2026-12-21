@@ -67,7 +67,7 @@ test("tvx health, doctor, probe, tunnel stop, ai, and audit strip ANSI/guard dat
   const server = http.createServer((req, res) => {
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/api/health") {
-      res.end(JSON.stringify({ ok: true, version: "2.8.1", platform: "linux", cwd: "/" }));
+      res.end(JSON.stringify({ ok: true, version: "2.9.0", platform: "linux", cwd: "/" }));
       return;
     }
     if (req.url === "/api/audit") {
@@ -312,7 +312,7 @@ test("Sprint 3: keygen overwrite/hide-private, probe strict/invalid/--from-ssh-c
     req.on("end", () => {
       const parsed = body ? JSON.parse(body) : {};
       if (req.url === "/api/health") {
-        res.end(JSON.stringify({ ok: true, version: "2.8.1\x9b31m", platform: "linux\x1b]0;evil\x07", cwd: "/" }));
+        res.end(JSON.stringify({ ok: true, version: "2.9.0\x9b31m", platform: "linux\x1b]0;evil\x07", cwd: "/" }));
         return;
       }
       if (req.url === "/api/tunnels") {

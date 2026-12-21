@@ -122,23 +122,37 @@ async function main() {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(targetUrl, { waitUntil: "networkidle" });
 
-  // 1. Onboarding flow -> Local encrypted vault
+  // 1. Onboarding flow -> Local encrypted vault + password strength meter
   await page.getByRole("button", { name: "Работать локально без аккаунта" }).click();
   await page.getByPlaceholder("Надёжная фраза...").fill("StrongE2eVault!2026");
+  await page.getByText("Надёжный", { exact: true }).waitFor({ state: "visible", timeout: 5000 });
   await page.getByPlaceholder("Повторите ввод...").fill("StrongE2eVault!2026");
   await page.getByRole("button", { name: "Зашифровать сейф" }).click();
   await page.getByRole("button", { name: /Начать с чистого сейфа|Импортировать и открыть Хосты/ }).click();
   await page.getByRole("heading", { name: "Хосты и инфраструктура" }).waitFor({ state: "visible", timeout: 10000 });
 
-  // 2. Lock & Unlock cycle
+  // 2. Lock & Unlock cycle (disabled submit while empty)
   await page.getByRole("button", { name: "Заблокировать сейф" }).click();
   await page.getByPlaceholder("Введите мастер-пароль...").waitFor({ state: "visible", timeout: 8000 });
+  const unlockBtn = page.getByRole("button", { name: "Разблокировать" });
+  if (!(await unlockBtn.isDisabled())) {
+    throw new Error("Expected Разблокировать button to be disabled while password is empty");
+  }
   await page.getByPlaceholder("Введите мастер-пароль...").fill("StrongE2eVault!2026");
-  await page.getByRole("button", { name: "Разблокировать" }).click();
+  await unlockBtn.click();
   await page.getByRole("heading", { name: "Хосты и инфраструктура" }).waitFor({ state: "visible", timeout: 10000 });
 
-  // 3. Hosts CRUD via OpenSSH import + Pin & Sort
+  // 3. Hosts validation, Effective Config preview, OpenSSH import, password set/clear, nested groups & batch move
   await page.getByRole("button", { name: "+ Новый хост" }).click();
+  await page.locator("#h-label").fill("e2e-manual");
+  await page.locator("#h-addr").fill("198.51.100.55");
+  await page.locator("#h-port").fill("99999");
+  await page.getByRole("button", { name: "Сохранить и подключиться" }).click();
+  await page.getByText(/Порт SSH должен быть в диапазоне 1–65535/).waitFor({ state: "visible", timeout: 5000 });
+  await page.locator("#h-port").fill("2222");
+  await page.getByText(/Итоговая конфигурация/).waitFor({ state: "visible", timeout: 5000 });
+
+  // Switch to OpenSSH import (avoid auto-connecting to fake IP)
   await page.getByRole("button", { name: "Импорт SSH Config / PuTTY" }).click();
   await page.locator("textarea").fill(
     "Host e2e-zulu\\n  HostName 198.51.100.11\\n  User ops\\n  Port 2222\\n\\nHost e2e-alpha\\n  HostName 198.51.100.12\\n  User admin\\n"
@@ -149,41 +163,108 @@ async function main() {
 
   await page.getByText("e2e-zulu").first().waitFor({ state: "visible", timeout: 5000 });
   await page.getByText("e2e-alpha").first().waitFor({ state: "visible", timeout: 5000 });
-  await page.getByRole("button", { name: "Закрепить e2e-zulu" }).first().click();
 
+  // Edit e2e-zulu: set password, save, reopen, verify & clear password
+  const zuluRow = page.locator("tr", { hasText: "e2e-zulu" }).first();
+  await zuluRow.getByRole("button", { name: "Изм." }).click();
+  await page.locator("#h-pass").fill("TempPw123!");
+  await page.getByRole("button", { name: "Сохранить", exact: true }).click();
+  await page.locator("#h-pass").waitFor({ state: "hidden", timeout: 5000 });
+  await zuluRow.getByRole("button", { name: "Изм." }).click();
+  const savedPw = await page.locator("#h-pass").inputValue();
+  if (savedPw !== "TempPw123!") {
+    throw new Error("Expected saved host password TempPw123!, got " + savedPw);
+  }
+  await page.locator("#h-pass").fill("");
+  await page.getByText(/Итоговая конфигурация/).waitFor({ state: "visible", timeout: 5000 });
+  await page.getByRole("button", { name: "Сохранить", exact: true }).click();
+  await page.locator("#h-pass").waitFor({ state: "hidden", timeout: 5000 });
+
+  // Nested groups: Prod -> Prod EU + batch move e2e-zulu into Prod EU
+  await page.getByRole("button", { name: "+ Группа" }).click();
+  await page.locator("#grp-name").fill("Prod");
+  await page.getByRole("button", { name: "Сохранить", exact: true }).click();
+  await page.locator("#grp-name").waitFor({ state: "hidden", timeout: 5000 });
+
+  await page.getByRole("button", { name: "+ Группа" }).click();
+  await page.locator("#grp-name").fill("Prod EU");
+  await page.getByLabel("Родительская группа").selectOption({ label: "Prod" });
+  await page.getByRole("button", { name: "Сохранить", exact: true }).click();
+  await page.locator("#grp-name").waitFor({ state: "hidden", timeout: 5000 });
+
+  await page.getByRole("button", { name: "Закрепить e2e-zulu" }).first().click();
   const sortSel = page.getByLabel("Сортировка хостов");
   if (await sortSel.isVisible()) {
     await sortSel.selectOption("name");
   }
   await page.getByRole("checkbox", { name: "Выбрать e2e-zulu" }).first().click();
   await page.getByText("Выбрано хостов: 1").waitFor({ state: "visible", timeout: 5000 });
+  await page.getByLabel("Назначить группу выбранным хостам").selectOption({ label: "Prod EU" });
+  await page.getByRole("button", { name: "В группу" }).click();
+  await page.getByRole("button", { name: "Prod (1)" }).waitFor({ state: "visible", timeout: 5000 });
+
+  await page.getByRole("checkbox", { name: "Выбрать e2e-alpha" }).first().click();
+  await page.getByText("Выбрано хостов: 1").waitFor({ state: "visible", timeout: 5000 });
   await page.getByRole("button", { name: "Снять выбор" }).click();
 
-  // 4. CommandPalette (Ctrl+K) focus, combobox role, ssh:// URL parsing & Escape close
+  // 4. CommandPalette (Ctrl+K) focus, combobox role, ssh:// URL parsing, > prefix mode & Escape close
   await page.keyboard.press("Control+k");
   const combo = page.getByRole("combobox", { name: /быстрый вход ssh/i });
   await combo.waitFor({ state: "visible", timeout: 5000 });
   await combo.fill("ssh://deploy@10.0.0.1:2222");
   await page.locator("#tvx-pal-quick").waitFor({ state: "visible", timeout: 5000 });
+  await combo.fill(">шелл");
+  await page.getByText("Новый локальный шелл").waitFor({ state: "visible", timeout: 5000 });
   await combo.fill("");
   await page.keyboard.press("Escape");
   await combo.waitFor({ state: "hidden", timeout: 5000 });
 
-  // 5. Local Shell + Split + Search + Dangerous Paste dialog
+  // 5. Tunnels port conflict, Keychain in-modal error, Snippets MultiExec param modal
+  await page.getByText("Туннели", { exact: true }).first().click();
+  await page.locator("#tun-lbl").fill("PG");
+  await page.locator("#tun-lp").fill("15432");
+  await page.locator("#tun-tp").fill("5432");
+  await page.getByRole("button", { name: "Создать", exact: true }).click();
+  await page.getByText("PG", { exact: true }).first().waitFor({ state: "visible", timeout: 5000 });
+  await page.locator("#tun-lbl").fill("PG-Conflict");
+  await page.locator("#tun-lp").fill("15432");
+  await page.locator("#tun-tp").fill("5433");
+  await page.getByRole("button", { name: "Создать", exact: true }).click();
+  await page.getByText(/Конфликт портов/).waitFor({ state: "visible", timeout: 5000 });
+
+  await page.getByText("Ключи", { exact: true }).first().click();
+  await page.getByRole("button", { name: "Импорт .pem / ключа" }).click();
+  await page.getByRole("button", { name: "Сохранить в Keychain" }).click();
+  await page.getByText(/Укажите название и содержимое приватного ключа/).waitFor({ state: "visible", timeout: 5000 });
+  await page.getByRole("button", { name: "Отмена" }).click();
+
+  await page.getByText("Сниппеты", { exact: true }).first().click();
+  await page.getByLabel("Название сниппета").fill("Logs");
+  await page.getByLabel("Команда сниппета").fill("tail -n {{lines=50}} /var/log/{{app=nginx}}.log");
+  await page.getByRole("button", { name: "Добавить", exact: true }).click();
+  await page.getByText("Logs", { exact: true }).first().waitFor({ state: "visible", timeout: 5000 });
+  await page.getByRole("button", { name: "В MultiExec" }).first().click();
+  await page.getByRole("heading", { name: "Параметры: Logs" }).waitFor({ state: "visible", timeout: 5000 });
+  await page.getByRole("button", { name: "Подставить в MultiExec" }).click();
+  const multiVal = await page.getByLabel("Команда MultiExec").inputValue();
+  if (multiVal !== "tail -n 50 /var/log/nginx.log") {
+    throw new Error("Expected rendered MultiExec cmd, got " + multiVal);
+  }
+
+  // 6. Local Shell + Split + Search + Rename + Dangerous Paste dialog
+  await page.getByText("Хосты", { exact: true }).first().click();
   await page.getByRole("button", { name: "Локальный шелл" }).click();
   await page.locator(".xterm").first().waitFor({ state: "visible", timeout: 10000 });
   await page.getByRole("button", { name: "Поиск" }).first().click();
   await page.getByRole("button", { name: "Сплит ⫿" }).first().click();
   await page.waitForFunction(() => document.querySelectorAll(".xterm").length >= 2, { timeout: 10000 });
 
-  // Double-click tab to inline-rename and verify updated title
   await page.getByRole("tab").first().dblclick();
   const renameInput = page.getByRole("textbox", { name: "Новое имя вкладки" });
   await renameInput.fill("Prod Tab");
   await renameInput.press("Enter");
   await page.getByRole("tab", { name: "Prod Tab" }).waitFor({ state: "visible", timeout: 5000 });
 
-  // Dispatch synthetic paste event with dangerous payload on first .xterm pane
   await page.evaluate(() => {
     const target = document.querySelector(".xterm");
     if (!target) throw new Error("Missing .xterm container");
@@ -195,7 +276,7 @@ async function main() {
   await page.getByRole("button", { name: "Отменить вставку" }).first().waitFor({ state: "visible", timeout: 5000 });
   await page.getByRole("button", { name: "Отменить вставку" }).first().click();
 
-  // 6. SFTP view + Settings / Themes / Encrypted E2EE Backup
+  // 7. SFTP view + Settings / Themes / Plain export confirmation / Encrypted E2EE Backup / Audit
   await page.getByText("SFTP", { exact: true }).first().click();
   await page.waitForTimeout(300);
 
@@ -205,6 +286,10 @@ async function main() {
   await draculaBtn.waitFor({ state: "visible", timeout: 5000 });
   await draculaBtn.click();
   await page.getByText("Безопасность", { exact: true }).first().click();
+
+  await page.getByRole("button", { name: "Экспорт Plain (.json)" }).click();
+  await page.getByRole("button", { name: "Подтвердить экспорт без шифрования" }).waitFor({ state: "visible", timeout: 5000 });
+  await page.getByRole("button", { name: "Отмена" }).click();
 
   const [download] = await Promise.all([
     page.waitForEvent("download"),
@@ -220,10 +305,18 @@ async function main() {
   await page.getByRole("button", { name: "SFTP", exact: true }).first().waitFor({ state: "visible", timeout: 5000 });
   await page.getByRole("button", { name: "Готово" }).click();
 
-  // 7. Mobile viewport (390x844): zero horizontal overflow & touch target >= 40px
+  // 8. Mobile viewport (390x844): zero horizontal overflow across all 6 views & touch target >= 40px
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: /Шелл/ }).first().click();
   await page.locator(".tvx-touchbar").first().waitFor({ state: "visible", timeout: 8000 });
+
+  const checkOverflow = async (label) => {
+    const ov = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    if (ov > 1) {
+      throw new Error("Horizontal overflow on 390px mobile view [" + label + "]: " + ov + "px");
+    }
+    return ov;
+  };
 
   const mobileMetrics = await page.evaluate(() => {
     const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
@@ -233,11 +326,27 @@ async function main() {
   });
 
   if (mobileMetrics.overflow > 1) {
-    throw new Error("Horizontal overflow on 390px mobile viewport: " + mobileMetrics.overflow + "px");
+    throw new Error("Horizontal overflow on 390px mobile viewport [shell]: " + mobileMetrics.overflow + "px");
   }
   if (mobileMetrics.btnCount === 0 || mobileMetrics.minHeight < 40) {
     throw new Error("Touchbar buttons missing or <40px: " + JSON.stringify(mobileMetrics));
   }
+
+  for (const navLabel of ["Хосты", "SFTP", "Туннели", "Ключи", "Снипп."]) {
+    await page.locator("nav").getByRole("button", { name: new RegExp("^" + navLabel.replace(".", "\\.")) }).first().click();
+    await page.waitForTimeout(150);
+    await checkOverflow(navLabel);
+  }
+
+  // Close open local shell tab cleanly before gateway SIGTERM
+  await page.getByRole("button", { name: /Шелл/ }).first().click();
+  await page.waitForTimeout(150);
+  const closeTabBtn = page.getByRole("button", { name: /Закрыть вкладку/i }).first();
+  if (await closeTabBtn.isVisible().catch(() => false)) {
+    await closeTabBtn.click();
+    await page.waitForTimeout(200);
+  }
+
   if (consoleErrors.length > 0 || pageErrors.length > 0) {
     throw new Error("Console/page errors detected: " + JSON.stringify({ consoleErrors, pageErrors }));
   }
@@ -267,7 +376,11 @@ async function main() {
       await runCommand(closeCmd, [], { shell: true, streamOutput: false }).catch(() => {});
     }
 
-    assert.ok(gwStderr.length >= 0);
+    assert.equal(
+      /UnhandledPromiseRejection|uncaughtException|ReferenceError:|TypeError:/i.test(gwStderr),
+      false,
+      `Unexpected gateway stderr:\n${gwStderr}`
+    );
     console.log("[e2e] Playwright E2E flow completed with 0 console/page errors.");
   } finally {
     gwChild.kill("SIGTERM");

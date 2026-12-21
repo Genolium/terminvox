@@ -1,4 +1,4 @@
-# Аудит надёжности и безопасности Terminvox (`v2.6.0`)
+# Аудит надёжности и безопасности Terminvox (`v2.9.0`)
 
 Документ фиксирует результаты помодульных аудитов (`v2.3.0` → `v2.4.0` → `v2.5.0` → `v2.6.0`) всех 6 компонентов (`@terminvox/core`, `@terminvox/transport`, `@terminvox/gateway`, `@terminvox/cli`, `@terminvox/desktop`, `src-tauri`) на гонки состояний, утечки ресурсов, необработанные исключения, проблемы с кодировками/часовыми поясами, производительность и уязвимости OWASP Top 10.
 
@@ -174,3 +174,23 @@
 - **Верификация `v2.8.0`–`v2.8.1`**:
   - В `v2.8.1` добавлена SSRF-проверка `assertAllowedSshTarget()` крайнего внешнего SSH/JumpHost/Proxy-адреса (DNS + loopback + cloud metadata) во всех 4 SSH-эндпоинтах в режиме `TERMINVOX_DISABLE_HOST_LOCAL=1`.
   - Юнит/интеграционные тесты: `packages/core` (`20`), `packages/transport` (`9`), `services/gateway` (`15`), `apps/desktop` (`24`), `apps/cli` (`7`) и Rust `cargo test` (`15`), а также расширенный прогон `npm run test:e2e`, `npm run unslop` и `npm audit --omit=dev --audit-level=high`.
+
+---
+
+## 9. Усиления пятого этапа и верификация (`v2.9.0`)
+
+- **Криптография и валидация данных (`@terminvox/core`):**
+  - Защита `deriveMasterKey` / `deriveMasterKeyAsync` (`MAX_SCRYPT_N = 1 << 20`, проверка степени двойки `isValidScryptN`, constant-time `isAllZeroBytes`, зачистка `privBytes` в `finally`), проверка small-order X25519 ключей, санитизация токенов OpenSSH-экспорта и `EnvVarsSchema` (`max 128`).
+  - Синхронный pure-JS `computeOpenSshPubKeyFingerprint` (`@noble/hashes/sha256`, работает по HTTP/HTTPS/Tauri) и `detectPrivateKeyAlgorithm` (`openssh-key-v1\0`).
+- **Канонический SSRF-щит и усиление шлюза (`@terminvox/gateway`, Docker):**
+  - Новый модуль `netSecurity.ts`: 8-сегментный парсер IPv6/IPv4 (IPv4-mapped, NAT64, `6to4`, Teredo, `fe80::/10`, `fec0::/10`, `0.0.0.0/8`, `fd00:0ec2::254`, `*.localhost`), fail-closed DNS-пиннинг (`connectAddress`) и запрет клиентского `connectAddress`.
+  - `Dockerfile` и `docker-compose.yml`: `TERMINVOX_REQUIRE_AUTH=1` и привязка `127.0.0.1:47821` по умолчанию, `init: true`, изоляция сбойных файлов и квоты в `SyncStore`, защита от спуфинга `X-Real-IP`, потоковый SFTP (`<= 512 MiB`, `nosniff`, `attachment`), rate-limits на все критичные маршруты, `WS` client cap `256` и `ping`/`pong` heartbeat.
+  - Надёжность: фикс `ssh2` `WriteStream` (`close` вместо подавляемого `finish`), `realpath`-защита от self-overwrite в `Remote ↔ Remote`, атомарный `downloadLocal`, `createCrLfNormalizer()`, `atomicFs` `0o700`/`wx`/`sync()`, лимит `128` соединений на туннель и очистка ресурсов при выходе последнего сеанса пользователя.
+- **CLI, UI, WCAG AA и мобильная безопасность (`@terminvox/cli`, `@terminvox/desktop`, Rust, CI):**
+  - `tvx keygen --out`: запрет перезаписи без `--force`, запись `0600`/`0644`, скрытие `privateKeyPem` в `--json` без `--show-private`; усилен `stripAnsiControls` (C0/C1/OSC/DCS/CSI) и `resolvePasswordArg`.
+  - Desktop: усиленный `csvSafeCell` (пробелы/переводы строк перед `=+-@`) + UTF-8 BOM, подтверждение незашифрованного `Plain (.json)` экспорта, PROD/destructive диалог подтверждения в MultiExec, dry-run предпросмотр восстановления бэкапа, полная очистка импортируемого PEM/passphrase при закрытии модалки Keychain, `Broadcast Safety Bar` и `16`-парная матрица WCAG AA на всех `63` темах (`--tvx-on-danger: #ffffff`).
+  - Rust & CI/Mobile: устранены 4 замечания `cargo clippy --all-targets -- -D warnings`, добавлен `clippy` + `concurrency` + `timeout-minutes` в `ci.yml`; iOS переведён на `NSAllowsLocalNetworking`, Android — на `network_security_config.xml` без глобального `usesCleartextTraffic="true"`.
+- **Верификация `v2.9.0`:**
+  - `typecheck`: `0` ошибок (все 5 workspaces); `npm audit --omit=dev --audit-level=high`: `0 vulnerabilities`; `npm run unslop`: `0` находок в `34` файлах.
+  - Тесты: `@terminvox/core` (`23/23`), `@terminvox/transport` (`10/10`), `@terminvox/gateway` (`18/18`), `@terminvox/desktop` (`33/33`), `@terminvox/cli` (`8/8`) — итого **92/92**; Rust `cargo clippy --all-targets -- -D warnings` (`0` замечаний) и `cargo test` (**16/16**).
+  - Расширенный `npm run test:e2e` (`1440×900` и `390×844` на всех 6 разделах): пройден с `0` ошибок консоли/страницы и чистым stderr шлюза.

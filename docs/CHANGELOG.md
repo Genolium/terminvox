@@ -4,6 +4,31 @@
 
 ---
 
+## `v2.9.0` — Streaming SFTP, Join-Semilattice CRDT, Asciicast Replay, MultiExec Diff, WCAG AA & Hardened Bastion
+
+### Безопасность, криптография и шлюз (`@terminvox/core`, `@terminvox/gateway`, Rust, Docker, CI/Mobile)
+- **Криптография и валидация (`e2ee.ts`, `vault.ts`, `sshConfig.ts`):** добавлены `MAX_SCRYPT_N = 1 << 20`, безопасная проверка степени двойки `isValidScryptN`, constant-time `isAllZeroBytes`, защита от small-order X25519 ключей, синхронный pure-JS `computeOpenSshPubKeyFingerprint` (`@noble/hashes/sha256`) и `detectPrivateKeyAlgorithm` (`openssh-key-v1\0`); санитизация токенов при экспорте OpenSSH и усиленный `NO_CONTROL_RE` / `EnvVarsSchema`.
+- **Канонический SSRF-щит и auth-by-default (`netSecurity.ts`, `server.ts`, `Dockerfile`, `docker-compose.yml`):** 8-сегментный разбор IPv6/IPv4 (IPv4-mapped, NAT64, `6to4`, Teredo, `fe80::/10`, `0.0.0.0/8`, `fd00:0ec2::254`, `*.localhost`), fail-closed DNS-пиннинг (`connectAddress`), `TERMINVOX_REQUIRE_AUTH=1` и `127.0.0.1:47821` по умолчанию в Docker, изоляция сбойных файлов и квоты в `SyncStore` (`MAX_VAULTS_PER_SCOPE = 64`, `MAX_ROOMS_PER_SCOPE = 16`), защита от спуфинга `X-Real-IP`, rate-limits на все критичные маршруты, `WS` client cap `256` и `ping`/`pong` heartbeat.
+- **SSH/SFTP/LocalShell/Tunnel hardening:** исправлен `finish`→`close` в `ssh2` `WriteStream`, защита от self-overwrite в `Remote ↔ Remote`, атомарный `downloadLocal`, `20s` RPC-таймауты, нормализатор CRLF для разорванных чанков, эскалация завершения дочерних процессов, лимит `128` соединений на туннель, `atomicFs` `0o700`/`wx`/`sync()`.
+- **Нативный Rust (`src-tauri/src/lib.rs`) и мобильная безопасность (`ci.yml`, `release.yml`):** `async spawn_blocking` PTY, `MAX_NATIVE_PTYS = 32`, `validate_session_id`, снятие блокировки mutex перед `kill`/`drop`, реальные Unix `uid`/`gid`, `sync_all()`, строгий CSP, устранены 4 замечания `cargo clippy --all-targets -- -D warnings`, добавлен `clippy` + `concurrency` + `timeout-minutes` в CI; на iOS `NSAllowsArbitraryLoads` заменён на `NSAllowsLocalNetworking`, на Android добавлен `network_security_config.xml` (без глобального `usesCleartextTraffic="true"`).
+
+### Ядро, транспорт и CLI (`@terminvox/core`, `@terminvox/transport`, `@terminvox/cli`)
+- **CRDT v2 (`crdt.ts`), парсер OpenSSH (`sshConfig.ts`), сниппеты (`template.ts`), наследование (`inheritance.ts`) и хайлайтер v2 (`syntaxHighlighter.ts`):** истинная полурешётка объединения для `customThemes`/`defaultThemeId`/`commandHistoryMeta` (`compactVaultSnapshot`), `Host *`/glob/`!negation`/`ForwardAgent`/`ServerAliveInterval`/`Local/Remote/DynamicForward`/`ProxyJump none`, фильтры `|ps`/`|json`/`|url`, приоритет `identityId` над группой, `atLineStart` и локализованный `ls -la` (RU/CJK/`--full-time`).
+- **Транспорт и CLI:** `WsBridgeTransport` heartbeat `25s`/`55s`, автопереподключение при `setAuthToken`, буфер ввода во время `OPEN && !wsAuthenticated`, `sftpDownloadBlob`/`sftpUploadBlob` (`<= 512 MiB`); в `tvx` исправлена перезапись/приватность `keygen --out`, добавлены `tvx exec`, `tvx ssh-copy-id` и `tvx sftp <ls|cat|mkdir|rm|chmod>`.
+
+### Интерфейс, доступность и продуктивность (`@terminvox/desktop`)
+- **Терминал и SFTP:** неразрушающий CSS-зум (`SplitTreeRenderer`), ленивый плеер `CastReplayModal` (Asciicast v2), встроенный пикер сниппетов (`Ctrl+Shift+S`), физические `e.code` клавиши (RU-раскладка), Smart Auto-Reconnect, Broadcast Safety Bar, защита опасной вставки через `term.paste()`, потоковый SFTP `<= 512 MiB`, закладки путей, «В терминал», Remote→Local D&D, определение бинарных файлов и сохранение CRLF/LF в `CodeMirror 6`.
+- **Все 9 вьюшек и WCAG AA:** вложенные группы хостов (`parentId`), живое предпросмотр Effective Config, атомарные batch-операции, `ssh -J`, явный lifecycle туннелей с проверкой конфликтов, MultiExec per-host `{{host.*}}` + PROD-подтверждение + `stdout`/`stderr` + **unified Diff**, импорт облаков (Tailscale, Hetzner, DigitalOcean, AWS EC2), hardened CSV с UTF-8 BOM, Plain JSON confirm, dry-run предпросмотр восстановления бэкапа, prefix-режимы `CommandPalette` (`>`, `#`, `@`), 16-парная матрица WCAG AA на всех `63` темах (`--tvx-on-danger: #ffffff`).
+
+### Верификация `v2.9.0`
+- `typecheck`: `0` ошибок (все 5 workspaces).
+- Автотесты: `@terminvox/core` (`23/23`), `@terminvox/transport` (`10/10`), `@terminvox/gateway` (`18/18`), `@terminvox/desktop` (`33/33`, 6 файлов), `@terminvox/cli` (`8/8`) — итого **92/92**.
+- Rust: `cargo clippy --all-targets -- -D warnings` (`0` замечаний) и `cargo test` (**16/16**).
+- `npm run build`, `npm run unslop` (`0` находок в `34` файлах), `npm audit --omit=dev --audit-level=high` (`0 vulnerabilities`).
+- Расширенный `npm run test:e2e` (`1440×900` и `390×844` на всех 6 разделах, валидация хостов/портов, пароль, вложенные группы, batch move, `>шелл` в палитре, конфликт туннелей, Keychain error, MultiExec param modal, Plain JSON confirm, E2EE `.tvx.json` экспорт): **0 ошибок консоли/страницы**, чистый stderr шлюза.
+
+---
+
 ## `v2.8.1` — Cloud-Bastion SSH SSRF Guard, Pure Diff/CSV Tests & Expanded E2E Coverage
 
 - **SSH SSRF-защита бастионного шлюза (`server.ts`):** добавлена проверка `assertAllowedSshTarget()` + `isCloudMetadataOrUnspecifiedIp()` (DNS-резолв + проверка крайнего внешнего хопа `jumpHost` и прокси на loopback/metadata-адреса `127.0.0.0/8`, `169.254.0.0/16`, `0.0.0.0`, `::1`, `fe80:*`, `metadata.google.internal`) во всех 4 SSH-эндпоинтах (`/api/sessions/ssh`, `/api/tunnels/start`, `/api/keys/copy-id`, `/api/multiexec`).
