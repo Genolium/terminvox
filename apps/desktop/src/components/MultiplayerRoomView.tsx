@@ -12,6 +12,8 @@ export function MultiplayerRoomView({ roomId }: { roomId: string }) {
   const fitRef = useRef<FitAddon | null>(null);
   const highlighterRef = useRef<TerminalSyntaxHighlighter | null>(null);
   const leaveMultiplayerRoom = useTerminvoxStore((s) => s.leaveMultiplayerRoom);
+  const gatewayAuthRequired = useTerminvoxStore((s) => s.gatewayAuthRequired);
+  const authUser = useTerminvoxStore((s) => s.authUser);
   const defaultThemeId = useTerminvoxStore((s) => s.snapshot.defaultThemeId);
   const customThemes = useTerminvoxStore((s) => s.snapshot.customThemes);
   const terminalFontSize = useTerminvoxStore((s) => s.terminalFontSize);
@@ -20,6 +22,12 @@ export function MultiplayerRoomView({ roomId }: { roomId: string }) {
   const [roomError, setRoomError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (gatewayAuthRequired && !authUser) {
+      setRoomError(
+        "Этот шлюз требует авторизации VoxSync для подключения к Multiplayer-комнате. Войдите в аккаунт и откройте ссылку снова."
+      );
+      return;
+    }
     setRoomError(null);
     const el = hostRef.current;
     if (!el) return;
@@ -92,7 +100,7 @@ export function MultiplayerRoomView({ roomId }: { roomId: string }) {
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [roomId]);
+  }, [roomId, gatewayAuthRequired, authUser]);
 
   useEffect(() => {
     highlighterRef.current?.setEnabled(terminalSyntaxHighlight);

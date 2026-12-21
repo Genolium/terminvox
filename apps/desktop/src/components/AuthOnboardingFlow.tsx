@@ -9,6 +9,9 @@ import { TerminvoxLogo } from "./TerminvoxLogo";
 export function AuthOnboardingFlow() {
   const isMobile = useIsMobile();
   const gatewayOnline = useTerminvoxStore((s) => s.gatewayOnline);
+  const gatewayAuthRequired = useTerminvoxStore((s) => s.gatewayAuthRequired);
+  const gatewayHostLocalDisabled = useTerminvoxStore((s) => s.gatewayHostLocalDisabled);
+  const authUser = useTerminvoxStore((s) => s.authUser);
   const refreshGatewayHealth = useTerminvoxStore((s) => s.refreshGatewayHealth);
   const syncServerUrl = useTerminvoxStore((s) => s.syncServerUrl);
   const setSyncServerUrl = useTerminvoxStore((s) => s.setSyncServerUrl);
@@ -38,6 +41,7 @@ export function AuthOnboardingFlow() {
 
   useEffect(() => {
     if (step !== 3) return;
+    if (!gatewayOnline || gatewayHostLocalDisabled || (gatewayAuthRequired && !authUser)) return;
     let cancelled = false;
     void backend
       .importLocalSshConfig()
@@ -57,7 +61,7 @@ export function AuthOnboardingFlow() {
     return () => {
       cancelled = true;
     };
-  }, [step, snapshot.vaults]);
+  }, [step, snapshot.vaults, gatewayOnline, gatewayHostLocalDisabled, gatewayAuthRequired, authUser]);
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -273,6 +277,23 @@ export function AuthOnboardingFlow() {
                   >
                     Указать свой Self-Hosted сервер ({syncServerUrl})
                   </button>
+                )}
+
+                {gatewayOnline && gatewayAuthRequired && (
+                  <div
+                    role="status"
+                    style={{
+                      fontSize: 12,
+                      color: "var(--tvx-text-secondary)",
+                      lineHeight: 1.5,
+                      padding: "8px 10px",
+                      borderRadius: 10,
+                      border: "1px solid var(--tvx-accent-border)",
+                      background: "var(--tvx-accent-soft)",
+                    }}
+                  >
+                    Шлюз онлайн (защищённый режим VoxSync) — войдите или создайте аккаунт для SSH, SFTP и облачной синхронизации, либо работайте автономно в локальном режиме.
+                  </div>
                 )}
 
                 {!gatewayOnline && (() => {
@@ -500,7 +521,19 @@ export function AuthOnboardingFlow() {
                     color: "var(--tvx-muted)",
                   }}
                 >
-                  Конфигурация `~/.ssh/config` пуста или не найдена. Добавить первый сервер или импортировать PuTTY/OpenSSH можно на экране «Хосты».
+                  {gatewayHostLocalDisabled ? (
+                    <>
+                      Автосканирование <code>~/.ssh/config</code> на стороне сервера отключено в режиме Cloud Bastion. Вы можете загрузить свой файл <code>~/.ssh/config</code> или PuTTY на экране «Хосты».
+                    </>
+                  ) : gatewayAuthRequired && !authUser ? (
+                    <>
+                      Автоимпорт локального <code>~/.ssh/config</code> доступен после входа в аккаунт VoxSync. Добавить первый сервер или загрузить файл вручную можно на экране «Хосты».
+                    </>
+                  ) : (
+                    <>
+                      Конфигурация <code>~/.ssh/config</code> пуста или не найдена. Добавить первый сервер или импортировать PuTTY/OpenSSH можно на экране «Хосты».
+                    </>
+                  )}
                 </div>
               )}
 

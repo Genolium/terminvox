@@ -186,7 +186,7 @@ export interface TerminvoxBackend {
   setBaseUrl(url: string): void;
   getAuthToken(): string | null;
   setAuthToken(token: string | null): void;
-  health(): Promise<{ ok: boolean; version: string; platform: string; cwd: string }>;
+  health(): Promise<{ ok: boolean; version: string; platform: string; cwd: string; hostLocalDisabled?: boolean; authRequired?: boolean }>;
 
   authRegister(params: {
     email: string;

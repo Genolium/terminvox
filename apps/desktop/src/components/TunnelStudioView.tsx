@@ -32,6 +32,7 @@ export function TunnelStudioView() {
   const startTunnel = useTerminvoxStore((s) => s.startTunnel);
   const stopTunnel = useTerminvoxStore((s) => s.stopTunnel);
   const restartTunnel = useTerminvoxStore((s) => s.restartTunnel);
+  const startAutoStartTunnels = useTerminvoxStore((s) => s.startAutoStartTunnels);
   const openHostModal = useTerminvoxStore((s) => s.openHostModal);
 
   useEffect(() => {
@@ -75,6 +76,12 @@ export function TunnelStudioView() {
   const [copiedRuleId, setCopiedRuleId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [startingAuto, setStartingAuto] = useState(false);
+
+  const stoppedAutoStartRules = useMemo(
+    () => rules.filter((r) => r.autoStart && !activeByRuleId.has(r.id) && hostsById.has(r.hostId)),
+    [rules, activeByRuleId, hostsById]
+  );
 
   const setRuleBusy = (ruleId: string, busy: boolean) => {
     setBusyRuleIds((prev) => {
@@ -229,11 +236,41 @@ export function TunnelStudioView() {
         overflowY: "auto",
       }}
     >
-      <div>
-        <h2 style={{ fontSize: 17, fontWeight: 600 }}>VoxTunnel · Проброс портов (-L / -R / -D SOCKS5)</h2>
-        <p style={{ fontSize: 13, color: "var(--tvx-muted)" }}>
-          Туннели работают в фоне через шифрованный SSH-канал без необходимости держать открытым окно терминала.
-        </p>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
+        <div>
+          <h2 style={{ fontSize: 17, fontWeight: 600 }}>VoxTunnel · Проброс портов (-L / -R / -D SOCKS5)</h2>
+          <p style={{ fontSize: 13, color: "var(--tvx-muted)" }}>
+            Туннели работают в фоне через шифрованный SSH-канал без необходимости держать открытым окно терминала.
+          </p>
+        </div>
+        {stoppedAutoStartRules.length > 0 && (
+          <Button
+            size="sm"
+            variant="filled"
+            loading={startingAuto}
+            disabled={startingAuto}
+            onClick={async () => {
+              setStartingAuto(true);
+              setErrorMsg(null);
+              try {
+                const res = await startAutoStartTunnels();
+                if (res.started === 0 && res.failed === 0) {
+                  const settled = await Promise.allSettled(stoppedAutoStartRules.map((r) => startTunnel(r)));
+                  const fails = settled.filter((x) => x.status === "rejected").length;
+                  if (fails > 0) setErrorMsg(`Не удалось запустить автозапуск для ${fails} правил(а).`);
+                } else if (res.failed > 0) {
+                  setErrorMsg(`Запущено: ${res.started}, ошибок: ${res.failed}.`);
+                }
+              } catch (err) {
+                setErrorMsg(err instanceof Error ? err.message : String(err));
+              } finally {
+                setStartingAuto(false);
+              }
+            }}
+          >
+            Запустить автозапуск ({stoppedAutoStartRules.length})
+          </Button>
+        )}
       </div>
 
       {/* Builder Bar */}
@@ -298,12 +335,11 @@ export function TunnelStudioView() {
           </label>
           <Input id="tun-tp" size="sm" value={targetPort} onValueChange={setTargetPort} disabled={direction === "dynamic"} placeholder="5432" />
         </div>
-        <Button className="tvx-span-full" size="sm" variant="filled" onClick={() => void handleCreate()}>
-          Создать
-        </Button>
-        <div className="tvx-span-full" style={{ gridColumn: "1 / -1", display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap", paddingTop: 4 }}>
+        <div className="tvx-span-full" style={{ gridColumn: "1 / -1", display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap", paddingTop: 4 }}>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-            <label htmlFor="tun-bind" style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Bind-адрес</label>
+            <label htmlFor="tun-bind" style={{ fontSize: 11.5, color: "var(--tvx-muted)", whiteSpace: "nowrap" }}>
+              Bind-адрес
+            </label>
             <Select
               id="tun-bind"
               aria-label="Bind-адрес туннеля"
@@ -317,10 +353,18 @@ export function TunnelStudioView() {
               ]}
             />
           </div>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, whiteSpace: "nowrap" }}>
             <span style={{ fontSize: 11.5, color: "var(--tvx-muted)" }}>Автозапуск</span>
             <Switch aria-label="Автозапуск туннеля" checked={autoStart} onCheckedChange={setAutoStart} />
           </div>
+          <Button
+            size="sm"
+            variant="filled"
+            style={{ marginLeft: isMobile ? undefined : "auto" }}
+            onClick={() => void handleCreate()}
+          >
+            Создать
+          </Button>
         </div>
       </div>
 

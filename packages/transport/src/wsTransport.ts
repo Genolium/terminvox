@@ -118,6 +118,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
   private lastWsActivityAt = 0;
   private reconnectAttempt = 0;
   private authRevoked = false;
+  private gatewayRequiresAuth = false;
   private disposed = false;
   private readonly onBrowserOnline = () => {
     if (this.disposed || this.authRevoked || this.listeners.size === 0) return;
@@ -270,6 +271,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
       this.clearReconnectTimer();
       this.reconnectAttempt = 0;
       this.authRevoked = false;
+      this.gatewayRequiresAuth = false;
       this.abortAllRequests();
       this.teardownWs();
       this.authToken = null;
@@ -338,6 +340,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
 
   private ensureWs(allowWhileDisconnectedBackoff = false): WebSocket | null {
     if (this.disposed || this.authRevoked) return null;
+    if (this.gatewayRequiresAuth && !this.authToken) return null;
     if (typeof WebSocket === "undefined") return null;
     if (isMixedContentUrl(this.baseUrl)) return null;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
@@ -666,13 +669,16 @@ export class WsBridgeTransport implements TerminvoxBackend {
   }
 
   async health() {
-    const res = await this.request<{ ok: boolean; version: string; platform: string; cwd: string }>(
-      "/api/health",
-      "GET",
-      undefined,
-      HTTP_HEALTH_TIMEOUT_MS
-    );
-    if (res.ok && this.listeners.size > 0) {
+    const res = await this.request<{
+      ok: boolean;
+      version: string;
+      platform: string;
+      cwd: string;
+      hostLocalDisabled?: boolean;
+      authRequired?: boolean;
+    }>("/api/health", "GET", undefined, HTTP_HEALTH_TIMEOUT_MS);
+    this.gatewayRequiresAuth = Boolean(res.authRequired);
+    if (res.ok && this.listeners.size > 0 && (!this.gatewayRequiresAuth || Boolean(this.authToken))) {
       this.ensureWs(true);
     }
     return res;

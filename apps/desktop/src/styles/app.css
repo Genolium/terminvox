@@ -127,13 +127,54 @@ textarea:focus-visible,
 }
 
 .lg-button[data-variant="filled"]:disabled {
-  color: var(--tvx-on-accent, #ffffff);
-  opacity: 0.55;
+  --lg-fill: var(--tvx-elevated);
+  background-color: var(--tvx-elevated);
+  color: var(--tvx-muted);
+  border: 1px solid var(--tvx-border);
+  opacity: 0.9;
 }
 
-.lg-button[data-variant="filled"][data-destructive],
+.lg-button[data-variant="filled"][data-destructive] {
+  color: var(--tvx-on-danger, #ffffff);
+}
+
 .lg-button[data-variant="filled"][data-destructive]:disabled {
   color: var(--tvx-on-danger, #ffffff);
+  opacity: 0.65;
+}
+
+.lg-select {
+  max-width: 100%;
+}
+
+.lg-select select {
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  padding: 0 34px 0 var(--lg-control-pad, 12px);
+  line-height: calc(var(--lg-control-size, 40px) - 2px);
+  appearance: none;
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  corner-shape: round;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.lg-select select::-ms-expand {
+  display: none;
+}
+
+.lg-select select option {
+  background-color: var(--tvx-elevated);
+  color: var(--tvx-text);
+}
+
+.lg-select svg {
+  top: 50%;
+  transform: translateY(-50%);
+  right: 10px;
 }
 
 .lg-segmented {

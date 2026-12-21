@@ -101,6 +101,7 @@ export interface VoxAiConfig {
 const ONBOARDING_DONE_KEY = "terminvox_onboarding_done";
 const ACCOUNT_MODE_KEY = "terminvox_account_mode";
 export const PLAIN_VAULT_KEY = "terminvox_plain_local_vault";
+export const ENCRYPTED_LOCAL_VAULT_KEY = "terminvox_encrypted_local_vault";
 const FONT_SIZE_KEY = "terminvox_font_size";
 const CURSOR_BLINK_KEY = "terminvox_cursor_blink";
 const SYNTAX_HIGHLIGHT_KEY = "terminvox_syntax_highlight";
@@ -134,6 +135,37 @@ function safeStorageRemove(key: string): void {
   } catch {
     // Ignore
   }
+}
+
+function loadLocalFallbackEncryptedVault(): StoredVaultPayload | null {
+  const raw = safeStorageGet(ENCRYPTED_LOCAL_VAULT_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = parseSafeJson<Partial<StoredVaultPayload>>(raw);
+    if (
+      parsed &&
+      typeof parsed.saltB64 === "string" &&
+      parsed.saltB64.length > 0 &&
+      parsed.blob &&
+      typeof parsed.blob === "object" &&
+      typeof parsed.blob.ciphertextB64 === "string" &&
+      typeof parsed.blob.nonceB64 === "string" &&
+      typeof parsed.updatedAt === "number"
+    ) {
+      return parsed as StoredVaultPayload;
+    }
+  } catch {
+    // Ignore malformed local encrypted fallback
+  }
+  return null;
+}
+
+function saveLocalFallbackEncryptedVault(payload: StoredVaultPayload): void {
+  safeStorageSet(ENCRYPTED_LOCAL_VAULT_KEY, JSON.stringify(payload));
+}
+
+function deleteLocalFallbackEncryptedVault(): void {
+  safeStorageRemove(ENCRYPTED_LOCAL_VAULT_KEY);
 }
 
 function parseAutoLockMinutes(): number {
@@ -505,6 +537,8 @@ export interface TerminvoxState {
   gatewayOnline: boolean;
   gatewayError: string | null;
   gatewayPlatform: string;
+  gatewayAuthRequired: boolean;
+  gatewayHostLocalDisabled: boolean;
 
   section: AppSection;
   paletteOpen: boolean;
@@ -652,6 +686,7 @@ export interface TerminvoxState {
   restartTunnel: (rule: PortForwardRule) => Promise<void>;
   toggleTunnel: (rule: PortForwardRule) => Promise<void>;
   refreshTunnels: () => Promise<void>;
+  startAutoStartTunnels: () => Promise<{ started: number; failed: number }>;
 
   setSyncServerUrl: (url: string) => void;
   syncNow: (opts?: { silent?: boolean }) => Promise<void>;
@@ -676,6 +711,13 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
   let healthCheckTimer: ReturnType<typeof setTimeout> | null = null;
   let localChangeSeq = 0;
   let lastSyncedChangeSeq = 0;
+  let autoStartDoneKey: string | null = null;
+  let autoStartInFlight: Promise<{ started: number; failed: number }> | null = null;
+
+  const canUseGatewayProtectedApi = (): boolean => {
+    const st = get();
+    return st.gatewayOnline && (!st.gatewayAuthRequired || Boolean(st.authUser || backend.getAuthToken()));
+  };
 
   const clearAutoSyncTimer = () => {
     if (autoSyncTimer) {
@@ -929,6 +971,8 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     gatewayOnline: false,
     gatewayError: null,
     gatewayPlatform: "windows",
+    gatewayAuthRequired: false,
+    gatewayHostLocalDisabled: false,
 
     section: "hosts",
     paletteOpen: false,
@@ -975,11 +1019,6 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     bootstrap: () => {
       if (bootstrapInFlight) return bootstrapInFlight;
       bootstrapInFlight = (async () => {
-        try {
-          ensureEventSubscription();
-        } catch {
-          // Transport event stream must never abort vault initialization (e.g. Mixed Content SecurityError)
-        }
         const urlParams = new URLSearchParams(window.location.search);
         const roomParam = urlParams.get("room");
         if (roomParam) {
@@ -988,7 +1027,18 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
 
         try {
           const health = await backend.health();
-          set({ gatewayOnline: health.ok, gatewayError: null, gatewayPlatform: health.platform });
+          set({
+            gatewayOnline: health.ok,
+            gatewayError: null,
+            gatewayPlatform: health.platform,
+            gatewayAuthRequired: Boolean(health.authRequired),
+            gatewayHostLocalDisabled: Boolean(health.hostLocalDisabled),
+          });
+          try {
+            ensureEventSubscription();
+          } catch {
+            // Transport event stream must never abort vault initialization (e.g. Mixed Content SecurityError)
+          }
 
           let loggedUser: AuthUser | null = null;
           let devices: DeviceSessionInfo[] = [];
@@ -1010,7 +1060,16 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
             }
           }
 
-          const stored = await backend.loadEncryptedVault();
+          const canCallProtected = !health.authRequired || Boolean(loggedUser);
+          let stored: StoredVaultPayload | null = null;
+          if (canCallProtected) {
+            stored = await backend.loadEncryptedVault();
+            if (!stored && !loggedUser) {
+              stored = loadLocalFallbackEncryptedVault();
+            }
+          } else {
+            stored = loadLocalFallbackEncryptedVault();
+          }
           if (stored) {
             set({
               hasEncryptedVaultOnDisk: true,
@@ -1048,10 +1107,32 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
             }
           }
 
-          await get().refreshTunnels();
-          await get().refreshAuditLogs();
+          if (canCallProtected) {
+            await get().refreshTunnels();
+            await get().refreshAuditLogs();
+          }
         } catch (err) {
+          try {
+            ensureEventSubscription();
+          } catch {
+            // Transport event stream must never abort offline fallback
+          }
+          const localEnc = loadLocalFallbackEncryptedVault();
           const done = safeStorageGet(ONBOARDING_DONE_KEY) === "1";
+          const isMixedContent = isMixedContentBlocked(backend.getBaseUrl(), err);
+          const msg = err instanceof Error ? err.message : "Шлюз недоступен";
+          if (localEnc && !roomParam) {
+            set({
+              gatewayOnline: false,
+              gatewayError: isMixedContent ? MIXED_CONTENT_STATUS : msg,
+              hasEncryptedVaultOnDisk: true,
+              vaultSaltB64: localEnc.saltB64,
+              lifecycle: "locked",
+              section: "hosts",
+              ...(isMixedContent ? { syncStatus: MIXED_CONTENT_STATUS } : {}),
+            });
+            return;
+          }
           let nextSnap = createEmptySnapshot();
           const plainRaw = safeStorageGet(PLAIN_VAULT_KEY);
           if (plainRaw) {
@@ -1061,8 +1142,6 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
               // Ignore
             }
           }
-          const isMixedContent = isMixedContentBlocked(backend.getBaseUrl(), err);
-          const msg = err instanceof Error ? err.message : "Шлюз недоступен";
           set({
             gatewayOnline: false,
             gatewayError: isMixedContent ? MIXED_CONTENT_STATUS : msg,
@@ -1091,7 +1170,13 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           }
         }
         const health = await backend.health();
-        set({ gatewayOnline: health.ok, gatewayError: null, gatewayPlatform: health.platform });
+        set({
+          gatewayOnline: health.ok,
+          gatewayError: null,
+          gatewayPlatform: health.platform,
+          gatewayAuthRequired: Boolean(health.authRequired),
+          gatewayHostLocalDisabled: Boolean(health.hostLocalDisabled),
+        });
       } catch (err) {
         const mixed = isMixedContentBlocked(backend.getBaseUrl(), err);
         const msg = err instanceof Error ? err.message : "Шлюз недоступен";
@@ -1201,10 +1286,12 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         }
       } else if (get().masterKey) {
         await get().persistSnapshot(get().snapshot, { skipAutoSync: true });
+        deleteLocalFallbackEncryptedVault();
       }
       if (get().masterKey) {
         void get().syncNow({ silent: true });
       }
+      await get().refreshTunnels();
       await get().refreshAuditLogs();
     },
 
@@ -1258,8 +1345,11 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           lifecycle: "locked",
         });
       } else if (get().masterKey) {
+        await get().persistSnapshot(get().snapshot, { skipAutoSync: true });
+        deleteLocalFallbackEncryptedVault();
         void get().syncNow({ silent: true });
       }
+      await get().refreshTunnels();
       await get().refreshAuditLogs();
     },
 
@@ -1294,7 +1384,12 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
         const blob = encryptPayload(key, nextSnap, "terminvox-vault:v1");
         const payload: StoredVaultPayload = { saltB64, blob, updatedAt: Date.now() };
         try {
-          await backend.saveEncryptedVault(payload);
+          if (canUseGatewayProtectedApi()) {
+            await backend.saveEncryptedVault(payload);
+            deleteLocalFallbackEncryptedVault();
+          } else {
+            saveLocalFallbackEncryptedVault(payload);
+          }
         } catch (err) {
           zeroizeBytes(key);
           throw err;
@@ -1325,6 +1420,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
 
     logoutAccount: async () => {
       clearAutoSyncTimer();
+      autoStartDoneKey = null;
       try {
         await backend.authLogout();
       } catch {
@@ -1334,6 +1430,8 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       set({
         authUser: null,
         authDevices: [],
+        activeTunnels: [],
+        auditLogs: [],
         accountMode: "local",
         syncStatus: "Выход выполнен (Локальный режим)",
       });
@@ -1359,6 +1457,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     refreshAuditLogs: async () => {
+      if (get().gatewayAuthRequired && !get().authUser && !backend.getAuthToken()) return;
       try {
         const res = await backend.listAuditLogs();
         set({ auditLogs: res.logs });
@@ -1368,7 +1467,13 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     unlockVault: async (password) => {
-      const stored = await backend.loadEncryptedVault();
+      let stored: StoredVaultPayload | null = null;
+      if (canUseGatewayProtectedApi()) {
+        stored = await backend.loadEncryptedVault().catch(() => null);
+        if (!stored) stored = loadLocalFallbackEncryptedVault();
+      } else {
+        stored = loadLocalFallbackEncryptedVault();
+      }
       if (!stored) throw new Error("Зашифрованный сейф не найден");
       const key = await deriveMasterKeyAsync(password, fromBase64(stored.saltB64), 16384);
       let snap: VaultSnapshot;
@@ -1401,7 +1506,12 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       const blob = encryptPayload(key, snap, "terminvox-vault:v1");
       const payload: StoredVaultPayload = { saltB64, blob, updatedAt: Date.now() };
       try {
-        await backend.saveEncryptedVault(payload);
+        if (canUseGatewayProtectedApi()) {
+          await backend.saveEncryptedVault(payload);
+          deleteLocalFallbackEncryptedVault();
+        } else {
+          saveLocalFallbackEncryptedVault(payload);
+        }
       } catch (err) {
         zeroizeBytes(key);
         throw err;
@@ -1424,6 +1534,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       clearAutoSyncTimer();
       clearCommandPersistTimer();
       pendingCommandHistoryMeta = {};
+      autoStartDoneKey = null;
       const key = get().masterKey;
       if (!key) return;
       zeroizeBytes(key);
@@ -1459,6 +1570,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       clearAutoSyncTimer();
       clearCommandPersistTimer();
       pendingCommandHistoryMeta = {};
+      autoStartDoneKey = null;
       if (healthCheckTimer) {
         clearTimeout(healthCheckTimer);
         healthCheckTimer = null;
@@ -1474,10 +1586,13 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       for (const tid of activeTunnelIds) {
         await backend.stopTunnel(tid).catch(() => {});
       }
-      try {
-        await backend.deleteEncryptedVault();
-      } catch {
-        // Ignore if gateway offline
+      deleteLocalFallbackEncryptedVault();
+      if (canUseGatewayProtectedApi()) {
+        try {
+          await backend.deleteEncryptedVault();
+        } catch {
+          // Ignore if gateway offline
+        }
       }
       try {
         await backend.authLogout();
@@ -1528,7 +1643,13 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
           if (lifecycle !== "ready") return;
           if (masterKey && vaultSaltB64) {
             const blob = encryptPayload(masterKey, next, "terminvox-vault:v1");
-            await backend.saveEncryptedVault({ saltB64: vaultSaltB64, blob, updatedAt: Date.now() });
+            const payload: StoredVaultPayload = { saltB64: vaultSaltB64, blob, updatedAt: Date.now() };
+            if (canUseGatewayProtectedApi()) {
+              await backend.saveEncryptedVault(payload);
+              deleteLocalFallbackEncryptedVault();
+            } else {
+              saveLocalFallbackEncryptedVault(payload);
+            }
           } else if (!hasEncryptedVaultOnDisk) {
             safeStorageSet(PLAIN_VAULT_KEY, JSON.stringify(next));
           }
@@ -2547,6 +2668,7 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
     },
 
     refreshTunnels: async () => {
+      if (get().gatewayAuthRequired && !get().authUser && !backend.getAuthToken()) return;
       try {
         const list = await backend.listTunnels();
         set({ activeTunnels: list });
@@ -2555,14 +2677,57 @@ export const useTerminvoxStore = create<TerminvoxState>((set, get) => {
       }
     },
 
+    startAutoStartTunnels: () => {
+      if (autoStartInFlight) return autoStartInFlight;
+      const run = (async () => {
+        const st = get();
+        if (st.lifecycle !== "ready" || !canUseGatewayProtectedApi()) {
+          return { started: 0, failed: 0 };
+        }
+        const runKey = `${st.authUser?.id ?? "local"}:${st.snapshot.vaults[0]?.id ?? "vault"}`;
+        if (autoStartDoneKey === runKey) {
+          return { started: 0, failed: 0 };
+        }
+        autoStartDoneKey = runKey;
+        await get().refreshTunnels();
+        const latest = get();
+        const activeIds = new Set(latest.activeTunnels.map((t) => t.ruleId));
+        const liveHostIds = new Set(latest.snapshot.hosts.filter((h) => !h.deleted).map((h) => h.id));
+        const eligible = latest.snapshot.tunnels.filter(
+          (r) => !r.deleted && r.autoStart && !activeIds.has(r.id) && liveHostIds.has(r.hostId)
+        );
+        if (eligible.length === 0) {
+          return { started: 0, failed: 0 };
+        }
+        const results = await Promise.allSettled(eligible.map((r) => get().startTunnel(r)));
+        let started = 0;
+        let failed = 0;
+        for (const r of results) {
+          if (r.status === "fulfilled") started += 1;
+          else failed += 1;
+        }
+        return { started, failed };
+      })();
+      autoStartInFlight = run;
+      void run.finally(() => {
+        if (autoStartInFlight === run) autoStartInFlight = null;
+      });
+      return run;
+    },
+
     setSyncServerUrl: (url) => {
       set({ syncServerUrl: url });
       const trimmed = url.trim();
       if (!trimmed) return;
       try {
+        const prevOrigin = new URL(backend.getBaseUrl()).origin;
         const normalized = normalizeGatewayUrl(trimmed);
+        const nextOrigin = new URL(normalized).origin;
         backend.setBaseUrl(normalized);
         safeStorageSet(GATEWAY_URL_KEY, normalized);
+        if (prevOrigin !== nextOrigin) {
+          set({ gatewayAuthRequired: false, gatewayHostLocalDisabled: false });
+        }
         if (healthCheckTimer) clearTimeout(healthCheckTimer);
         healthCheckTimer = setTimeout(() => {
           healthCheckTimer = null;

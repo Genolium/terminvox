@@ -57,6 +57,8 @@ export function SettingsAccountModal() {
   const syncStatus = useTerminvoxStore((s) => s.syncStatus);
   const gatewayOnline = useTerminvoxStore((s) => s.gatewayOnline);
   const gatewayError = useTerminvoxStore((s) => s.gatewayError);
+  const gatewayAuthRequired = useTerminvoxStore((s) => s.gatewayAuthRequired);
+  const gatewayHostLocalDisabled = useTerminvoxStore((s) => s.gatewayHostLocalDisabled);
   const refreshGatewayHealth = useTerminvoxStore((s) => s.refreshGatewayHealth);
 
   const masterKey = useTerminvoxStore((s) => s.masterKey);
@@ -465,7 +467,11 @@ export function SettingsAccountModal() {
                     marginTop: 2,
                   }}
                 >
-                  <span>{gatewayOnline ? "● Шлюз онлайн и готов ко входу" : "● Шлюз пока недоступен"}</span>
+                  <span>
+                    {gatewayOnline
+                      ? `● Шлюз онлайн${gatewayAuthRequired ? " · защищённый режим VoxSync" : ""}${gatewayHostLocalDisabled ? " · Cloud Bastion" : ""}`
+                      : "● Шлюз пока недоступен"}
+                  </span>
                   {!gatewayOnline && gatewayError && (
                     <span style={{ color: "var(--tvx-muted)", fontFamily: "var(--tvx-mono)" }}>({gatewayError})</span>
                   )}
@@ -775,7 +781,7 @@ export function SettingsAccountModal() {
             <div style={{ display: "flex", gap: 8, alignItems: "end", flexWrap: "wrap" }}>
               <div style={{ flex: "1 1 170px", minWidth: 0, display: "flex", flexDirection: "column", gap: 4 }}>
                 <label htmlFor="sec-master-pw" style={{ fontSize: 12, color: "var(--tvx-muted)" }}>
-                  {masterKey ? "Новый мастер-пароль E2EE" : "Установить мастер-пароль E2EE (Scrypt + XChaCha20)"}
+                  {masterKey ? "Новый мастер-пароль" : "Мастер-пароль E2EE"}
                 </label>
                 <Input
                   id="sec-master-pw"
@@ -981,45 +987,47 @@ export function SettingsAccountModal() {
 
         {settingsTab === "themes" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Шрифт терминала: {terminalFontSize}px</span>
-                <Button size="sm" onClick={() => setTerminalFontSize(terminalFontSize - 1)}>
-                  A-
-                </Button>
-                <Button size="sm" onClick={() => setTerminalFontSize(terminalFontSize + 1)}>
-                  A+
-                </Button>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Шрифт терминала: {terminalFontSize}px</span>
+                  <Button size="sm" onClick={() => setTerminalFontSize(terminalFontSize - 1)}>
+                    A-
+                  </Button>
+                  <Button size="sm" onClick={() => setTerminalFontSize(terminalFontSize + 1)}>
+                    A+
+                  </Button>
+                </div>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, whiteSpace: "nowrap" }}>
+                  <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Мигающий курсор</span>
+                  <Switch aria-label="Мигающий курсор" checked={cursorBlink} onCheckedChange={setCursorBlink} />
+                </div>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, whiteSpace: "nowrap" }}>
+                  <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Подсветка синтаксиса</span>
+                  <Switch
+                    aria-label="Подсветка синтаксиса"
+                    checked={terminalSyntaxHighlight}
+                    onCheckedChange={setTerminalSyntaxHighlight}
+                  />
+                </div>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, whiteSpace: "nowrap" }}>
+                  <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Копировать выделение</span>
+                  <Switch
+                    aria-label="Копировать при выделении текста"
+                    checked={copyOnSelect}
+                    onCheckedChange={setCopyOnSelect}
+                  />
+                </div>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, whiteSpace: "nowrap" }}>
+                  <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>ПКМ — вставка</span>
+                  <Switch
+                    aria-label="Вставка правой кнопкой мыши"
+                    checked={rightClickPaste}
+                    onCheckedChange={setRightClickPaste}
+                  />
+                </div>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Мигающий курсор</span>
-                <Switch aria-label="Мигающий курсор" checked={cursorBlink} onCheckedChange={setCursorBlink} />
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Подсветка синтаксиса</span>
-                <Switch
-                  aria-label="Подсветка синтаксиса"
-                  checked={terminalSyntaxHighlight}
-                  onCheckedChange={setTerminalSyntaxHighlight}
-                />
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Копировать выделение</span>
-                <Switch
-                  aria-label="Копировать при выделении текста"
-                  checked={copyOnSelect}
-                  onCheckedChange={setCopyOnSelect}
-                />
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>ПКМ — вставка</span>
-                <Switch
-                  aria-label="Вставка правой кнопкой мыши"
-                  checked={rightClickPaste}
-                  onCheckedChange={setRightClickPaste}
-                />
-              </div>
-              <div style={{ flex: "1 1 180px", maxWidth: "100%" }}>
+              <div style={{ width: "100%" }}>
                 <SearchField aria-label="Поиск темы" size="sm" value={themeQuery} onValueChange={setThemeQuery} placeholder="Dracula, Nord..." />
               </div>
             </div>

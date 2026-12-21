@@ -9,6 +9,7 @@ import {
   resolveEffectiveHostConfig,
   TERMINVOX_THEMES,
 } from "@terminvox/core";
+import { isTauriEnvironment } from "@terminvox/transport";
 import { useIsMobile } from "../hooks/useIsMobile";
 import { backend, getActiveTabSessionId, useTerminvoxStore } from "../store/useTerminvoxStore";
 
@@ -99,6 +100,8 @@ function CommandPaletteDialog() {
   const syncNow = useTerminvoxStore((s) => s.syncNow);
   const masterKey = useTerminvoxStore((s) => s.masterKey);
   const authUser = useTerminvoxStore((s) => s.authUser);
+  const gatewayHostLocalDisabled = useTerminvoxStore((s) => s.gatewayHostLocalDisabled);
+  const localShellAvailable = isTauriEnvironment() || !gatewayHostLocalDisabled;
   const persistSnapshot = useTerminvoxStore((s) => s.persistSnapshot);
   const setSection = useTerminvoxStore((s) => s.setSection);
   const setActiveTab = useTerminvoxStore((s) => s.setActiveTab);
@@ -258,15 +261,19 @@ function CommandPaletteDialog() {
 
   const globalActions = useMemo(() => {
     const all = [
-      {
-        id: "action:local-shell",
-        label: "Новый локальный шелл",
-        hint: "Терминал",
-        run: async () => {
-          setPaletteOpen(false);
-          await openLocalShell("auto");
-        },
-      },
+      ...(localShellAvailable
+        ? [
+            {
+              id: "action:local-shell",
+              label: "Новый локальный шелл",
+              hint: "Терминал",
+              run: async () => {
+                setPaletteOpen(false);
+                await openLocalShell("auto");
+              },
+            },
+          ]
+        : []),
       {
         id: "action:sftp",
         label: "Открыть SFTP-менеджер",
@@ -347,6 +354,7 @@ function CommandPaletteDialog() {
   }, [
     authUser,
     effectiveQuery,
+    localShellAvailable,
     lockVault,
     masterKey,
     mode,
@@ -1005,15 +1013,17 @@ function CommandPaletteDialog() {
             }}
           >
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <Button
-                size="sm"
-                onClick={() => {
-                  setPaletteOpen(false);
-                  void runActionSafe(() => openLocalShell("auto"));
-                }}
-              >
-                Локальный шелл
-              </Button>
+              {localShellAvailable && (
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setPaletteOpen(false);
+                    void runActionSafe(() => openLocalShell("auto"));
+                  }}
+                >
+                  Локальный шелл
+                </Button>
+              )}
               <Button
                 size="sm"
                 onClick={() => {
@@ -1030,9 +1040,11 @@ function CommandPaletteDialog() {
               >
                 Синтаксис: {terminalSyntaxHighlight ? "Вкл" : "Выкл"}
               </Button>
-              <Button size="sm" onClick={() => void handleImportLocalConfig()}>
-                Импорт ~/.ssh/config
-              </Button>
+              {localShellAvailable && (
+                <Button size="sm" onClick={() => void handleImportLocalConfig()}>
+                  Импорт ~/.ssh/config
+                </Button>
+              )}
               <Button
                 size="sm"
                 onClick={() => {

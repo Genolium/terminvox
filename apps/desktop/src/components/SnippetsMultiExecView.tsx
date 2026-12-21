@@ -348,93 +348,97 @@ export function SnippetsMultiExecView() {
           </div>
         </div>
 
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-          <div style={{ flex: "1 1 130px", minWidth: 0 }}>
-            <Input
-              aria-label="Папка сниппета"
-              size="sm"
-              value={newFolder}
-              onValueChange={setNewFolder}
-              placeholder="Папка (Custom)"
-            />
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <div style={{ flex: "1 1 120px", minWidth: 0 }}>
+              <Input
+                aria-label="Папка сниппета"
+                size="sm"
+                value={newFolder}
+                onValueChange={setNewFolder}
+                placeholder="Папка (Custom)"
+              />
+            </div>
+            <div style={{ flex: "1.4 1 150px", minWidth: 0 }}>
+              <Input
+                aria-label="Название сниппета"
+                size="sm"
+                value={newName}
+                onValueChange={setNewName}
+                placeholder="Название сниппета"
+              />
+            </div>
+            <div style={{ flex: "1 1 140px", minWidth: 0 }}>
+              <Input
+                aria-label="Теги сниппета"
+                size="sm"
+                value={newTags}
+                onValueChange={setNewTags}
+                placeholder="Теги через запятую"
+              />
+            </div>
           </div>
-          <div style={{ flex: "1 1 150px", minWidth: 0 }}>
-            <Input
-              aria-label="Название сниппета"
-              size="sm"
-              value={newName}
-              onValueChange={setNewName}
-              placeholder="Название сниппета"
-            />
-          </div>
-          <div style={{ flex: "2 1 200px", minWidth: 0 }}>
-            <Input
-              aria-label="Команда сниппета"
-              size="sm"
-              value={newScript}
-              onValueChange={setNewScript}
-              placeholder="docker logs --tail {{lines=100}} {{app}}"
-            />
-          </div>
-          <div style={{ flex: "1 1 130px", minWidth: 0 }}>
-            <Input
-              aria-label="Теги сниппета"
-              size="sm"
-              value={newTags}
-              onValueChange={setNewTags}
-              placeholder="Теги через запятую"
-            />
-          </div>
-          <Button
-            size="sm"
-            variant="filled"
-            onClick={async () => {
-              const vaultId = defaultVaultId;
-              if (!newName.trim() || !newScript.trim()) {
-                setMultiError("Укажите название и команду сниппета.");
-                return;
-              }
-              if (!vaultId) return;
-              setMultiError(null);
-              try {
-                const tags = newTags
-                  .split(",")
-                  .map((t) => t.trim())
-                  .filter(Boolean)
-                  .slice(0, 10);
-                await upsertSnippet({
-                  id: editingSnippetId ?? undefined,
-                  vaultId,
-                  packageName: newFolder.trim() || "Custom",
-                  name: newName.trim(),
-                  script: newScript.trim(),
-                  tags,
-                });
-                setEditingSnippetId(null);
-                setNewName("");
-                setNewScript("");
-                setNewTags("");
-              } catch (err) {
-                setMultiError(err instanceof Error ? err.message : String(err));
-              }
-            }}
-          >
-            {editingSnippetId ? "Сохранить" : "Добавить"}
-          </Button>
-          {editingSnippetId && (
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <div style={{ flex: "1 1 260px", minWidth: 0 }}>
+              <Input
+                aria-label="Команда сниппета"
+                size="sm"
+                value={newScript}
+                onValueChange={setNewScript}
+                placeholder="docker logs --tail {{lines=100}} {{app}}"
+              />
+            </div>
             <Button
               size="sm"
-              onClick={() => {
-                setEditingSnippetId(null);
-                setNewName("");
-                setNewScript("");
-                setNewFolder("Custom");
-                setNewTags("");
+              variant="filled"
+              onClick={async () => {
+                const vaultId = defaultVaultId;
+                if (!newName.trim() || !newScript.trim()) {
+                  setMultiError("Укажите название и команду сниппета.");
+                  return;
+                }
+                if (!vaultId) return;
+                setMultiError(null);
+                try {
+                  const tags = newTags
+                    .split(",")
+                    .map((t) => t.trim())
+                    .filter(Boolean)
+                    .slice(0, 10);
+                  await upsertSnippet({
+                    id: editingSnippetId ?? undefined,
+                    vaultId,
+                    packageName: newFolder.trim() || "Custom",
+                    name: newName.trim(),
+                    script: newScript.trim(),
+                    tags,
+                  });
+                  setEditingSnippetId(null);
+                  setNewName("");
+                  setNewScript("");
+                  setNewTags("");
+                } catch (err) {
+                  setMultiError(err instanceof Error ? err.message : String(err));
+                }
               }}
             >
-              Отмена
+              {editingSnippetId ? "Сохранить" : "Добавить"}
             </Button>
-          )}
+            {editingSnippetId && (
+              <Button
+                size="sm"
+                onClick={() => {
+                  setEditingSnippetId(null);
+                  setNewName("");
+                  setNewScript("");
+                  setNewFolder("Custom");
+                  setNewTags("");
+                }}
+              >
+                Отмена
+              </Button>
+            )}
+          </div>
         </div>
 
         {snippets.length > 0 && (

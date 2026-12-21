@@ -5,11 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
 import { StringDecoder } from "node:string_decoder";
-import { parseOpenSshConfig, parseQuickConnect, TERMINVOX_THEMES } from "@terminvox/core";
+import { parseOpenSshConfig, parseQuickConnect, TERMINVOX_THEMES, type PortForwardRule } from "@terminvox/core";
 import { WsBridgeTransport, normalizeGatewayUrl, type SshConnectRequest } from "@terminvox/transport";
 
 const CLI_VERSION = "2.9.0";
 const MAX_PASSWORD_STDIN_BYTES = 4096;
+const MAX_SFTP_STREAM_BYTES = 512 * 1024 * 1024;
 
 const rawArgs = process.argv.slice(2);
 const dashDashIdx = rawArgs.indexOf("--");
@@ -306,6 +307,124 @@ async function writeFileAtomic(targetPath: string, data: string, mode: number): 
   }
 }
 
+async function writeFileAtomicBytes(targetPath: string, data: Uint8Array, mode: number): Promise<void> {
+  const tmp = `${targetPath}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  await fs.writeFile(tmp, data, { mode, flag: "wx" });
+  try {
+    await fs.rename(tmp, targetPath);
+  } catch (err) {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
+  if (process.platform !== "win32") {
+    await fs.chmod(targetPath, mode).catch(() => {});
+  }
+}
+
+function splitSpecTokens(specRaw: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let inBracket = false;
+  for (const ch of specRaw.trim()) {
+    if (ch === "[") {
+      if (inBracket) throw new Error(`Invalid bracketed address in tunnel spec "${stripAnsiControls(specRaw)}"`);
+      inBracket = true;
+      continue;
+    }
+    if (ch === "]") {
+      if (!inBracket) throw new Error(`Invalid bracketed address in tunnel spec "${stripAnsiControls(specRaw)}"`);
+      inBracket = false;
+      continue;
+    }
+    if (ch === ":" && !inBracket) {
+      tokens.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (inBracket) throw new Error(`Unclosed IPv6 bracket in tunnel spec "${stripAnsiControls(specRaw)}"`);
+  tokens.push(cur);
+  return tokens;
+}
+
+function parseTunnelSpec(
+  dirRaw: string,
+  specRaw: string
+): {
+  direction: PortForwardRule["direction"];
+  bindAddress: string;
+  localPort: number;
+  targetHost: string;
+  targetPort: number;
+} {
+  const normDir = dirRaw.trim().toLowerCase();
+  let direction: PortForwardRule["direction"];
+  if (normDir === "l" || normDir === "local" || normDir === "-l") {
+    direction = "local";
+  } else if (normDir === "r" || normDir === "remote" || normDir === "-r") {
+    direction = "remote";
+  } else if (normDir === "d" || normDir === "dynamic" || normDir === "socks" || normDir === "socks5" || normDir === "-d") {
+    direction = "dynamic";
+  } else {
+    throw new Error(`Invalid tunnel direction "${stripAnsiControls(dirRaw)}". Use L, R, or D.`);
+  }
+
+  const parts = splitSpecTokens(specRaw);
+  if (direction === "dynamic") {
+    if (parts.length === 1) {
+      return {
+        direction,
+        bindAddress: "127.0.0.1",
+        localPort: parseStrictPortOrThrow(parts[0], specRaw),
+        targetHost: "127.0.0.1",
+        targetPort: 0,
+      };
+    }
+    if (parts.length === 2 && parts[0]) {
+      return {
+        direction,
+        bindAddress: parts[0],
+        localPort: parseStrictPortOrThrow(parts[1], specRaw),
+        targetHost: "127.0.0.1",
+        targetPort: 0,
+      };
+    }
+    throw new Error(`Invalid SOCKS5 spec "${stripAnsiControls(specRaw)}". Use [bind:]port (e.g. 1080 or [::1]:1080).`);
+  }
+
+  if (parts.length === 3) {
+    const localPort = parseStrictPortOrThrow(parts[0], specRaw);
+    const targetHost = parts[1].trim();
+    const targetPort = parseStrictPortOrThrow(parts[2], specRaw);
+    if (!targetHost) throw new Error(`Missing target host in tunnel spec "${stripAnsiControls(specRaw)}"`);
+    return {
+      direction,
+      bindAddress: "127.0.0.1",
+      localPort,
+      targetHost,
+      targetPort,
+    };
+  }
+  if (parts.length === 4 && parts[0]) {
+    const bindAddress = parts[0].trim();
+    const localPort = parseStrictPortOrThrow(parts[1], specRaw);
+    const targetHost = parts[2].trim();
+    const targetPort = parseStrictPortOrThrow(parts[3], specRaw);
+    if (!targetHost) throw new Error(`Missing target host in tunnel spec "${stripAnsiControls(specRaw)}"`);
+    return {
+      direction,
+      bindAddress,
+      localPort,
+      targetHost,
+      targetPort,
+    };
+  }
+  throw new Error(
+    `Invalid tunnel spec "${stripAnsiControls(specRaw)}". Use [bind:]localPort:targetHost:targetPort.`
+  );
+}
+
 function parseConnectionFlags(inputArgs: string[]): {
   positional: string[];
   identityPath?: string;
@@ -344,8 +463,8 @@ Usage:
                                                        Run a command across one or more SSH hosts
   tvx ssh-copy-id <u@h[:p]> [pubKeyPath] [-i key] [--password pw|-]
                                                        Install an SSH public key onto a remote host
-  tvx sftp <ls|cat|mkdir|rm|chmod> <u@h[:p]> <path> [mode] [-i key] [--password pw|-]
-                                                       Run quick SFTP operations via gateway
+  tvx sftp <ls|cat|get|put|mkdir|rm|chmod> <u@h[:p]> <path> [arg] [-i key] [--password pw|-]
+                                                       Run quick/streaming SFTP operations via gateway
   tvx register <email> [password|-]                    Register a VoxSync account (supports TVX_PASSWORD or stdin)
   tvx login <email> [password|-]                       Sign in to VoxSync (supports TVX_PASSWORD or stdin)
   tvx whoami                                           Show current authenticated user & active devices
@@ -354,6 +473,8 @@ Usage:
   tvx revoke <sessionId>                               Revoke a specific device session ID
   tvx audit [--limit N] [--action PREFIX]              List recent connection & auth audit events
   tvx tunnels [--json]                                 List active SSH port-forwarding tunnels
+  tvx tunnel start <L|R|D> <u@h[:p]> <spec> [--label name] [-i key] [--password pw|-]
+                                                       Start an SSH tunnel (-L/-R/-D SOCKS5) via gateway
   tvx tunnel stop <ruleId>                             Stop an active SSH tunnel by rule ID
   tvx themes [query] [--json]                          List built-in terminal color themes
   tvx ai [--] <prompt...>                              Ask VoxAI (uses TVX_AI_PROVIDER/TVX_AI_KEY/TVX_AI_MODEL)
@@ -486,12 +607,18 @@ async function main() {
       case "doctor": {
         const report: Record<string, unknown> = { gatewayUrl, ok: false, cliVersion: CLI_VERSION };
         const lines: string[] = [`Gateway URL: ${stripAnsiControls(gatewayUrl)}`];
+        let gatewayAuthRequired = false;
         try {
           const h = await transport.health();
           report.ok = true;
           report.gateway = h;
+          gatewayAuthRequired = Boolean(h.authRequired);
+          const caps: string[] = [];
+          if (h.authRequired) caps.push("authRequired=true");
+          if (h.hostLocalDisabled) caps.push("hostLocalDisabled=true");
+          const capsStr = caps.length > 0 ? `, ${caps.join(", ")}` : "";
           lines.push(
-            `[OK] Gateway healthy (v${stripAnsiControls(h.version)}, platform=${stripAnsiControls(h.platform)})`
+            `[OK] Gateway healthy (v${stripAnsiControls(h.version)}, platform=${stripAnsiControls(h.platform)}${capsStr})`
           );
         } catch (err) {
           const msg = stripAnsiControls(err instanceof Error ? err.message : String(err));
@@ -512,6 +639,9 @@ async function main() {
             report.tokenError = msg;
             lines.push(`[WARN] Saved CLI token invalid/expired: ${msg}`);
           }
+        } else if (gatewayAuthRequired) {
+          report.authWarning = "Gateway requires VoxSync authentication";
+          lines.push(`[WARN] Gateway requires VoxSync authentication (run: tvx login <email>)`);
         } else {
           lines.push(`[INFO] No saved CLI token at ${stripAnsiControls(tokenFile)}`);
         }
@@ -638,15 +768,22 @@ async function main() {
 
       case "sftp": {
         const parsed = parseConnectionFlags(args.slice(1));
-        const [sub, targetRaw, remotePath, modeArg] = parsed.positional;
-        if (!sub || !targetRaw || !remotePath) {
-          throw new Error("Usage: tvx sftp <ls|cat|mkdir|rm|chmod> <user@host[:port]> <remotePath> [mode] [-i key] [--password pw|-]");
+        const [sub, targetRaw, arg3, arg4] = parsed.positional;
+        if (!sub || !targetRaw || !arg3) {
+          throw new Error(
+            "Usage: tvx sftp <ls|cat|get|put|mkdir|rm|chmod> <user@host[:port]> <path> [localOrRemotePath|mode] [-i key] [--password pw|-]"
+          );
         }
-        if (!["ls", "cat", "mkdir", "rm", "chmod"].includes(sub)) {
-          throw new Error(`Unsupported sftp operation "${stripAnsiControls(sub)}". Use ls, cat, mkdir, rm, or chmod.`);
+        if (!["ls", "cat", "get", "put", "mkdir", "rm", "chmod"].includes(sub)) {
+          throw new Error(
+            `Unsupported sftp operation "${stripAnsiControls(sub)}". Use ls, cat, get, put, mkdir, rm, or chmod.`
+          );
         }
-        if (sub === "chmod" && !modeArg) {
-          throw new Error("Usage: tvx sftp chmod <user@host[:port]> <remotePath> <octalMode>");
+        if (sub === "chmod" && !arg4) {
+          throw new Error("Usage: tvx sftp chmod <user@host[:p]> <remotePath> <octalMode>");
+        }
+        if (sub === "put" && !arg4) {
+          throw new Error("Usage: tvx sftp put <user@host[:p]> <localPath> <remotePath>");
         }
         const endpoint = parseUserHostEndpoint(targetRaw, parsed.userOverride);
         const host = await buildSshHostConfig(endpoint, {
@@ -658,25 +795,61 @@ async function main() {
         await transport.openSsh({ sessionId, host });
         try {
           if (sub === "ls") {
-            const res = await transport.sftpList(sessionId, remotePath);
+            const res = await transport.sftpList(sessionId, arg3);
             const lines = res.entries.map((e) => {
               const kind = e.isDirectory ? "d" : e.isSymlink ? "l" : "-";
               return `${kind} ${stripAnsiControls(e.modeOctal)} ${String(e.size).padStart(10)} ${stripAnsiControls(e.name)}`;
             });
             printOutput(res, lines.join("\n"));
           } else if (sub === "cat") {
-            const res = await transport.sftpReadFile(sessionId, remotePath, "utf8");
+            const res = await transport.sftpReadFile(sessionId, arg3, "utf8");
             if (jsonMode) printOutput(res);
             else process.stdout.write(stripAnsiKeepNewlines(res.content));
+          } else if (sub === "get") {
+            const remotePath = arg3;
+            let destPath: string;
+            if (arg4) {
+              destPath = path.resolve(expandTilde(arg4));
+            } else {
+              const base = path.posix.basename(remotePath.replace(/\\/g, "/"));
+              if (!base || base === "." || base === ".." || base.includes("/") || base.includes("\\")) {
+                throw new Error(`Cannot derive local filename from remote path "${stripAnsiControls(remotePath)}"; pass [localPath]`);
+              }
+              destPath = path.resolve(process.cwd(), base);
+            }
+            const blob = await transport.sftpDownloadBlob(sessionId, remotePath);
+            const bytes = Buffer.from(await blob.arrayBuffer());
+            await fs.mkdir(path.dirname(destPath), { recursive: true });
+            await writeFileAtomicBytes(destPath, bytes, 0o600);
+            printOutput(
+              { ok: true, remotePath, localPath: destPath, bytes: bytes.length },
+              `Downloaded ${stripAnsiControls(remotePath)} -> ${stripAnsiControls(destPath)} (${bytes.length} bytes)`
+            );
+          } else if (sub === "put") {
+            const localPath = path.resolve(expandTilde(arg3));
+            const remotePath = arg4;
+            const st = await fs.stat(localPath);
+            if (!st.isFile()) {
+              throw new Error(`Local path is not a file: "${stripAnsiControls(localPath)}"`);
+            }
+            if (st.size > MAX_SFTP_STREAM_BYTES) {
+              throw new Error(`Local file exceeds streaming SFTP limit (512 MiB): ${st.size} bytes`);
+            }
+            const data = await fs.readFile(localPath);
+            const res = await transport.sftpUploadBlob(sessionId, remotePath, data);
+            printOutput(
+              { ok: true, localPath, remotePath, bytes: res.bytes },
+              `Uploaded ${stripAnsiControls(localPath)} -> ${stripAnsiControls(remotePath)} (${res.bytes} bytes)`
+            );
           } else if (sub === "mkdir") {
-            await transport.sftpMkdir(sessionId, remotePath);
-            printOutput({ ok: true, path: remotePath }, `Created ${stripAnsiControls(remotePath)}`);
+            await transport.sftpMkdir(sessionId, arg3);
+            printOutput({ ok: true, path: arg3 }, `Created ${stripAnsiControls(arg3)}`);
           } else if (sub === "rm") {
-            await transport.sftpDelete(sessionId, remotePath, false);
-            printOutput({ ok: true, path: remotePath }, `Deleted ${stripAnsiControls(remotePath)}`);
+            await transport.sftpDelete(sessionId, arg3, false);
+            printOutput({ ok: true, path: arg3 }, `Deleted ${stripAnsiControls(arg3)}`);
           } else if (sub === "chmod") {
-            await transport.sftpChmod(sessionId, remotePath, modeArg);
-            printOutput({ ok: true, path: remotePath, mode: modeArg }, `Changed mode of ${stripAnsiControls(remotePath)} to ${stripAnsiControls(modeArg)}`);
+            await transport.sftpChmod(sessionId, arg3, arg4);
+            printOutput({ ok: true, path: arg3, mode: arg4 }, `Changed mode of ${stripAnsiControls(arg3)} to ${stripAnsiControls(arg4)}`);
           }
         } finally {
           await transport.closeSession(sessionId).catch(() => {});
@@ -731,13 +904,63 @@ async function main() {
 
       case "tunnel": {
         const sub = args[1];
-        const ruleId = args[2];
-        if (sub !== "stop" || !ruleId) {
-          throw new Error("Usage: tvx tunnel stop <ruleId>");
+        if (sub === "stop") {
+          const ruleId = args[2];
+          if (!ruleId) {
+            throw new Error("Usage: tvx tunnel stop <ruleId>");
+          }
+          await transport.stopTunnel(ruleId);
+          printOutput({ stopped: ruleId }, `Stopped tunnel ${stripAnsiControls(ruleId)}`);
+          return;
         }
-        await transport.stopTunnel(ruleId);
-        printOutput({ stopped: ruleId }, `Stopped tunnel ${stripAnsiControls(ruleId)}`);
-        return;
+        if (sub === "start") {
+          const rawTail = args.slice(2);
+          let customLabel: string | undefined;
+          const filteredTail: string[] = [];
+          for (let i = 0; i < rawTail.length; i += 1) {
+            if (rawTail[i] === "--label" && rawTail[i + 1]) {
+              customLabel = rawTail[++i];
+            } else {
+              filteredTail.push(rawTail[i]);
+            }
+          }
+          const parsed = parseConnectionFlags(filteredTail);
+          const [dirRaw, targetRaw, specRaw] = parsed.positional;
+          if (!dirRaw || !targetRaw || !specRaw) {
+            throw new Error(
+              "Usage: tvx tunnel start <L|R|D> <user@host[:port]> <spec> [--label name] [-i key] [--password pw|-]"
+            );
+          }
+          const spec = parseTunnelSpec(dirRaw, specRaw);
+          const endpoint = parseUserHostEndpoint(targetRaw, parsed.userOverride);
+          const host = await buildSshHostConfig(endpoint, {
+            identityPath: parsed.identityPath,
+            passwordArg: parsed.passwordArg,
+            askPasswordIfMissing: true,
+          });
+          const now = Date.now();
+          const rule: PortForwardRule = {
+            id: `tvx_tun_${crypto.randomBytes(6).toString("hex")}`,
+            vaultId: "cli",
+            label: customLabel || `${spec.direction.toUpperCase()} ${spec.localPort}`,
+            hostId: "cli",
+            direction: spec.direction,
+            bindAddress: spec.bindAddress,
+            localPort: spec.localPort,
+            targetHost: spec.targetHost,
+            targetPort: spec.targetPort,
+            autoStart: false,
+            updatedAt: now,
+            hlc: `${now}:0:cli`,
+          };
+          const started = await transport.startTunnel(rule, host);
+          printOutput(
+            started,
+            `Started tunnel ${stripAnsiControls(started.ruleId)}: ${stripAnsiControls(started.direction.toUpperCase())} ${stripAnsiControls(started.bindAddress)}:${started.localPort} -> ${stripAnsiControls(started.targetHost)}:${started.targetPort}`
+          );
+          return;
+        }
+        throw new Error("Usage: tvx tunnel <start|stop> ...");
       }
 
       case "ai": {

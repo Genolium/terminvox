@@ -171,6 +171,25 @@ const TerminalPane = memo(function TerminalPane({
     [customThemes]
   );
   const isFocused = activePaneId === paneId;
+  const wasFocusedRef = useRef(isFocused);
+
+  // Move xterm keyboard focus when switching split panes via Alt+[ / Alt+] or programmatic selection
+  useEffect(() => {
+    const transitioned = isFocused && !wasFocusedRef.current;
+    wasFocusedRef.current = isFocused;
+    if (
+      transitioned &&
+      isVisible &&
+      !searchOpen &&
+      !aiOpen &&
+      !historyOpen &&
+      !snippetPickerOpen &&
+      !replayOpen &&
+      !shareOpen
+    ) {
+      termRef.current?.focus();
+    }
+  }, [isFocused, isVisible, searchOpen, aiOpen, historyOpen, snippetPickerOpen, replayOpen, shareOpen]);
 
   const runPasteWithSafety = useCallback(
     (text: string) => {
@@ -1257,6 +1276,9 @@ export function TerminalWorkspace() {
   const renameTab = useTerminvoxStore((s) => s.renameTab);
   const closeTab = useTerminvoxStore((s) => s.closeTab);
   const openLocalShell = useTerminvoxStore((s) => s.openLocalShell);
+  const gatewayHostLocalDisabled = useTerminvoxStore((s) => s.gatewayHostLocalDisabled);
+  const localShellAvailable = isTauriEnvironment() || !gatewayHostLocalDisabled;
+  const setActivePane = useTerminvoxStore((s) => s.setActivePane);
   const setSection = useTerminvoxStore((s) => s.setSection);
   const setPaletteOpen = useTerminvoxStore((s) => s.setPaletteOpen);
   const saveWorkspacePreset = useTerminvoxStore((s) => s.saveWorkspacePreset);
@@ -1277,6 +1299,26 @@ export function TerminalWorkspace() {
       [tId]: prev[tId] === pId ? null : pId,
     }));
   }, []);
+
+  // Alt+[ / Alt+] cycles focus between split panes in the active tab
+  useEffect(() => {
+    if (section !== "shell") return;
+    const active = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
+    if (!active) return;
+    const leaves = collectLeafPanes(active.root);
+    if (leaves.length < 2) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (e.code !== "BracketLeft" && e.code !== "BracketRight") return;
+      e.preventDefault();
+      const idx = Math.max(0, leaves.findIndex((l) => l.paneId === active.activePaneId));
+      const nextIdx =
+        e.code === "BracketLeft" ? (idx - 1 + leaves.length) % leaves.length : (idx + 1) % leaves.length;
+      setActivePane(leaves[nextIdx].paneId);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [activeTabId, section, setActivePane, tabs]);
 
   // Ctrl+Tab / Ctrl+Shift+Tab switches workspace tabs when shell view is active
   useEffect(() => {
@@ -1314,24 +1356,30 @@ export function TerminalWorkspace() {
           </p>
         </div>
         <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", justifyContent: "center" }}>
-          <Select
-            aria-label="Профиль шелла"
-            size="sm"
-            value={newShellChoice}
-            onValueChange={(v) => setNewShellChoice(v as typeof newShellChoice)}
-            items={[
-              { value: "auto", label: "Авто (Shell)" },
-              { value: "pwsh", label: "PowerShell" },
-              { value: "wsl", label: "WSL" },
-              { value: "cmd", label: "CMD" },
-              { value: "bash", label: "Bash" },
-              { value: "zsh", label: "Zsh" },
-            ]}
-          />
-          <Button variant="filled" onClick={() => void openLocalShell(newShellChoice)}>
-            + Локальный терминал
+          {localShellAvailable && (
+            <>
+              <Select
+                aria-label="Профиль шелла"
+                size="sm"
+                value={newShellChoice}
+                onValueChange={(v) => setNewShellChoice(v as typeof newShellChoice)}
+                items={[
+                  { value: "auto", label: "Авто (Shell)" },
+                  { value: "pwsh", label: "PowerShell" },
+                  { value: "wsl", label: "WSL" },
+                  { value: "cmd", label: "CMD" },
+                  { value: "bash", label: "Bash" },
+                  { value: "zsh", label: "Zsh" },
+                ]}
+              />
+              <Button variant="filled" onClick={() => void openLocalShell(newShellChoice)}>
+                + Локальный терминал
+              </Button>
+            </>
+          )}
+          <Button variant={localShellAvailable ? "glass" : "filled"} onClick={() => setSection("hosts")}>
+            Перейти к Хостам
           </Button>
-          <Button onClick={() => setSection("hosts")}>Перейти к Хостам</Button>
           <Button onClick={() => setPaletteOpen(true)}>⌘K Быстрый вход</Button>
         </div>
       </div>
@@ -1492,9 +1540,11 @@ export function TerminalWorkspace() {
               </div>
             );
           })}
-          <Button size="sm" style={{ whiteSpace: "nowrap", flexShrink: 0 }} onClick={() => void openLocalShell("auto")}>
-            + Вкладка
-          </Button>
+          {localShellAvailable && (
+            <Button size="sm" style={{ whiteSpace: "nowrap", flexShrink: 0 }} onClick={() => void openLocalShell("auto")}>
+              + Вкладка
+            </Button>
+          )}
           <Button size="sm" style={{ whiteSpace: "nowrap", flexShrink: 0 }} onClick={() => setPaletteOpen(true)}>
             {isMobile ? "+ Хост" : "+ Хост (⌘K)"}
           </Button>

@@ -494,3 +494,85 @@ test("Sprint 3: normalizeGatewayUrl rejects control chars; setAuthToken reconnec
     }
   );
 });
+
+test("WsBridgeTransport skips WebSocket until authenticated when health reports authRequired=true", async () => {
+  const sockets = [];
+
+  class AuthGatedWebSocket {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    readyState = 0;
+    listeners = new Map();
+    sent = [];
+
+    constructor(url) {
+      this.url = url;
+      sockets.push(this);
+    }
+
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+
+    removeEventListener(type, fn) {
+      const list = this.listeners.get(type);
+      if (!list) return;
+      this.listeners.set(type, list.filter((item) => item !== fn));
+    }
+
+    emit(type, payload) {
+      for (const fn of [...(this.listeners.get(type) ?? [])]) {
+        fn(payload);
+      }
+    }
+
+    send(raw) {
+      this.sent.push(JSON.parse(raw));
+    }
+
+    close() {
+      this.readyState = 3;
+      this.emit("close", { code: 1000 });
+    }
+  }
+
+  await withGlobals(
+    {
+      window: { location: { protocol: "https:" } },
+      WebSocket: AuthGatedWebSocket,
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            version: "2.9.0",
+            platform: "linux",
+            cwd: "/",
+            authRequired: true,
+            hostLocalDisabled: true,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        ),
+    },
+    async () => {
+      const transport = new WsBridgeTransport("https://terminvox.example.com", null);
+      const h = await transport.health();
+      assert.equal(h.ok, true);
+      assert.equal(h.authRequired, true);
+      assert.equal(h.hostLocalDisabled, true);
+      assert.equal(sockets.length, 0);
+
+      const off = transport.onEvent(() => {});
+      assert.equal(sockets.length, 0, "onEvent must not open unauthenticated WS when authRequired=true");
+
+      transport.setAuthToken("valid-tok");
+      assert.equal(sockets.length, 1, "setAuthToken must immediately open WS after auth");
+      sockets[0].readyState = 1;
+      sockets[0].emit("open", {});
+      assert.deepEqual(sockets[0].sent[0], { type: "auth", token: "valid-tok" });
+
+      off();
+      transport.dispose();
+    }
+  );
+});

@@ -168,6 +168,12 @@ export function DualPaneSftpView() {
     }))
   );
   const section = useTerminvoxStore((s) => s.section);
+  const gatewayHostLocalDisabled = useTerminvoxStore((s) => s.gatewayHostLocalDisabled);
+  const gatewayAuthRequired = useTerminvoxStore((s) => s.gatewayAuthRequired);
+  const authUser = useTerminvoxStore((s) => s.authUser);
+  const openSettings = useTerminvoxStore((s) => s.openSettings);
+  const hostLocalBlocked = gatewayHostLocalDisabled && !isNativeDesktop();
+  const authNeeded = gatewayAuthRequired && !authUser;
   const sessionsMap = useTerminvoxStore((s) => s.sessions);
   const sshSessions = useMemo(
     () =>
@@ -211,7 +217,7 @@ export function DualPaneSftpView() {
   const [rightFilter, setRightFilter] = useState("");
   const [showHidden, setShowHidden] = useState(true);
   const [mobilePane, setMobilePane] = useState<"left" | "right">(() => (sshSessions.length > 0 ? "right" : "left"));
-  const [localFsCloudDisabled, setLocalFsCloudDisabled] = useState(false);
+  const [localFsCloudDisabled, setLocalFsCloudDisabled] = useState(() => hostLocalBlocked);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [statusIsError, setStatusIsError] = useState(false);
   const [dragHoverSide, setDragHoverSide] = useState<"left" | "right" | null>(null);
@@ -345,8 +351,25 @@ export function DualPaneSftpView() {
     }
   }, [sftpInitialHostId, clearSftpInitialHostId, sshSessions, rightSource]);
 
+  useEffect(() => {
+    if (hostLocalBlocked) {
+      setLocalFsCloudDisabled(true);
+    }
+  }, [hostLocalBlocked]);
+
   const loadPane = async (side: "left" | "right", source: string, pathVal: string) => {
     if (!source || source.startsWith("host:")) return;
+    if (source === "local" && hostLocalBlocked) {
+      setLocalFsCloudDisabled(true);
+      if (side === "left") setLeftEntries([]);
+      else setRightEntries([]);
+      return;
+    }
+    if (authNeeded) {
+      if (side === "left") setLeftEntries([]);
+      else setRightEntries([]);
+      return;
+    }
     const seq = (loadSeqRef.current[side] += 1);
     try {
       let res: { path: string; entries: SftpEntry[] };
@@ -408,7 +431,7 @@ export function DualPaneSftpView() {
       return;
     }
     void loadPane("left", leftSource, leftPath);
-  }, [leftSource]);
+  }, [leftSource, authNeeded, hostLocalBlocked]);
 
   useEffect(() => {
     if (skipAutoLoadRef.current.right) {
@@ -416,7 +439,7 @@ export function DualPaneSftpView() {
       return;
     }
     if (rightSource) void loadPane("right", rightSource, rightPath);
-  }, [rightSource]);
+  }, [rightSource, authNeeded, hostLocalBlocked]);
 
   const openRemoteEditor = async (side: "left" | "right", sessionId: string, entry: SftpEntry) => {
     if (entry.isDirectory) return;
@@ -738,7 +761,7 @@ export function DualPaneSftpView() {
           }}
         >
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-            <div style={{ minWidth: isMobile ? "100%" : 190 }}>
+            <div style={{ minWidth: isMobile ? "100%" : 210 }}>
               <Select
                 aria-label={`Источник ${side}`}
                 size="sm"
@@ -932,7 +955,30 @@ export function DualPaneSftpView() {
         </div>
 
         <div style={{ flex: 1, overflowY: "auto", padding: "4px 8px" }}>
-          {!source ? (
+          {authNeeded ? (
+            <div
+              style={{
+                padding: 28,
+                textAlign: "center",
+                fontSize: 13,
+                color: "var(--tvx-muted)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 12,
+                alignItems: "center",
+                justifyContent: "center",
+                height: "100%",
+              }}
+            >
+              <strong style={{ color: "var(--tvx-text)", fontSize: 13.5 }}>Требуется вход в VoxSync</strong>
+              <span style={{ maxWidth: 360, lineHeight: 1.5 }}>
+                Этот шлюз работает в защищённом режиме. Войдите в аккаунт VoxSync, чтобы просматривать и передавать файлы по SFTP.
+              </span>
+              <Button size="sm" variant="filled" onClick={() => openSettings("account")}>
+                Войти в VoxSync
+              </Button>
+            </div>
+          ) : !source ? (
             <div style={{ padding: 28, textAlign: "center", fontSize: 13, color: "var(--tvx-muted)", display: "flex", flexDirection: "column", gap: 10, alignItems: "center" }}>
               <span>
                 {savedHosts.length === 0
@@ -1217,8 +1263,10 @@ export function DualPaneSftpView() {
               {statusMessage}
             </span>
           )}
-          <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Скрытые файлы</span>
-          <Switch aria-label="Показывать скрытые файлы" checked={showHidden} onCheckedChange={setShowHidden} />
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0, whiteSpace: "nowrap" }}>
+            <span style={{ fontSize: 12.5, color: "var(--tvx-muted)" }}>Скрытые файлы</span>
+            <Switch aria-label="Показывать скрытые файлы" checked={showHidden} onCheckedChange={setShowHidden} />
+          </div>
         </div>
       </div>
 

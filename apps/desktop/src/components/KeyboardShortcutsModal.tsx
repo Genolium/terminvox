@@ -20,6 +20,8 @@ const SHORTCUT_GROUPS: Array<{
       { keys: "Ctrl + F", description: "Поиск по буферу вывода (RegEx / Aa / счётчик совпадений)" },
       { keys: "Ctrl + I", description: "Вызвать VoxAI помощник с контекстом вывода" },
       { keys: "Ctrl + Shift + D / E", description: "Вертикальный / горизонтальный сплит панели" },
+      { keys: "Alt + [ / ]", description: "Переключение фокуса между сплит-панелями" },
+      { keys: "Ctrl + Shift + S", description: "Быстрая вставка сниппета с параметрами" },
       { keys: "Ctrl + Shift + Enter", description: "Развернуть активную панель (режим фокуса) / вернуть" },
       { keys: "Ctrl + Shift + C / V", description: "Копировать выделение / вставить из буфера (с защитой)" },
       { keys: "Ctrl + Shift + R / W", description: "Переподключить / закрыть активную панель" },

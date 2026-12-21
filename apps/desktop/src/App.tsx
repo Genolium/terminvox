@@ -111,6 +111,9 @@ export function App() {
   const masterKey = useTerminvoxStore((s) => s.masterKey);
   const authUser = useTerminvoxStore((s) => s.authUser);
   const gatewayOnline = useTerminvoxStore((s) => s.gatewayOnline);
+  const gatewayAuthRequired = useTerminvoxStore((s) => s.gatewayAuthRequired);
+  const hasAutoStartTunnels = useTerminvoxStore((s) => s.snapshot.tunnels.some((t) => !t.deleted && t.autoStart));
+  const startAutoStartTunnels = useTerminvoxStore((s) => s.startAutoStartTunnels);
   const refreshGatewayHealth = useTerminvoxStore((s) => s.refreshGatewayHealth);
   const syncNow = useTerminvoxStore((s) => s.syncNow);
   const lockVault = useTerminvoxStore((s) => s.lockVault);
@@ -290,6 +293,13 @@ export function App() {
     window.addEventListener("online", onOnline);
     return () => window.removeEventListener("online", onOnline);
   }, [refreshGatewayHealth]);
+
+  // Launch configured autoStart SSH tunnels once vault is ready & gateway is accessible
+  useEffect(() => {
+    if (lifecycle !== "ready" || !gatewayOnline || !hasAutoStartTunnels) return;
+    if (gatewayAuthRequired && !authUser) return;
+    void startAutoStartTunnels();
+  }, [lifecycle, gatewayOnline, gatewayAuthRequired, authUser, hasAutoStartTunnels, startAutoStartTunnels]);
 
   if (activeMultiplayerRoomId) {
     return (

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Checkbox, Dialog, Input, Modal, SearchField, Select } from "glisse";
 import { LayoutGrid, List, Star, Wifi } from "lucide-react";
 import { exportHostsToOpenSshConfig, resolveEffectiveHostConfig, TERMINVOX_THEMES, type EnvironmentKind, type HostGroup } from "@terminvox/core";
+import { isTauriEnvironment } from "@terminvox/transport";
 import { useIsMobile } from "../hooks/useIsMobile";
 import { useTerminvoxStore } from "../store/useTerminvoxStore";
 import { copyTextSafe } from "../utils/clipboard";
@@ -29,6 +30,8 @@ export function HostsVaultView() {
   const openHostSession = useTerminvoxStore((s) => s.openHostSession);
   const openHostInSftp = useTerminvoxStore((s) => s.openHostInSftp);
   const openLocalShell = useTerminvoxStore((s) => s.openLocalShell);
+  const gatewayHostLocalDisabled = useTerminvoxStore((s) => s.gatewayHostLocalDisabled);
+  const localShellAvailable = isTauriEnvironment() || !gatewayHostLocalDisabled;
   const upsertGroup = useTerminvoxStore((s) => s.upsertGroup);
   const deleteGroup = useTerminvoxStore((s) => s.deleteGroup);
   const launchWorkspacePreset = useTerminvoxStore((s) => s.launchWorkspacePreset);
@@ -412,9 +415,11 @@ export function HostsVaultView() {
               </Button>
             </>
           )}
-          <Button size="sm" onClick={() => void openLocalShell("auto")}>
-            Локальный шелл
-          </Button>
+          {localShellAvailable && (
+            <Button size="sm" onClick={() => void openLocalShell("auto")}>
+              Локальный шелл
+            </Button>
+          )}
           <Button size="sm" variant="filled" onClick={() => openHostModal(null)}>
             + Новый хост
           </Button>
@@ -681,7 +686,9 @@ export function HostsVaultView() {
               + Добавить SSH-сервер
             </Button>
             <Button onClick={() => openHostModal(null, "import")}>Импорт ~/.ssh/config / PuTTY</Button>
-            <Button onClick={() => void openLocalShell("auto")}>Открыть локальный терминал</Button>
+            {localShellAvailable && (
+              <Button onClick={() => void openLocalShell("auto")}>Открыть локальный терминал</Button>
+            )}
           </div>
         </div>
       ) : isMobile ? (

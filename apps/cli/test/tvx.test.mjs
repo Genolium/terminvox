@@ -478,3 +478,167 @@ test("Sprint 3: keygen overwrite/hide-private, probe strict/invalid/--from-ssh-c
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("tvx doctor warns on authRequired, sftp put/get round-trips binary, and tunnel start parses L/D specs", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "tvx-cli-s7-"));
+  const uploaded = new Map();
+  const startedRules = [];
+  let closedSessions = 0;
+
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url || "/", "http://127.0.0.1");
+    if (u.pathname === "/api/health" && req.method === "GET") {
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          ok: true,
+          version: "2.9.0",
+          platform: "linux",
+          cwd: "/",
+          authRequired: true,
+          hostLocalDisabled: true,
+        })
+      );
+      return;
+    }
+    if (u.pathname === "/api/sessions/ssh" && req.method === "POST") {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ sessionId: "cli_s7", kind: "ssh" }));
+      return;
+    }
+    if (u.pathname.startsWith("/api/sessions/") && req.method === "DELETE") {
+      closedSessions += 1;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ closed: true }));
+      return;
+    }
+    if (u.pathname === "/api/sftp/upload-stream" && req.method === "POST") {
+      const remotePath = u.searchParams.get("path") || "";
+      const chunks = [];
+      req.on("data", (d) => chunks.push(d));
+      req.on("end", () => {
+        const buf = Buffer.concat(chunks);
+        uploaded.set(remotePath, buf);
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ ok: true, bytes: buf.length }));
+      });
+      return;
+    }
+    if (u.pathname === "/api/sftp/download-stream" && req.method === "GET") {
+      const remotePath = u.searchParams.get("path") || "";
+      const buf = uploaded.get(remotePath);
+      if (!buf) {
+        res.statusCode = 404;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ error: "Not found" }));
+        return;
+      }
+      res.setHeader("Content-Type", "application/octet-stream");
+      res.setHeader("Content-Length", String(buf.length));
+      res.end(buf);
+      return;
+    }
+    if (u.pathname === "/api/tunnels/start" && req.method === "POST") {
+      let body = "";
+      req.on("data", (d) => (body += d.toString("utf8")));
+      req.on("end", () => {
+        const parsed = JSON.parse(body || "{}");
+        startedRules.push(parsed.rule);
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            ruleId: parsed.rule.id,
+            label: parsed.rule.label,
+            direction: parsed.rule.direction,
+            bindAddress: parsed.rule.bindAddress,
+            localPort: parsed.rule.localPort,
+            targetHost: parsed.rule.targetHost,
+            targetPort: parsed.rule.targetPort,
+            status: "active",
+            activeConnections: 0,
+            bytesRx: 0,
+            bytesTx: 0,
+          })
+        );
+      });
+      return;
+    }
+    res.statusCode = 404;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ error: "Not found" }));
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const env = { HOME: tmpDir, USERPROFILE: tmpDir, TERMINVOX_GATEWAY_URL: `http://127.0.0.1:${port}` };
+
+  try {
+    // 1. doctor warns when authRequired=true and no token saved
+    const docJsonRes = await runTvx(["doctor", "--json"], env);
+    assert.equal(docJsonRes.code, 0);
+    const doc = JSON.parse(docJsonRes.stdout);
+    assert.equal(doc.gateway.authRequired, true);
+    assert.equal(doc.gateway.hostLocalDisabled, true);
+    assert.match(doc.authWarning || "", /requires VoxSync authentication/i);
+
+    const docHuman = await runTvx(["doctor"], env);
+    assert.equal(docHuman.code, 0);
+    assert.match(docHuman.stdout, /authRequired=true/);
+    assert.match(docHuman.stdout, /tvx login/);
+
+    // 2. sftp put/get binary round-trip
+    const srcBin = path.join(tmpDir, "src.bin");
+    const dstBin = path.join(tmpDir, "dst.bin");
+    const sampleBytes = Buffer.from([0x00, 0x01, 0xfe, 0xff, 0x42, 0x7f, 0x80, 0x10]);
+    await fs.writeFile(srcBin, sampleBytes);
+
+    const putRes = await runTvx(
+      ["sftp", "put", "ops@10.0.0.10", srcBin, "/tmp/sample.bin", "--password", "pw", "--json"],
+      env
+    );
+    assert.equal(putRes.code, 0);
+    assert.equal(JSON.parse(putRes.stdout).bytes, sampleBytes.length);
+
+    const getRes = await runTvx(
+      ["sftp", "get", "ops@10.0.0.10", "/tmp/sample.bin", dstBin, "--password", "pw", "--json"],
+      env
+    );
+    assert.equal(getRes.code, 0);
+    assert.equal(JSON.parse(getRes.stdout).bytes, sampleBytes.length);
+    const downloaded = await fs.readFile(dstBin);
+    assert.deepEqual(downloaded, sampleBytes);
+    assert.equal(closedSessions, 2);
+
+    // 3. tunnel start L & D specs + invalid port rejection
+    const tunL = await runTvx(
+      ["tunnel", "start", "L", "ops@10.0.0.10", "15432:127.0.0.1:5432", "--label", "PG", "--password", "pw", "--json"],
+      env
+    );
+    assert.equal(tunL.code, 0);
+    assert.equal(startedRules[0].direction, "local");
+    assert.equal(startedRules[0].bindAddress, "127.0.0.1");
+    assert.equal(startedRules[0].localPort, 15432);
+    assert.equal(startedRules[0].targetHost, "127.0.0.1");
+    assert.equal(startedRules[0].targetPort, 5432);
+    assert.equal(startedRules[0].label, "PG");
+
+    const tunD = await runTvx(
+      ["tunnel", "start", "D", "ops@10.0.0.10", "[::1]:1080", "--password", "pw", "--json"],
+      env
+    );
+    assert.equal(tunD.code, 0);
+    assert.equal(startedRules[1].direction, "dynamic");
+    assert.equal(startedRules[1].bindAddress, "::1");
+    assert.equal(startedRules[1].localPort, 1080);
+    assert.equal(startedRules[1].targetPort, 0);
+
+    const badTun = await runTvx(
+      ["tunnel", "start", "L", "ops@10.0.0.10", "99999:127.0.0.1:80", "--password", "pw"],
+      env
+    );
+    assert.notEqual(badTun.code, 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

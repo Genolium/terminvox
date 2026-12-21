@@ -32,6 +32,7 @@ export function DynamicVoxCapsule() {
   const authEmail = useTerminvoxStore((s) => s.authUser?.email);
   const authDisplayName = useTerminvoxStore((s) => s.authUser?.displayName);
   const gatewayOnline = useTerminvoxStore((s) => s.gatewayOnline);
+  const gatewayAuthRequired = useTerminvoxStore((s) => s.gatewayAuthRequired);
   const refreshGatewayHealth = useTerminvoxStore((s) => s.refreshGatewayHealth);
 
   const { activeContextTitle, activeMeta, isProd } = useTerminvoxStore(
@@ -59,6 +60,7 @@ export function DynamicVoxCapsule() {
   );
 
   const profileLabel = authEmail ? authEmail.split("@")[0] : authDisplayName || "Локально";
+  const needsVoxSyncLogin = gatewayOnline && gatewayAuthRequired && !authEmail;
 
   if (isMobile) {
     const mobileTabs: Array<{
@@ -129,6 +131,24 @@ export function DynamicVoxCapsule() {
                 }}
               >
                 Offline ↻
+              </button>
+            ) : needsVoxSyncLogin ? (
+              <button
+                type="button"
+                onClick={() => openSettings("account")}
+                title="Шлюз требует входа в VoxSync для SSH/SFTP"
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  fontFamily: "var(--tvx-mono)",
+                  fontSize: 11,
+                  color: "var(--tvx-accent)",
+                  cursor: "pointer",
+                  whiteSpace: "nowrap",
+                  flexShrink: 0,
+                }}
+              >
+                Войти · VoxSync
               </button>
             ) : (
               activeMeta && (
@@ -316,6 +336,23 @@ export function DynamicVoxCapsule() {
               }}
             >
               Offline ↻
+            </button>
+          ) : needsVoxSyncLogin ? (
+            <button
+              type="button"
+              onClick={() => openSettings("account")}
+              title="Шлюз требует входа в VoxSync для SSH/SFTP"
+              style={{
+                border: "none",
+                background: "transparent",
+                fontFamily: "var(--tvx-mono)",
+                fontSize: 11.5,
+                color: "var(--tvx-accent)",
+                cursor: "pointer",
+                whiteSpace: "nowrap",
+              }}
+            >
+              Войти · VoxSync
             </button>
           ) : (
             activeMeta && (

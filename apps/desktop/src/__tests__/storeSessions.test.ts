@@ -825,4 +825,129 @@ describe("Store workspace, session lifecycle, and buffer invariants", () => {
       "ssh -N -D 127.0.0.1:15432 ops@10.0.0.10"
     );
   });
+
+  it("Sprint 7: bootstrap() handles authRequired=true without 401 spam and supports local E2EE fallback vault", async () => {
+    memoryStorage.clear();
+    storeMod.backend.setAuthToken(null);
+    await storeMod.useTerminvoxStore.getState().resetLocalVault();
+
+    vi.spyOn(storeMod.backend, "health").mockResolvedValue({
+      ok: true,
+      version: "2.9.0",
+      platform: "linux",
+      cwd: "/",
+      authRequired: true,
+      hostLocalDisabled: true,
+    });
+    const loadVaultSpy = vi.spyOn(storeMod.backend, "loadEncryptedVault").mockResolvedValue(null);
+    const saveVaultSpy = vi.spyOn(storeMod.backend, "saveEncryptedVault").mockResolvedValue(undefined);
+    const listTunnelsSpy = vi.spyOn(storeMod.backend, "listTunnels").mockResolvedValue([]);
+    const listAuditSpy = vi.spyOn(storeMod.backend, "listAuditLogs").mockResolvedValue({ logs: [] });
+
+    await storeMod.useTerminvoxStore.getState().bootstrap();
+    const afterBoot = storeMod.useTerminvoxStore.getState();
+    expect(afterBoot.gatewayOnline).toBe(true);
+    expect(afterBoot.gatewayAuthRequired).toBe(true);
+    expect(afterBoot.gatewayHostLocalDisabled).toBe(true);
+    expect(afterBoot.lifecycle).toBe("onboarding");
+    expect(loadVaultSpy).not.toHaveBeenCalled();
+    expect(listTunnelsSpy).not.toHaveBeenCalled();
+    expect(listAuditSpy).not.toHaveBeenCalled();
+
+    // Complete onboarding with master password -> persists to ENCRYPTED_LOCAL_VAULT_KEY without calling server /api/vault
+    await storeMod.useTerminvoxStore.getState().completeOnboarding({
+      masterPassword: "LocalStrongPassword!2026",
+    });
+    expect(saveVaultSpy).not.toHaveBeenCalled();
+    expect(memoryStorage.getItem(storeMod.ENCRYPTED_LOCAL_VAULT_KEY)).toBeTruthy();
+    expect(storeMod.useTerminvoxStore.getState().lifecycle).toBe("ready");
+
+    // Lock & unlock cleanly from local encrypted fallback
+    storeMod.useTerminvoxStore.getState().lockVault();
+    expect(storeMod.useTerminvoxStore.getState().lifecycle).toBe("locked");
+
+    await storeMod.useTerminvoxStore.getState().unlockVault("LocalStrongPassword!2026");
+    expect(storeMod.useTerminvoxStore.getState().lifecycle).toBe("ready");
+    expect(loadVaultSpy).not.toHaveBeenCalled();
+  });
+
+  it("Sprint 7: startAutoStartTunnels starts stopped autoStart rules once and isolates failures", async () => {
+    await storeMod.useTerminvoxStore.getState().resetLocalVault();
+    storeMod.useTerminvoxStore.setState({
+      lifecycle: "ready",
+      gatewayOnline: true,
+      gatewayAuthRequired: false,
+      gatewayHostLocalDisabled: false,
+      activeTunnels: [],
+      snapshot: storeMod.createEmptySnapshot(),
+    });
+    const host = await storeMod.useTerminvoxStore.getState().upsertHost({
+      label: "app-srv",
+      address: "10.0.0.20",
+      port: 22,
+      username: "ops",
+    });
+    const rOk = await storeMod.useTerminvoxStore.getState().addTunnelRule({
+      vaultId: "vault_personal",
+      label: "OK-Tun",
+      hostId: host.id,
+      direction: "local",
+      bindAddress: "127.0.0.1",
+      localPort: 15432,
+      targetHost: "127.0.0.1",
+      targetPort: 5432,
+      autoStart: true,
+    });
+    const rFail = await storeMod.useTerminvoxStore.getState().addTunnelRule({
+      vaultId: "vault_personal",
+      label: "Fail-Tun",
+      hostId: host.id,
+      direction: "local",
+      bindAddress: "127.0.0.1",
+      localPort: 16379,
+      targetHost: "127.0.0.1",
+      targetPort: 6379,
+      autoStart: true,
+    });
+    await storeMod.useTerminvoxStore.getState().addTunnelRule({
+      vaultId: "vault_personal",
+      label: "Manual-Tun",
+      hostId: host.id,
+      direction: "local",
+      bindAddress: "127.0.0.1",
+      localPort: 18080,
+      targetHost: "127.0.0.1",
+      targetPort: 8080,
+      autoStart: false,
+    });
+
+    vi.spyOn(storeMod.backend, "listTunnels").mockResolvedValue([]);
+    const startSpy = vi.spyOn(storeMod.backend, "startTunnel").mockImplementation(async (rule) => {
+      if (rule.id === rFail.id) throw new Error("port busy");
+      return {
+        ruleId: rule.id,
+        label: rule.label,
+        direction: rule.direction,
+        bindAddress: rule.bindAddress,
+        localPort: rule.localPort,
+        targetHost: rule.targetHost,
+        targetPort: rule.targetPort,
+        status: "active",
+        activeConnections: 0,
+        bytesRx: 0,
+        bytesTx: 0,
+      };
+    });
+
+    const first = await storeMod.useTerminvoxStore.getState().startAutoStartTunnels();
+    expect(first).toEqual({ started: 1, failed: 1 });
+    expect(startSpy).toHaveBeenCalledTimes(2);
+    expect(startSpy.mock.calls.some(([r]) => r.id === rOk.id)).toBe(true);
+    expect(startSpy.mock.calls.some(([r]) => r.id === rFail.id)).toBe(true);
+
+    // Calling again in same unlocked epoch is a no-op
+    const second = await storeMod.useTerminvoxStore.getState().startAutoStartTunnels();
+    expect(second).toEqual({ started: 0, failed: 0 });
+    expect(startSpy).toHaveBeenCalledTimes(2);
+  });
 });
