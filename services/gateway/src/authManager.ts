@@ -81,6 +81,16 @@ export class AuthManager {
       const list = parseSafeJson<StoredUserRecord[]>(rawUsers);
       if (Array.isArray(list)) {
         for (const u of list) {
+          if (
+            !u ||
+            typeof u !== "object" ||
+            typeof u.id !== "string" || !u.id ||
+            typeof u.email !== "string" || !u.email ||
+            typeof u.saltHex !== "string" || !u.saltHex ||
+            typeof u.passwordHashHex !== "string" || !u.passwordHashHex
+          ) {
+            continue;
+          }
           this.users.set(u.id, u);
           this.usersByEmail.set(u.email.toLowerCase(), u);
         }
@@ -97,6 +107,14 @@ export class AuthManager {
       let migratedLegacy = false;
       if (Array.isArray(list)) {
         for (const s of list) {
+          if (
+            !s ||
+            typeof s !== "object" ||
+            typeof s.userId !== "string" || !s.userId ||
+            typeof s.lastSeenAt !== "number" || !Number.isFinite(s.lastSeenAt)
+          ) {
+            continue;
+          }
           if (now - s.lastSeenAt > SESSION_TTL_MS) continue;
           if (typeof s.token === "string" && s.token) {
             migratedLegacy = true;

@@ -4,6 +4,23 @@
 
 ---
 
+## [Unreleased]
+
+### Улучшения и укрепления после `v2.10.0` (Sprints 17–19)
+- **Мобильная модалка настроек и декомпозиция (`SettingsAccountModal.tsx`, `SettingsSecurityTab.tsx`, `app.css`, `SettingsAiTab.tsx`):**
+  - Вкладочная панель на экранах `<= 768px` переведена на симметричную 2×2 сетку (`role="tablist"`, `min-height: 44px`, клавиатурная навигация `ArrowLeft`/`ArrowRight`/`Home`/`End`, `@media (hover: hover)` против залипания hover на тач-экранах); на десктопе — `.tvx-segmented-full`.
+  - Вкладка безопасности вынесена в `apps/desktop/src/components/settings/SettingsSecurityTab.tsx` с исправлением токена `var(--tvx-surface-soft)` → `var(--tvx-subtle)`; укорочен placeholder API-ключа в `SettingsAiTab.tsx`.
+  - В `scripts/e2e-playwright.mjs` стабилизирован выбор чекбокса после сортировки и добавлена регрессионная проверка 4/4 мобильных вкладок настроек.
+- **Укрепление шлюза и транспорта (`sshManager.ts`, `sftpManager.ts`, `localShellManager.ts`, `tunnelManager.ts`, `authManager.ts`, `wsTransport.ts`):**
+  - `sshManager.ts`: `sanitizeShellEnv` (лимит `128`, отбрасывание `CR`/`LF`/`NUL`), выравнивание `keepAliveSec` (`0..3600`), `sockStream.destroy()` при ошибке, `timer.unref()`, `try/catch` в `write`/`resize`.
+  - `sftpManager.ts`: 3-ступенчатый `pipeline(upstream, limiter, ws)` в `writeRemoteStream` с уничтожением всех потоков по idle-таймауту, `unref()` таймеров и `assertValidLocalPath` в `listLocal`.
+  - `localShellManager.ts`: изоляция устаревших `stdout`/`stderr` по ссылке `session` и безопасная запись `safeWrite`.
+  - `tunnelManager.ts`: `try/catch` вокруг `client.forwardOut` (`-L`/`-D`) и записи SOCKS5, ограничение half-open сокетов `failSocks` (`finish` + `2s` guard), неблокирующий `stop()` с таймаутом `2s`.
+  - `authManager.ts`: пропуск повреждённых записей в `users.json` и `auth-sessions.json` без потери валидных сессий.
+  - `wsTransport.ts`: отложенное открытие WS при смене origin в `setBaseUrl()` до ответа `health()`, `unref()` таймеров переподключения/рукопожатия и срез `ArrayBuffer` без лишнего копирования в `sftpUploadBlob()`.
+
+---
+
 ## `v2.10.0` — Hardened Bastion UX, Modular Architecture, Observability, SetEnv & Live Visual Polish
 
 ### Новые возможности и UX (`@terminvox/core`, `@terminvox/desktop`, `@terminvox/cli`, Rust)

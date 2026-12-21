@@ -256,6 +256,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
         this.ensureWs();
       }
     }, base + jitter);
+    (this.reconnectTimer as { unref?: () => void }).unref?.();
   }
 
   setBaseUrl(url: string): void {
@@ -281,9 +282,6 @@ export class WsBridgeTransport implements TerminvoxBackend {
         } catch {
           // Ignore
         }
-      }
-      if (!this.disposed && this.listeners.size > 0) {
-        this.ensureWs(true);
       }
     } else if (prevUrl !== nextUrl) {
       // Same-origin reverse-proxy subpath change: keep Bearer token, reset active requests & socket
@@ -504,6 +502,7 @@ export class WsBridgeTransport implements TerminvoxBackend {
         }
       };
       const timer = setTimeout(finish, timeoutMs);
+      (timer as { unref?: () => void }).unref?.();
       this.authWaiters.add(onAuth);
       sock.addEventListener("open", onOpen, { once: true });
       sock.addEventListener("error", finish, { once: true });
@@ -880,7 +879,16 @@ export class WsBridgeTransport implements TerminvoxBackend {
     }
     const headers: Record<string, string> = { "Content-Type": "application/octet-stream" };
     if (this.authToken) headers["Authorization"] = `Bearer ${this.authToken}`;
-    const body = data instanceof Uint8Array ? new Blob([new Uint8Array(data)]) : data;
+    const body =
+      data instanceof Uint8Array
+        ? new Blob([
+            data.byteOffset === 0 &&
+            data.byteLength === data.buffer.byteLength &&
+            data.buffer instanceof ArrayBuffer
+              ? data.buffer
+              : (data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer),
+          ])
+        : data;
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     if (ctrl) this.activeControllers.add(ctrl);
     let timedOut = false;

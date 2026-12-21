@@ -8,11 +8,13 @@ import zlib from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { HttpError } from "../httpUtils.js";
 import { assertAllowedSshTarget, probeSingleHost, stripClientConnectAddress } from "../hostProbe.js";
+import { AuthManager } from "../authManager.js";
 import { LocalShellManager } from "../localShellManager.js";
 import { SftpManager } from "../sftpManager.js";
 import { buildSshClientConfig, sanitizeShellEnv, type SshManager } from "../sshManager.js";
 import { matchesIfNoneMatch, serveStaticRequest } from "../staticServer.js";
 import { SyncStore } from "../syncStore.js";
+import { TunnelManager } from "../tunnelManager.js";
 import { APP_VERSION } from "../version.js";
 import { normalizeVoxAiEndpoint, parseSafeAiJson, resolveVoxAi } from "../voxAi.js";
 
@@ -388,5 +390,72 @@ describe("Sprint 18 gateway SSH/SFTP/LocalShell hardening", () => {
   it("returns false cleanly from LocalShellManager.write for unknown session", () => {
     const mgr = new LocalShellManager(() => {});
     expect(mgr.write("nonexistent", "ls\n")).toBe(false);
+  });
+});
+
+describe("Sprint 19 AuthManager and TunnelManager hardening", () => {
+  it("skips corrupt/null entries in users.json and auth-sessions.json while keeping valid sessions", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tvx-auth-corrupt-"));
+    try {
+      const validToken = "tvx_valid_session_token_123456";
+      const { createHash } = await import("node:crypto");
+      const tokenHash = createHash("sha256").update(validToken, "utf8").digest("hex");
+      const now = Date.now();
+      await fs.writeFile(
+        path.join(dir, "users.json"),
+        JSON.stringify([
+          null,
+          { id: "bad-no-email" },
+          {
+            id: "usr_ok",
+            email: "ok@example.com",
+            displayName: "OK User",
+            saltHex: "00112233445566778899aabbccddeeff",
+            passwordHashHex: "aa".repeat(64),
+            createdAt: now,
+          },
+        ]),
+        "utf8"
+      );
+      await fs.writeFile(
+        path.join(dir, "auth-sessions.json"),
+        JSON.stringify([
+          null,
+          { userId: "usr_ok", lastSeenAt: "not-a-number" },
+          { tokenHash, tokenPrefix: "tvx_valid_se...", userId: "usr_ok", deviceName: "Test", createdAt: now, lastSeenAt: now },
+        ]),
+        "utf8"
+      );
+      const auth = new AuthManager(dir);
+      await auth.init();
+      const verified = auth.authenticate(`Bearer ${validToken}`);
+      expect(verified?.user.email).toBe("ok@example.com");
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects invalid tunnel ports/directions cleanly and treats stop(nonexistent) as a no-op", async () => {
+    const tm = new TunnelManager();
+    const dummyHost = { address: "example.com", port: 22, username: "ops", trustOnFirstUse: true };
+    const baseRule = {
+      id: "r1",
+      vaultId: "v1",
+      label: "Test",
+      hostId: "h1",
+      direction: "local" as const,
+      bindAddress: "127.0.0.1",
+      localPort: 8080,
+      targetHost: "127.0.0.1",
+      targetPort: 80,
+      autoStart: false,
+      updatedAt: 1,
+      hlc: "1:0:n",
+    };
+    await expect(tm.start({ ...baseRule, localPort: 0 }, dummyHost)).rejects.toThrow(/локальный порт/);
+    await expect(tm.start({ ...baseRule, localPort: 70000 }, dummyHost)).rejects.toThrow(/локальный порт/);
+    await expect(tm.start({ ...baseRule, targetPort: 0 }, dummyHost)).rejects.toThrow(/целевой порт/);
+    await expect(tm.start({ ...baseRule, direction: "invalid" as never }, dummyHost)).rejects.toThrow(/направление/);
+    await expect(tm.stop("nonexistent")).resolves.toBeUndefined();
   });
 });

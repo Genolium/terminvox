@@ -576,3 +576,73 @@ test("WsBridgeTransport skips WebSocket until authenticated when health reports 
     }
   );
 });
+
+test("Sprint 19: cross-origin setBaseUrl defers WS handshake until health() resolves origin auth policy", async () => {
+  const sockets = [];
+  let healthAuthRequired = true;
+
+  class DeferredWs {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    readyState = 0;
+    listeners = new Map();
+    closed = false;
+    constructor(url) {
+      this.url = url;
+      sockets.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    removeEventListener(type, fn) {
+      const list = this.listeners.get(type);
+      if (!list) return;
+      this.listeners.set(type, list.filter((item) => item !== fn));
+    }
+    emit(type, payload) {
+      for (const fn of [...(this.listeners.get(type) ?? [])]) fn(payload);
+    }
+    send() {}
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+      this.emit("close", { code: 1000 });
+    }
+  }
+
+  await withGlobals(
+    {
+      window: { location: { protocol: "https:" } },
+      WebSocket: DeferredWs,
+      fetch: async () =>
+        new Response(
+          JSON.stringify({ ok: true, version: "2.10.0", platform: "linux", cwd: "/", authRequired: healthAuthRequired }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        ),
+    },
+    async () => {
+      const transport = new WsBridgeTransport("https://gw-a.example.com", "tok-a");
+      const off = transport.onEvent(() => {});
+      assert.equal(sockets.length, 1);
+
+      transport.setBaseUrl("https://bastion.example.com");
+      assert.equal(sockets[0].closed, true);
+      assert.equal(transport.getAuthToken(), null);
+      assert.equal(sockets.length, 1, "Must not open unauthenticated WS before health() on new origin");
+
+      healthAuthRequired = true;
+      await transport.health();
+      assert.equal(sockets.length, 1, "Must stay disconnected when new origin requires auth");
+
+      transport.setBaseUrl("https://open-local.example.com");
+      healthAuthRequired = false;
+      await transport.health();
+      assert.equal(sockets.length, 2, "Must open WS once health() confirms authRequired=false");
+      assert.equal(sockets[1].url, "wss://open-local.example.com/ws");
+
+      off();
+      transport.dispose();
+    }
+  );
+});

@@ -247,45 +247,52 @@ export class TunnelManager {
           socket.on("error", release);
           socket.once("close", release);
 
-          client.forwardOut(
-            socket.remoteAddress || "127.0.0.1",
-            socket.remotePort || 0,
-            normalizedRule.targetHost,
-            normalizedRule.targetPort,
-            (err, stream) => {
-              clearTimeout(fwdTimer);
-              if (fwdSettled) {
-                if (stream) {
-                  try {
-                    stream.destroy();
-                  } catch {
-                    // Ignore
+          try {
+            client.forwardOut(
+              socket.remoteAddress || "127.0.0.1",
+              socket.remotePort || 0,
+              normalizedRule.targetHost,
+              normalizedRule.targetPort,
+              (err, stream) => {
+                clearTimeout(fwdTimer);
+                if (fwdSettled) {
+                  if (stream) {
+                    try {
+                      stream.destroy();
+                    } catch {
+                      // Ignore
+                    }
                   }
+                  return;
                 }
-                return;
-              }
-              fwdSettled = true;
-              if (err || socket.destroyed) {
-                if (stream) {
-                  try {
-                    stream.destroy();
-                  } catch {
-                    // Ignore
+                fwdSettled = true;
+                if (err || socket.destroyed) {
+                  if (stream) {
+                    try {
+                      stream.destroy();
+                    } catch {
+                      // Ignore
+                    }
                   }
+                  release();
+                  socket.destroy();
+                  return;
                 }
-                release();
-                socket.destroy();
-                return;
+                socket.on("data", (d) => {
+                  managed.bytesTx += d.length;
+                });
+                stream.on("data", (d: Buffer) => {
+                  managed.bytesRx += d.length;
+                });
+                attachSafeBridge(socket, stream, release);
               }
-              socket.on("data", (d) => {
-                managed.bytesTx += d.length;
-              });
-              stream.on("data", (d: Buffer) => {
-                managed.bytesRx += d.length;
-              });
-              attachSafeBridge(socket, stream, release);
-            }
-          );
+            );
+          } catch {
+            clearTimeout(fwdTimer);
+            fwdSettled = true;
+            release();
+            socket.destroy();
+          }
         });
 
         await new Promise<void>((resolve, reject) => {
@@ -360,7 +367,12 @@ export class TunnelManager {
           managed.sockets.add(socket);
           managed.activeConnections += 1;
           let decremented = false;
+          let fwdTimer: NodeJS.Timeout | undefined;
           const release = () => {
+            if (fwdTimer) {
+              clearTimeout(fwdTimer);
+              fwdTimer = undefined;
+            }
             managed.sockets.delete(socket);
             if (decremented) return;
             decremented = true;
@@ -385,7 +397,17 @@ export class TunnelManager {
             stage = "bridged";
             clearTimeout(handshakeTimer);
             socket.off("data", onData);
-            if (!socket.destroyed) socket.end(reply);
+            if (!socket.destroyed) {
+              socket.end(reply);
+              socket.once("finish", () => {
+                if (!socket.destroyed) socket.destroy();
+              });
+              const closeGuard = setTimeout(() => {
+                if (!socket.destroyed) socket.destroy();
+              }, 2000);
+              closeGuard.unref?.();
+              socket.once("close", () => clearTimeout(closeGuard));
+            }
           };
 
           socket.on("error", abortSocket);
@@ -468,7 +490,7 @@ export class TunnelManager {
               socket.pause();
 
               let fwdSettled = false;
-              const fwdTimer = setTimeout(() => {
+              fwdTimer = setTimeout(() => {
                 if (fwdSettled) return;
                 fwdSettled = true;
                 if (!socket.destroyed) {
@@ -478,47 +500,71 @@ export class TunnelManager {
               }, TUNNEL_FORWARD_TIMEOUT_MS);
               fwdTimer.unref?.();
 
-              client.forwardOut("127.0.0.1", 0, destHost, destPort, (err, stream) => {
-                clearTimeout(fwdTimer);
-                if (fwdSettled) {
-                  if (stream) {
+              try {
+                client.forwardOut("127.0.0.1", 0, destHost, destPort, (err, stream) => {
+                  if (fwdTimer) {
+                    clearTimeout(fwdTimer);
+                    fwdTimer = undefined;
+                  }
+                  if (fwdSettled) {
+                    if (stream) {
+                      try {
+                        stream.destroy();
+                      } catch {
+                        // Ignore
+                      }
+                    }
+                    return;
+                  }
+                  fwdSettled = true;
+                  if (err || socket.destroyed) {
+                    if (stream) {
+                      try {
+                        stream.destroy();
+                      } catch {
+                        // Ignore
+                      }
+                    }
+                    if (!socket.destroyed) {
+                      socket.end(Buffer.from([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+                    }
+                    release();
+                    return;
+                  }
+                  try {
+                    socket.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+                    if (pipelinedData.length > 0) {
+                      managed.bytesTx += pipelinedData.length;
+                      stream.write(pipelinedData);
+                    }
+                  } catch {
                     try {
                       stream.destroy();
                     } catch {
                       // Ignore
                     }
+                    if (!socket.destroyed) socket.destroy();
+                    release();
+                    return;
                   }
-                  return;
+                  socket.on("data", (d) => {
+                    managed.bytesTx += d.length;
+                  });
+                  stream.on("data", (d: Buffer) => {
+                    managed.bytesRx += d.length;
+                  });
+                  attachSafeBridge(socket, stream, release);
+                  socket.resume();
+                });
+              } catch {
+                if (fwdTimer) {
+                  clearTimeout(fwdTimer);
+                  fwdTimer = undefined;
                 }
                 fwdSettled = true;
-                if (err || socket.destroyed) {
-                  if (stream) {
-                    try {
-                      stream.destroy();
-                    } catch {
-                      // Ignore
-                    }
-                  }
-                  if (!socket.destroyed) {
-                    socket.end(Buffer.from([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
-                  }
-                  release();
-                  return;
-                }
-                socket.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
-                if (pipelinedData.length > 0) {
-                  managed.bytesTx += pipelinedData.length;
-                  stream.write(pipelinedData);
-                }
-                socket.on("data", (d) => {
-                  managed.bytesTx += d.length;
-                });
-                stream.on("data", (d: Buffer) => {
-                  managed.bytesRx += d.length;
-                });
-                attachSafeBridge(socket, stream, release);
-                socket.resume();
-              });
+                if (!socket.destroyed) socket.destroy();
+                release();
+              }
             }
           };
 
@@ -577,11 +623,31 @@ export class TunnelManager {
     // Remove first so concurrent stop() calls are idempotent
     this.tunnels.delete(ruleId);
     for (const sock of t.sockets) {
-      sock.destroy();
+      try {
+        sock.destroy();
+      } catch {
+        // Ignore
+      }
     }
     t.sockets.clear();
     if (t.server) {
-      await new Promise<void>((resolve) => t.server!.close(() => resolve()));
+      const srv = t.server;
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(closeTimer);
+          resolve();
+        };
+        const closeTimer = setTimeout(finish, 2000);
+        closeTimer.unref?.();
+        try {
+          srv.close(finish);
+        } catch {
+          finish();
+        }
+      });
     }
     if (t.rule.direction === "remote") {
       try {
@@ -590,7 +656,11 @@ export class TunnelManager {
         // Ignore
       }
     }
-    t.client.end();
+    try {
+      t.client.end();
+    } catch {
+      // Ignore
+    }
     closeJumpList(t.jumpClients);
   }
 
