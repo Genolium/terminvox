@@ -6,8 +6,18 @@ import path from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { SFTPWrapper } from "ssh2";
-import type { SftpEntry, TerminalServerEvent } from "@terminvox/transport";
+import type { SftpEntry, SftpFolderTransferResult, SftpTransferOptions, TerminalServerEvent } from "@terminvox/transport";
+import {
+  destroyStreams,
+  normalizeClientTransferId,
+  runDownloadDirLocal,
+  runTransferDirRemoteToRemote,
+  runUploadDirLocal,
+  TransferCancelledError,
+} from "./sftpFolderTransfer.js";
 import { execSshCommand, type SshManager } from "./sshManager.js";
+
+export { TransferCancelledError };
 
 const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_WRITE_FILE_BYTES = 16 * 1024 * 1024;
@@ -158,12 +168,21 @@ function writeBufferToStream(
 
 export class SftpManager {
   private sftpCache = new Map<string, Promise<SFTPWrapper>>();
+  private activeTransfers = new Map<string, { sessionId: string; controller: AbortController }>();
   private sshManager: SshManager;
   private emit: (ev: TerminalServerEvent) => void;
 
   constructor(sshManager: SshManager, emit: (ev: TerminalServerEvent) => void) {
     this.sshManager = sshManager;
     this.emit = emit;
+  }
+
+  cancelTransfer(transferId: string, assertSession?: (sessionId: string) => void): boolean {
+    const entry = this.activeTransfers.get(transferId);
+    if (!entry) return false;
+    assertSession?.(entry.sessionId);
+    entry.controller.abort(new TransferCancelledError());
+    return true;
   }
 
   private getSftp(sessionId: string): Promise<SFTPWrapper> {
@@ -234,6 +253,11 @@ export class SftpManager {
   }
 
   invalidateSession(sessionId: string): void {
+    for (const entry of this.activeTransfers.values()) {
+      if (entry.sessionId === sessionId) {
+        entry.controller.abort(new TransferCancelledError("SSH-сессия закрыта во время передачи"));
+      }
+    }
     const pending = this.sftpCache.get(sessionId);
     if (!pending) return;
     this.sftpCache.delete(sessionId);
@@ -476,32 +500,62 @@ export class SftpManager {
     await sftpVoidCall((cb) => sftp.chmod(safePath, numeric, cb));
   }
 
+  private registerTransfer(
+    sessionId: string,
+    opts?: SftpTransferOptions
+  ): { transferId: string; controller: AbortController; cleanup: () => void } {
+    const transferId = normalizeClientTransferId(opts?.transferId);
+    const controller = new AbortController();
+    if (opts?.signal?.aborted) {
+      controller.abort(new TransferCancelledError());
+    }
+    const onExternalAbort = () => controller.abort(new TransferCancelledError());
+    if (opts?.signal) {
+      opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    this.activeTransfers.set(transferId, { sessionId, controller });
+    return {
+      transferId,
+      controller,
+      cleanup: () => {
+        if (opts?.signal) opts.signal.removeEventListener("abort", onExternalAbort);
+        if (this.activeTransfers.get(transferId)?.controller === controller) {
+          this.activeTransfers.delete(transferId);
+        }
+      },
+    };
+  }
+
   private trackTransfer(
     sessionId: string,
     fileName: string,
     totalBytes: number,
     rs: NodeJS.ReadableStream,
     ws: NodeJS.WritableStream,
-    upstream?: NodeJS.ReadableStream
+    upstream?: NodeJS.ReadableStream,
+    opts?: SftpTransferOptions
   ): Promise<{ bytes: number }> {
-    const transferId = `tx_${crypto.randomBytes(6).toString("hex")}`;
+    const { transferId, controller, cleanup } = this.registerTransfer(sessionId, opts);
+    const signal = controller.signal;
+    if (signal.aborted) {
+      destroyStreams([upstream, rs, ws], new TransferCancelledError());
+      cleanup();
+      this.emit({ type: "transfer", sessionId, transferId, fileName, bytesSent: 0, totalBytes, status: "cancelled" });
+      return Promise.reject(new TransferCancelledError());
+    }
+
     let bytesSent = 0;
     let lastEmitAt = 0;
+    const onAbort = () => {
+      destroyStreams([upstream, rs, ws], new TransferCancelledError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
     const idleTimer = setTimeout(() => {
-      const timeoutErr = new Error("Transfer stream idle timeout");
-      for (const st of [upstream, rs, ws]) {
-        if (st && "destroy" in st && typeof st.destroy === "function") {
-          try {
-            st.destroy(timeoutErr);
-          } catch {
-            // Ignore
-          }
-        }
-      }
+      destroyStreams([upstream, rs, ws], new Error("Transfer stream idle timeout"));
     }, SFTP_STREAM_IDLE_MS);
     idleTimer.unref?.();
 
-    rs.on("data", (chunk: string | Buffer) => {
+    const onData = (chunk: string | Buffer) => {
       idleTimer.refresh?.();
       bytesSent += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
       const now = Date.now();
@@ -509,7 +563,8 @@ export class SftpManager {
         lastEmitAt = now;
         this.emit({ type: "transfer", sessionId, transferId, fileName, bytesSent, totalBytes, status: "running" });
       }
-    });
+    };
+    rs.on("data", onData);
 
     const pipePromise = upstream
       ? pipeline(upstream, rs as NodeJS.ReadWriteStream, ws)
@@ -518,19 +573,39 @@ export class SftpManager {
     return pipePromise.then(
       () => {
         clearTimeout(idleTimer);
+        signal.removeEventListener("abort", onAbort);
+        if ("off" in rs && typeof rs.off === "function") rs.off("data", onData);
+        cleanup();
         const finalBytes = bytesSent > 0 ? bytesSent : totalBytes;
         this.emit({ type: "transfer", sessionId, transferId, fileName, bytesSent: finalBytes, totalBytes: finalBytes, status: "done" });
         return { bytes: finalBytes };
       },
       (err) => {
         clearTimeout(idleTimer);
-        this.emit({ type: "transfer", sessionId, transferId, fileName, bytesSent, totalBytes, status: "error" });
-        throw err;
+        signal.removeEventListener("abort", onAbort);
+        if ("off" in rs && typeof rs.off === "function") rs.off("data", onData);
+        cleanup();
+        const cancelled = signal.aborted || err instanceof TransferCancelledError;
+        this.emit({
+          type: "transfer",
+          sessionId,
+          transferId,
+          fileName,
+          bytesSent,
+          totalBytes,
+          status: cancelled ? "cancelled" : "error",
+        });
+        throw cancelled ? new TransferCancelledError() : err;
       }
     );
   }
 
-  async uploadLocal(sessionId: string, localPath: string, remotePath: string): Promise<{ bytes: number }> {
+  async uploadLocal(
+    sessionId: string,
+    localPath: string,
+    remotePath: string,
+    opts?: SftpTransferOptions
+  ): Promise<{ bytes: number }> {
     const safeLocal = assertValidLocalPath(localPath);
     const safeRemote = assertValidRemotePath(remotePath);
     const sftp = await this.getSftp(sessionId);
@@ -540,10 +615,15 @@ export class SftpManager {
     }
     const rs = fs.createReadStream(safeLocal);
     const ws = sftp.createWriteStream(safeRemote);
-    return await this.trackTransfer(sessionId, path.basename(safeLocal), stat.size, rs, ws);
+    return await this.trackTransfer(sessionId, path.basename(safeLocal), stat.size, rs, ws, undefined, opts);
   }
 
-  async downloadLocal(sessionId: string, remotePath: string, localPath: string): Promise<{ bytes: number }> {
+  async downloadLocal(
+    sessionId: string,
+    remotePath: string,
+    localPath: string,
+    opts?: SftpTransferOptions
+  ): Promise<{ bytes: number }> {
     const safeRemote = assertValidRemotePath(remotePath);
     const safeLocal = assertValidLocalPath(localPath);
     const sftp = await this.getSftp(sessionId);
@@ -556,7 +636,7 @@ export class SftpManager {
     const rs = sftp.createReadStream(safeRemote);
     const ws = fs.createWriteStream(tmpLocal, { flags: "wx", mode: 0o600 });
     try {
-      const result = await this.trackTransfer(sessionId, path.posix.basename(safeRemote), stat.size, rs, ws);
+      const result = await this.trackTransfer(sessionId, path.posix.basename(safeRemote), stat.size, rs, ws, undefined, opts);
       await fsp.rename(tmpLocal, safeLocal);
       return result;
     } catch (err) {
@@ -569,7 +649,8 @@ export class SftpManager {
     srcSessionId: string,
     srcPath: string,
     dstSessionId: string,
-    dstPath: string
+    dstPath: string,
+    opts?: SftpTransferOptions
   ): Promise<{ bytes: number }> {
     const safeSrc = assertValidRemotePath(srcPath, "srcPath");
     const safeDst = assertValidRemotePath(dstPath, "dstPath");
@@ -589,7 +670,85 @@ export class SftpManager {
     }
     const rs = srcSftp.createReadStream(safeSrc);
     const ws = dstSftp.createWriteStream(safeDst);
-    return await this.trackTransfer(srcSessionId, path.posix.basename(safeSrc), stat.size, rs, ws);
+    return await this.trackTransfer(srcSessionId, path.posix.basename(safeSrc), stat.size, rs, ws, undefined, opts);
+  }
+
+  async uploadDirLocal(
+    sessionId: string,
+    localDir: string,
+    remoteDir: string,
+    opts?: SftpTransferOptions
+  ): Promise<SftpFolderTransferResult> {
+    const safeLocal = assertValidLocalPath(localDir, "localDir");
+    const safeRemote = assertValidRemotePath(remoteDir, "remoteDir");
+    const sftp = await this.getSftp(sessionId);
+    const { transferId, controller, cleanup } = this.registerTransfer(sessionId, opts);
+    try {
+      return await runUploadDirLocal({
+        sessionId,
+        transferId,
+        sftp,
+        localDir: safeLocal,
+        remoteDir: safeRemote,
+        signal: controller.signal,
+        emit: this.emit,
+      });
+    } finally {
+      cleanup();
+    }
+  }
+
+  async downloadDirLocal(
+    sessionId: string,
+    remoteDir: string,
+    localDir: string,
+    opts?: SftpTransferOptions
+  ): Promise<SftpFolderTransferResult> {
+    const safeRemote = assertValidRemotePath(remoteDir, "remoteDir");
+    const safeLocal = assertValidLocalPath(localDir, "localDir");
+    const sftp = await this.getSftp(sessionId);
+    const { transferId, controller, cleanup } = this.registerTransfer(sessionId, opts);
+    try {
+      return await runDownloadDirLocal({
+        sessionId,
+        transferId,
+        sftp,
+        remoteDir: safeRemote,
+        localDir: safeLocal,
+        signal: controller.signal,
+        emit: this.emit,
+      });
+    } finally {
+      cleanup();
+    }
+  }
+
+  async transferDirRemoteToRemote(
+    srcSessionId: string,
+    srcDir: string,
+    dstSessionId: string,
+    dstDir: string,
+    opts?: SftpTransferOptions
+  ): Promise<SftpFolderTransferResult> {
+    const safeSrc = assertValidRemotePath(srcDir, "srcDir");
+    const safeDst = assertValidRemotePath(dstDir, "dstDir");
+    const [srcSftp, dstSftp] = await Promise.all([this.getSftp(srcSessionId), this.getSftp(dstSessionId)]);
+    const { transferId, controller, cleanup } = this.registerTransfer(srcSessionId, opts);
+    try {
+      return await runTransferDirRemoteToRemote({
+        srcSessionId,
+        dstSessionId,
+        transferId,
+        srcSftp,
+        dstSftp,
+        srcDir: safeSrc,
+        dstDir: safeDst,
+        signal: controller.signal,
+        emit: this.emit,
+      });
+    } finally {
+      cleanup();
+    }
   }
 
   async openRemoteReadStream(
@@ -614,7 +773,8 @@ export class SftpManager {
     sessionId: string,
     remotePath: string,
     sourceStream: NodeJS.ReadableStream,
-    expectedSize?: number
+    expectedSize?: number,
+    opts?: SftpTransferOptions
   ): Promise<{ bytes: number }> {
     const safePath = assertValidRemotePath(remotePath);
     if (expectedSize !== undefined && Number.isFinite(expectedSize) && expectedSize > MAX_STREAM_UPLOAD_BYTES) {
@@ -639,7 +799,8 @@ export class SftpManager {
       expectedSize && expectedSize > 0 ? expectedSize : 0,
       limiter,
       ws,
-      sourceStream
+      sourceStream,
+      opts
     );
   }
 

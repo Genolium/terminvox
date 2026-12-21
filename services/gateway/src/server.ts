@@ -27,7 +27,7 @@ import { handleAuthRoutes } from "./routes/authRoutes.js";
 import { handleSessionsTunnelsRoutes } from "./routes/sessionsTunnelsRoutes.js";
 import { handleSftpRoutes } from "./routes/sftpRoutes.js";
 import { handleVaultMiscRoutes } from "./routes/vaultMiscRoutes.js";
-import { SftpManager } from "./sftpManager.js";
+import { SftpManager, TransferCancelledError } from "./sftpManager.js";
 import { SshHostKeyError, SshManager } from "./sshManager.js";
 import { resolveDefaultStaticDir, serveStaticRequest } from "./staticServer.js";
 import { SyncStore } from "./syncStore.js";
@@ -376,6 +376,10 @@ export async function createGatewayServer(dataDir?: string) {
       }
       if (err instanceof AuthError) {
         sendJson(res, err.status, { error: err.message }, origin);
+        return;
+      }
+      if (err instanceof TransferCancelledError) {
+        sendJson(res, 499, { error: err.message, code: err.code }, origin);
         return;
       }
       if (err instanceof SshHostKeyError) {

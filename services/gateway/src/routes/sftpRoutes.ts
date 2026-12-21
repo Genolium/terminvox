@@ -1,3 +1,4 @@
+import type http from "node:http";
 import { pipeline } from "node:stream/promises";
 import {
   readJsonBody,
@@ -8,6 +9,16 @@ import {
   type RequestContext,
 } from "../gatewayContext.js";
 import { HttpError } from "../httpUtils.js";
+import { TransferCancelledError } from "../sftpManager.js";
+
+function createResponseAbortController(res: http.ServerResponse): { signal: AbortSignal; cleanup: () => void } {
+  const ac = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) ac.abort(new TransferCancelledError());
+  };
+  res.once("close", onClose);
+  return { signal: ac.signal, cleanup: () => res.off("close", onClose) };
+}
 
 export async function handleSftpRoutes(rc: RequestContext, ctx: GatewayContext): Promise<boolean> {
   const { req, res, url, pathname, origin, reqHost, authCtx, scopeKey } = rc;
@@ -74,23 +85,133 @@ export async function handleSftpRoutes(rc: RequestContext, ctx: GatewayContext):
   }
   if (req.method === "POST" && pathname === "/api/sftp/upload-local") {
     if (ctx.disableHostLocal) throw new HttpError(403, "Доступ к ФС хоста отключён");
-    const b = await readJsonBody<{ sessionId: string; localPath: string; remotePath: string }>(req);
+    const b = await readJsonBody<{ sessionId: string; localPath: string; remotePath: string; transferId?: string }>(req);
     ctx.assertSessionAccess(b.sessionId, scopeKey, true);
-    sendJson(res, 200, await ctx.sftpManager.uploadLocal(b.sessionId, b.localPath, b.remotePath), origin);
+    const { signal, cleanup } = createResponseAbortController(res);
+    try {
+      sendJson(
+        res,
+        200,
+        await ctx.sftpManager.uploadLocal(b.sessionId, b.localPath, b.remotePath, { transferId: b.transferId, signal }),
+        origin
+      );
+    } finally {
+      cleanup();
+    }
     return true;
   }
   if (req.method === "POST" && pathname === "/api/sftp/download-local") {
     if (ctx.disableHostLocal) throw new HttpError(403, "Доступ к ФС хоста отключён");
-    const b = await readJsonBody<{ sessionId: string; remotePath: string; localPath: string }>(req);
+    const b = await readJsonBody<{ sessionId: string; remotePath: string; localPath: string; transferId?: string }>(req);
     ctx.assertSessionAccess(b.sessionId, scopeKey, true);
-    sendJson(res, 200, await ctx.sftpManager.downloadLocal(b.sessionId, b.remotePath, b.localPath), origin);
+    const { signal, cleanup } = createResponseAbortController(res);
+    try {
+      sendJson(
+        res,
+        200,
+        await ctx.sftpManager.downloadLocal(b.sessionId, b.remotePath, b.localPath, { transferId: b.transferId, signal }),
+        origin
+      );
+    } finally {
+      cleanup();
+    }
+    return true;
+  }
+  if (req.method === "POST" && pathname === "/api/sftp/upload-dir-local") {
+    if (ctx.disableHostLocal) throw new HttpError(403, "Доступ к ФС хоста отключён");
+    const b = await readJsonBody<{ sessionId: string; localDir: string; remoteDir: string; transferId?: string }>(req);
+    ctx.assertSessionAccess(b.sessionId, scopeKey, true);
+    const { signal, cleanup } = createResponseAbortController(res);
+    try {
+      sendJson(
+        res,
+        200,
+        await ctx.sftpManager.uploadDirLocal(b.sessionId, b.localDir, b.remoteDir, { transferId: b.transferId, signal }),
+        origin
+      );
+    } finally {
+      cleanup();
+    }
+    return true;
+  }
+  if (req.method === "POST" && pathname === "/api/sftp/download-dir-local") {
+    if (ctx.disableHostLocal) throw new HttpError(403, "Доступ к ФС хоста отключён");
+    const b = await readJsonBody<{ sessionId: string; remoteDir: string; localDir: string; transferId?: string }>(req);
+    ctx.assertSessionAccess(b.sessionId, scopeKey, true);
+    const { signal, cleanup } = createResponseAbortController(res);
+    try {
+      sendJson(
+        res,
+        200,
+        await ctx.sftpManager.downloadDirLocal(b.sessionId, b.remoteDir, b.localDir, { transferId: b.transferId, signal }),
+        origin
+      );
+    } finally {
+      cleanup();
+    }
     return true;
   }
   if (req.method === "POST" && pathname === "/api/sftp/remote-to-remote") {
-    const b = await readJsonBody<{ srcSessionId: string; srcPath: string; dstSessionId: string; dstPath: string }>(req);
+    const b = await readJsonBody<{
+      srcSessionId: string;
+      srcPath: string;
+      dstSessionId: string;
+      dstPath: string;
+      transferId?: string;
+    }>(req);
     ctx.assertSessionAccess(b.srcSessionId, scopeKey, true);
     ctx.assertSessionAccess(b.dstSessionId, scopeKey, true);
-    sendJson(res, 200, await ctx.sftpManager.transferRemoteToRemote(b.srcSessionId, b.srcPath, b.dstSessionId, b.dstPath), origin);
+    const { signal, cleanup } = createResponseAbortController(res);
+    try {
+      sendJson(
+        res,
+        200,
+        await ctx.sftpManager.transferRemoteToRemote(b.srcSessionId, b.srcPath, b.dstSessionId, b.dstPath, {
+          transferId: b.transferId,
+          signal,
+        }),
+        origin
+      );
+    } finally {
+      cleanup();
+    }
+    return true;
+  }
+  if (req.method === "POST" && pathname === "/api/sftp/remote-to-remote-dir") {
+    const b = await readJsonBody<{
+      srcSessionId: string;
+      srcDir: string;
+      dstSessionId: string;
+      dstDir: string;
+      transferId?: string;
+    }>(req);
+    ctx.assertSessionAccess(b.srcSessionId, scopeKey, true);
+    ctx.assertSessionAccess(b.dstSessionId, scopeKey, true);
+    const { signal, cleanup } = createResponseAbortController(res);
+    try {
+      sendJson(
+        res,
+        200,
+        await ctx.sftpManager.transferDirRemoteToRemote(b.srcSessionId, b.srcDir, b.dstSessionId, b.dstDir, {
+          transferId: b.transferId,
+          signal,
+        }),
+        origin
+      );
+    } finally {
+      cleanup();
+    }
+    return true;
+  }
+  if (req.method === "POST" && pathname === "/api/sftp/transfers/cancel") {
+    const b = await readJsonBody<{ transferId?: string }>(req);
+    if (typeof b?.transferId !== "string" || !b.transferId.trim() || b.transferId.length > 128) {
+      throw new HttpError(400, "Укажите корректный transferId");
+    }
+    const cancelled = ctx.sftpManager.cancelTransfer(b.transferId.trim(), (sid) =>
+      ctx.assertSessionAccess(sid, scopeKey, true)
+    );
+    sendJson(res, 200, { ok: true, cancelled }, origin);
     return true;
   }
   if (req.method === "GET" && pathname === "/api/sftp/download-stream") {
@@ -124,6 +245,7 @@ export async function handleSftpRoutes(rc: RequestContext, ctx: GatewayContext):
   if (req.method === "POST" && pathname === "/api/sftp/upload-stream") {
     const sessionId = url.searchParams.get("sessionId") || "";
     const remotePath = url.searchParams.get("path") || "";
+    const transferId = url.searchParams.get("transferId") || undefined;
     ctx.assertSessionAccess(sessionId, scopeKey, true);
     const maxStreamBytes = 512 * 1024 * 1024;
     const rawLen = Number.parseInt(String(req.headers["content-length"] ?? ""), 10);
@@ -132,8 +254,16 @@ export async function handleSftpRoutes(rc: RequestContext, ctx: GatewayContext):
       throw new HttpError(413, `Upload exceeds ${maxStreamBytes} bytes`);
     }
     const expectedSize = Number.isFinite(rawLen) && rawLen >= 0 ? rawLen : undefined;
-    const result = await ctx.sftpManager.writeRemoteStream(sessionId, remotePath, req, expectedSize);
-    sendJson(res, 200, { ok: true, bytes: result.bytes }, origin);
+    const { signal, cleanup } = createResponseAbortController(res);
+    try {
+      const result = await ctx.sftpManager.writeRemoteStream(sessionId, remotePath, req, expectedSize, {
+        transferId,
+        signal,
+      });
+      sendJson(res, 200, { ok: true, bytes: result.bytes }, origin);
+    } finally {
+      cleanup();
+    }
     return true;
   }
   if (req.method === "POST" && pathname === "/api/local-fs/list") {

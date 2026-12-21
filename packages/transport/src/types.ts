@@ -115,8 +115,39 @@ export interface VoxPulseMetrics {
   diskUsedPercent: number;
   diskMount: string;
   uptimeText: string;
+  loadAvg?: string;
   containers: Array<{ name: string; status: string; image: string }>;
   collectedAt: number;
+}
+
+export interface VoxPulseFleetTarget {
+  hostId: string;
+  label: string;
+  sessionId?: string;
+  host?: SshConnectRequest["host"];
+}
+
+export interface VoxPulseFleetItem {
+  hostId: string;
+  label: string;
+  sessionId?: string;
+  source: "session" | "ephemeral";
+  ok: boolean;
+  rttMs: number;
+  metrics?: VoxPulseMetrics;
+  error?: string;
+}
+
+export interface SftpFolderTransferResult {
+  files: number;
+  dirs: number;
+  bytes: number;
+  skippedSymlinks: number;
+}
+
+export interface SftpTransferOptions {
+  transferId?: string;
+  signal?: AbortSignal;
 }
 
 export interface AuthUser {
@@ -166,7 +197,17 @@ export type TerminalServerEvent =
   | { type: "data"; sessionId: string; data: string }
   | { type: "exit"; sessionId: string; code: number | null }
   | { type: "error"; sessionId: string; message: string; code?: string; fingerprintSha256?: string }
-  | { type: "transfer"; sessionId?: string; transferId: string; fileName: string; bytesSent: number; totalBytes: number; status: "running" | "done" | "error" }
+  | {
+      type: "transfer";
+      sessionId?: string;
+      transferId: string;
+      fileName: string;
+      bytesSent: number;
+      totalBytes: number;
+      filesDone?: number;
+      totalFiles?: number;
+      status: "running" | "done" | "error" | "cancelled";
+    }
   | { type: "sync-update"; vaultId: string; revision: number }
   | { type: "multiplayer-meta"; roomId: string; mode: "read-only" | "read-write" }
   | { type: "multiplayer-data"; roomId: string; data: string }
@@ -239,20 +280,52 @@ export interface TerminvoxBackend {
   sftpDelete(sessionId: string, remotePath: string, isDir: boolean): Promise<void>;
   sftpRename(sessionId: string, oldPath: string, newPath: string): Promise<void>;
   sftpChmod(sessionId: string, remotePath: string, octalMode: string): Promise<void>;
-  sftpUploadLocal(sessionId: string, localPath: string, remotePath: string): Promise<{ bytes: number }>;
-  sftpDownloadLocal(sessionId: string, remotePath: string, localPath: string): Promise<{ bytes: number }>;
-  sftpDownloadBlob(sessionId: string, remotePath: string): Promise<Blob>;
+  sftpUploadLocal(
+    sessionId: string,
+    localPath: string,
+    remotePath: string,
+    opts?: SftpTransferOptions
+  ): Promise<{ bytes: number }>;
+  sftpDownloadLocal(
+    sessionId: string,
+    remotePath: string,
+    localPath: string,
+    opts?: SftpTransferOptions
+  ): Promise<{ bytes: number }>;
+  sftpUploadDirLocal(
+    sessionId: string,
+    localDir: string,
+    remoteDir: string,
+    opts?: SftpTransferOptions
+  ): Promise<SftpFolderTransferResult>;
+  sftpDownloadDirLocal(
+    sessionId: string,
+    remoteDir: string,
+    localDir: string,
+    opts?: SftpTransferOptions
+  ): Promise<SftpFolderTransferResult>;
+  sftpDownloadBlob(sessionId: string, remotePath: string, opts?: SftpTransferOptions): Promise<Blob>;
   sftpUploadBlob(
     sessionId: string,
     remotePath: string,
-    data: Blob | ArrayBuffer | Uint8Array
+    data: Blob | ArrayBuffer | Uint8Array,
+    opts?: SftpTransferOptions
   ): Promise<{ bytes: number }>;
   sftpTransferRemoteToRemote(
     srcSessionId: string,
     srcPath: string,
     dstSessionId: string,
-    dstPath: string
+    dstPath: string,
+    opts?: SftpTransferOptions
   ): Promise<{ bytes: number }>;
+  sftpTransferDirRemoteToRemote(
+    srcSessionId: string,
+    srcDir: string,
+    dstSessionId: string,
+    dstDir: string,
+    opts?: SftpTransferOptions
+  ): Promise<SftpFolderTransferResult>;
+  sftpCancelTransfer(transferId: string): Promise<{ ok: boolean; cancelled: boolean }>;
   localFsList(localPath?: string): Promise<{ path: string; entries: SftpEntry[] }>;
 
   startTunnel(rule: PortForwardRule, host: SshConnectRequest["host"]): Promise<ActiveTunnelInfo>;
@@ -268,6 +341,10 @@ export interface TerminvoxBackend {
     command: string
   ): Promise<MultiExecItemResult[]>;
   fetchVoxPulse(sessionId: string): Promise<VoxPulseMetrics>;
+  fetchVoxPulseFleet(
+    targets: VoxPulseFleetTarget[],
+    signal?: AbortSignal
+  ): Promise<{ items: VoxPulseFleetItem[]; collectedAt: number }>;
 
   loadEncryptedVault(): Promise<StoredVaultPayload | null>;
   saveEncryptedVault(payload: StoredVaultPayload): Promise<void>;

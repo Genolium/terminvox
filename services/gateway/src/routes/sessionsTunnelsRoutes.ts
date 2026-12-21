@@ -1,5 +1,5 @@
 import { WebSocket } from "ws";
-import type { HostProbeTarget, LocalShellRequest, SshConnectRequest } from "@terminvox/transport";
+import type { HostProbeTarget, LocalShellRequest, SshConnectRequest, VoxPulseFleetTarget } from "@terminvox/transport";
 import {
   readJsonBody,
   safeDecodeParam,
@@ -230,6 +230,43 @@ export async function handleSessionsTunnelsRoutes(rc: RequestContext, ctx: Gatew
       })
       .catch(() => {});
     sendJson(res, 200, results, origin);
+    return true;
+  }
+
+  if (req.method === "POST" && pathname === "/api/pulse/fleet") {
+    ctx.checkRouteRateLimit(`pulse-fleet:${scopeKey}:${clientIp}`, 30);
+    const b = await readJsonBody<{ targets?: VoxPulseFleetTarget[] }>(req);
+    if (!Array.isArray(b?.targets)) {
+      throw new HttpError(400, "Укажите массив targets для VoxPulse Fleet");
+    }
+    if (b.targets.length > 25) {
+      throw new HttpError(400, "Максимум 25 хостов за один опрос VoxPulse Fleet");
+    }
+    const safeTargets: VoxPulseFleetTarget[] = [];
+    for (const tgt of b.targets) {
+      if (!tgt || typeof tgt.hostId !== "string" || typeof tgt.label !== "string") {
+        throw new HttpError(400, "Некорректная цель в списке VoxPulse Fleet");
+      }
+      const hasSession = typeof tgt.sessionId === "string" && tgt.sessionId.trim().length > 0;
+      if (hasSession) {
+        ctx.assertSessionAccess(tgt.sessionId!.trim(), scopeKey, false);
+      }
+      let safeHost: SshConnectRequest["host"] | undefined;
+      if (tgt.host?.address) {
+        safeHost = await assertAllowedSshTarget(tgt.host, ctx.disableHostLocal);
+      }
+      if (!hasSession && !safeHost) {
+        throw new HttpError(400, "Укажите sessionId или host.address для телеметрии");
+      }
+      safeTargets.push({
+        hostId: tgt.hostId,
+        label: tgt.label,
+        ...(hasSession ? { sessionId: tgt.sessionId!.trim() } : {}),
+        ...(safeHost ? { host: safeHost } : {}),
+      });
+    }
+    const items = await ctx.sshManager.fetchVoxPulseFleet(safeTargets);
+    sendJson(res, 200, { items, collectedAt: Date.now() }, origin);
     return true;
   }
 

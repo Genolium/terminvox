@@ -7,6 +7,8 @@ import type {
   SshConnectRequest,
   SshSessionInfo,
   TerminalServerEvent,
+  VoxPulseFleetItem,
+  VoxPulseFleetTarget,
   VoxPulseMetrics,
 } from "@terminvox/transport";
 
@@ -14,6 +16,82 @@ const MAX_EXEC_OUTPUT_BYTES = 2 * 1024 * 1024;
 const MAX_EARLY_BUFFER_BYTES = 64 * 1024;
 const MAX_MULTIEXEC_TARGETS = 50;
 const MULTIEXEC_CONCURRENCY = 8;
+const MAX_FLEET_TARGETS = 25;
+const FLEET_CONCURRENCY = 5;
+
+// Two /proc/stat samples 250ms apart give true live CPU% instead of cumulative boot average
+const VOXPULSE_PROBE_SCRIPT = [
+  "LC_ALL=C; export LC_ALL",
+  "echo '===CPU==='",
+  "{ read -r _ u1 n1 s1 i1 w1 q1 sq1 _ < /proc/stat && sleep 0.25 && read -r _ u2 n2 s2 i2 w2 q2 sq2 _ < /proc/stat && awk -v u1=\"$u1\" -v n1=\"$n1\" -v s1=\"$s1\" -v i1=\"$i1\" -v w1=\"$w1\" -v q1=\"$q1\" -v sq1=\"$sq1\" -v u2=\"$u2\" -v n2=\"$n2\" -v s2=\"$s2\" -v i2=\"$i2\" -v w2=\"$w2\" -v q2=\"$q2\" -v sq2=\"$sq2\" 'BEGIN{t1=u1+n1+s1+i1+w1+q1+sq1; t2=u2+n2+s2+i2+w2+q2+sq2; dt=t2-t1; di=(i2+w2)-(i1+w1); if(dt>0) printf \"%.1f\\n\", ((dt-di)*100)/dt; else print 0}'; } 2>/dev/null || top -bn1 2>/dev/null | awk '/Cpu\\(s\\)|CPU:/{for(i=1;i<=NF;i++) if($i~/id,?$/) {gsub(/[^0-9.]/,\"\",$(i-1)); if($(i-1)!=\"\") {printf \"%.1f\\n\", 100-$(i-1); exit}}}'",
+  "echo '===MEM==='",
+  "{ free -m 2>/dev/null | awk '/Mem:/{print $3, $2; ok=1} END{if(!ok) exit 1}'; } || awk '/MemTotal:/{t=int($2/1024)} /MemAvailable:/{a=int($2/1024)} END{if(t>0) print (t-a), t; else print \"0 0\"}' /proc/meminfo 2>/dev/null || echo '0 0'",
+  "echo '===DISK==='",
+  "df -P / 2>/dev/null | tail -n 1 | awk '{print $5, $6}' || echo '0% /'",
+  "echo '===LOAD==='",
+  "awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null || true",
+  "echo '===UPTIME==='",
+  "uptime -p 2>/dev/null || uptime",
+  "echo '===DOCKER==='",
+  "docker ps --format '{{.Names}}|{{.Status}}|{{.Image}}' 2>/dev/null | head -n 8 || true",
+].join("; ");
+
+export function parseVoxPulseOutput(stdout: string): VoxPulseMetrics {
+  const lines = stdout.split(/\r?\n/);
+  let section = "";
+  let cpuPercent = 0;
+  let cpuParsed = false;
+  let memUsedMb = 0;
+  let memTotalMb = 0;
+  let diskUsedPercent = 0;
+  let diskMount = "/";
+  let loadAvg: string | undefined;
+  let uptimeText = "";
+  const containers: Array<{ name: string; status: string; image: string }> = [];
+
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (line.startsWith("===") && line.endsWith("===")) {
+      section = line;
+      continue;
+    }
+    if (section === "===CPU===" && !cpuParsed) {
+      const val = Number.parseFloat(line);
+      if (Number.isFinite(val)) {
+        cpuPercent = Math.max(0, Math.min(100, val));
+        cpuParsed = true;
+      }
+    } else if (section === "===MEM===") {
+      const parts = line.split(/\s+/);
+      memUsedMb = Number.parseInt(parts[0] ?? "0", 10) || 0;
+      memTotalMb = Number.parseInt(parts[1] ?? "0", 10) || 0;
+    } else if (section === "===DISK===") {
+      const parts = line.split(/\s+/);
+      diskUsedPercent = Number.parseInt((parts[0] ?? "0").replace("%", ""), 10) || 0;
+      diskMount = parts[1] ?? "/";
+    } else if (section === "===LOAD===" && !loadAvg) {
+      loadAvg = line.slice(0, 64);
+    } else if (section === "===UPTIME===") {
+      uptimeText = line;
+    } else if (section === "===DOCKER===") {
+      const [name, status, image] = line.split("|");
+      if (name) containers.push({ name, status: status || "", image: image || "" });
+    }
+  }
+
+  return {
+    cpuPercent,
+    memUsedMb,
+    memTotalMb,
+    diskUsedPercent,
+    diskMount,
+    uptimeText: uptimeText || "running",
+    ...(loadAvg ? { loadAvg } : {}),
+    containers,
+    collectedAt: Date.now(),
+  };
+}
 
 // Reject CR/LF/control chars strictly by matching only spaces [ ] instead of \s
 export const OPENSSH_PUBKEY_RE =
@@ -791,71 +869,89 @@ export class SshManager {
     if (!s) {
       throw new Error("Active SSH session not found for VoxPulse telemetry");
     }
-    // Two /proc/stat samples 250ms apart give true live CPU% instead of cumulative boot average
-    const probeScript = [
-      "LC_ALL=C; export LC_ALL",
-      "echo '===CPU==='",
-      "{ read -r _ u1 n1 s1 i1 w1 q1 sq1 _ < /proc/stat && sleep 0.25 && read -r _ u2 n2 s2 i2 w2 q2 sq2 _ < /proc/stat && awk -v u1=\"$u1\" -v n1=\"$n1\" -v s1=\"$s1\" -v i1=\"$i1\" -v w1=\"$w1\" -v q1=\"$q1\" -v sq1=\"$sq1\" -v u2=\"$u2\" -v n2=\"$n2\" -v s2=\"$s2\" -v i2=\"$i2\" -v w2=\"$w2\" -v q2=\"$q2\" -v sq2=\"$sq2\" 'BEGIN{t1=u1+n1+s1+i1+w1+q1+sq1; t2=u2+n2+s2+i2+w2+q2+sq2; dt=t2-t1; di=(i2+w2)-(i1+w1); if(dt>0) printf \"%.1f\\n\", ((dt-di)*100)/dt; else print 0}'; } 2>/dev/null || top -bn1 2>/dev/null | awk '/Cpu\\(s\\)|CPU:/{for(i=1;i<=NF;i++) if($i~/id,?$/) {gsub(/[^0-9.]/,\"\",$(i-1)); if($(i-1)!=\"\") {printf \"%.1f\\n\", 100-$(i-1); exit}}}'",
-      "echo '===MEM==='",
-      "{ free -m 2>/dev/null | awk '/Mem:/{print $3, $2; ok=1} END{if(!ok) exit 1}'; } || awk '/MemTotal:/{t=int($2/1024)} /MemAvailable:/{a=int($2/1024)} END{if(t>0) print (t-a), t; else print \"0 0\"}' /proc/meminfo 2>/dev/null || echo '0 0'",
-      "echo '===DISK==='",
-      "df -P / 2>/dev/null | tail -n 1 | awk '{print $5, $6}' || echo '0% /'",
-      "echo '===UPTIME==='",
-      "uptime -p 2>/dev/null || uptime",
-      "echo '===DOCKER==='",
-      "docker ps --format '{{.Names}}|{{.Status}}|{{.Image}}' 2>/dev/null | head -n 8 || true",
-    ].join("; ");
+    const res = await execSshCommand(s.client, VOXPULSE_PROBE_SCRIPT, 7000);
+    return parseVoxPulseOutput(res.stdout);
+  }
 
-    const res = await execSshCommand(s.client, probeScript, 7000);
-    const lines = res.stdout.split(/\r?\n/);
-    let section = "";
-    let cpuPercent = 0;
-    let cpuParsed = false;
-    let memUsedMb = 0;
-    let memTotalMb = 0;
-    let diskUsedPercent = 0;
-    let diskMount = "/";
-    let uptimeText = "";
-    const containers: Array<{ name: string; status: string; image: string }> = [];
+  async fetchVoxPulseFleet(targets: VoxPulseFleetTarget[]): Promise<VoxPulseFleetItem[]> {
+    const bounded = targets.slice(0, MAX_FLEET_TARGETS);
+    const items: VoxPulseFleetItem[] = new Array(bounded.length);
+    let nextIdx = 0;
 
-    for (const raw of lines) {
-      const line = raw.trim();
-      if (!line) continue;
-      if (line.startsWith("===") && line.endsWith("===")) {
-        section = line;
-        continue;
-      }
-      if (section === "===CPU===" && !cpuParsed) {
-        const val = Number.parseFloat(line);
-        if (Number.isFinite(val)) {
-          cpuPercent = Math.max(0, Math.min(100, val));
-          cpuParsed = true;
+    const worker = async () => {
+      while (nextIdx < bounded.length) {
+        const idx = nextIdx++;
+        const t = bounded[idx];
+        const started = Date.now();
+        const existing = t.sessionId ? this.sessions.get(t.sessionId) : undefined;
+        if (existing) {
+          try {
+            const res = await execSshCommand(existing.client, VOXPULSE_PROBE_SCRIPT, 7000);
+            items[idx] = {
+              hostId: t.hostId,
+              label: t.label,
+              sessionId: t.sessionId,
+              source: "session",
+              ok: true,
+              rttMs: Math.max(0, Date.now() - started),
+              metrics: parseVoxPulseOutput(res.stdout),
+            };
+          } catch (err) {
+            items[idx] = {
+              hostId: t.hostId,
+              label: t.label,
+              sessionId: t.sessionId,
+              source: "session",
+              ok: false,
+              rttMs: Math.max(0, Date.now() - started),
+              error: err instanceof Error ? err.message : String(err),
+            };
+          }
+          continue;
         }
-      } else if (section === "===MEM===") {
-        const parts = line.split(/\s+/);
-        memUsedMb = Number.parseInt(parts[0] ?? "0", 10) || 0;
-        memTotalMb = Number.parseInt(parts[1] ?? "0", 10) || 0;
-      } else if (section === "===DISK===") {
-        const parts = line.split(/\s+/);
-        diskUsedPercent = Number.parseInt((parts[0] ?? "0").replace("%", ""), 10) || 0;
-        diskMount = parts[1] ?? "/";
-      } else if (section === "===UPTIME===") {
-        uptimeText = line;
-      } else if (section === "===DOCKER===") {
-        const [name, status, image] = line.split("|");
-        if (name) containers.push({ name, status: status || "", image: image || "" });
+        if (!t.host) {
+          items[idx] = {
+            hostId: t.hostId,
+            label: t.label,
+            sessionId: t.sessionId,
+            source: "session",
+            ok: false,
+            rttMs: Math.max(0, Date.now() - started),
+            error: "Active SSH session not found for VoxPulse telemetry",
+          };
+          continue;
+        }
+        try {
+          const { client, jumpClients } = await connectSshClient(t.host);
+          try {
+            const res = await execSshCommand(client, VOXPULSE_PROBE_SCRIPT, 7000);
+            items[idx] = {
+              hostId: t.hostId,
+              label: t.label,
+              source: "ephemeral",
+              ok: true,
+              rttMs: Math.max(0, Date.now() - started),
+              metrics: parseVoxPulseOutput(res.stdout),
+            };
+          } finally {
+            client.end();
+            closeClientList(jumpClients);
+          }
+        } catch (err) {
+          items[idx] = {
+            hostId: t.hostId,
+            label: t.label,
+            source: "ephemeral",
+            ok: false,
+            rttMs: Math.max(0, Date.now() - started),
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
       }
-    }
-
-    return {
-      cpuPercent,
-      memUsedMb,
-      memTotalMb,
-      diskUsedPercent,
-      diskMount,
-      uptimeText: uptimeText || "running",
-      containers,
-      collectedAt: Date.now(),
     };
+
+    const poolSize = Math.min(FLEET_CONCURRENCY, bounded.length);
+    await Promise.all(Array.from({ length: poolSize }, () => worker()));
+    return items;
   }
 }

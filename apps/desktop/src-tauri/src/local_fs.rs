@@ -420,6 +420,28 @@ pub(crate) fn write_local_file_base64(
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn mkdir_local_fs_sync(path: &str) -> Result<(), String> {
+    let valid_path = validate_local_fs_path(path)?;
+    std::fs::create_dir_all(Path::new(&valid_path))
+        .map_err(|e| format!("Не удалось создать папку: {e}"))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tauri::command]
+pub(crate) async fn mkdir_local_fs(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || mkdir_local_fs_sync(&path))
+        .await
+        .map_err(|e| format!("FS mkdir task failed: {e}"))?
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[allow(unused_variables)]
+#[tauri::command]
+pub(crate) fn mkdir_local_fs(path: String) -> Result<(), String> {
+    Err("Локальная ФС недоступна в мобильной песочнице ОС".to_string())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) fn read_local_ssh_config_bounded(path: &Path) -> Result<String, String> {
     let pre_meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if !pre_meta.is_file() {

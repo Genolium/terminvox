@@ -646,3 +646,62 @@ test("Sprint 19: cross-origin setBaseUrl defers WS handshake until health() reso
     }
   );
 });
+
+test("Wave B: external AbortSignal cancels with TRANSFER_CANCELLED and cancel/fleet routes send expected payloads", async () => {
+  const seen = [];
+
+  await withGlobals(
+    {
+      window: undefined,
+      fetch: async (url, init) => {
+        seen.push({ url: String(url), method: init?.method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+        if (String(url).includes("/api/sftp/upload-dir-local")) {
+          return await new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          });
+        }
+        if (String(url).includes("/api/sftp/transfers/cancel")) {
+          return new Response(JSON.stringify({ ok: true, cancelled: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (String(url).includes("/api/pulse/fleet")) {
+          return new Response(JSON.stringify({ items: [], collectedAt: 12345 }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+      },
+    },
+    async () => {
+      const transport = new WsBridgeTransport("http://127.0.0.1:47821", null);
+      const ac = new AbortController();
+      const uploadPromise = transport.sftpUploadDirLocal("sess_1", "/local/dir", "/remote/dir", {
+        transferId: "tx_ui_abort1",
+        signal: ac.signal,
+      });
+      setTimeout(() => ac.abort(), 15);
+      await assert.rejects(uploadPromise, (err) => err && err.code === "TRANSFER_CANCELLED");
+
+      const cancelRes = await transport.sftpCancelTransfer("tx_ui_abort1");
+      assert.deepEqual(cancelRes, { ok: true, cancelled: true });
+
+      const fleetRes = await transport.fetchVoxPulseFleet([{ hostId: "h1", label: "web-1", sessionId: "sess_1" }]);
+      assert.equal(fleetRes.collectedAt, 12345);
+
+      assert.equal(seen[0].body.transferId, "tx_ui_abort1");
+      assert.equal(seen[1].url, "http://127.0.0.1:47821/api/sftp/transfers/cancel");
+      assert.deepEqual(seen[1].body, { transferId: "tx_ui_abort1" });
+      assert.equal(seen[2].url, "http://127.0.0.1:47821/api/pulse/fleet");
+      assert.equal(seen[2].body.targets[0].hostId, "h1");
+
+      transport.dispose();
+    }
+  );
+});

@@ -31,6 +31,7 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
   const virtualFiles = new Map<string, { content: Buffer; mode: number }>([
     ["/hello.txt", { content: Buffer.from("terminvox-initial-file"), mode: 0o100644 }],
   ]);
+  const virtualDirs = new Set<string>(["/"]);
   const virtualSymlinks = new Map<string, { targetMode: number }>();
   const sftpDeleteOps: Array<{ op: "REMOVE" | "RMDIR"; path: string }> = [];
 
@@ -84,21 +85,42 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
           });
           session.on("exec", (acceptExec, _reject, info) => {
             const stream = acceptExec();
-            stream.write(`EXEC_OK:${info.command}`);
+            if (info.command.includes("===CPU===")) {
+              stream.write(
+                [
+                  "===CPU===",
+                  "42.5",
+                  "===MEM===",
+                  "512 2048",
+                  "===DISK===",
+                  "68% /",
+                  "===LOAD===",
+                  "0.42 0.31 0.25",
+                  "===UPTIME===",
+                  "up 3 days, 2 hours",
+                  "===DOCKER===",
+                  "nginx|Up 3 days|nginx:alpine",
+                ].join("\n") + "\n"
+              );
+            } else {
+              stream.write(`EXEC_OK:${info.command}`);
+            }
             stream.exit(0);
             stream.end();
           });
 
           session.on("sftp", (acceptSftp) => {
             const sftp = acceptSftp();
-            const openHandles = new Map<number, { path: string; chunks: Buffer[]; isWrite: boolean }>();
+            const openHandles = new Map<number, { path: string; chunks: Buffer[]; isWrite: boolean; sent?: boolean }>();
             let nextHandle = 1;
+            const normRemote = (p: string) => (p === "." ? "/" : path.posix.normalize(p.startsWith("/") ? p : `/${p}`));
 
             sftp.on("REALPATH", (reqid, reqPath) => {
-              sftp.name(reqid, [{ filename: reqPath === "." ? "/" : reqPath, longname: "/", attrs: { mode: 0o040755, uid: 0, gid: 0, size: 0, atime: 0, mtime: 0 } }]);
+              sftp.name(reqid, [{ filename: normRemote(reqPath), longname: normRemote(reqPath), attrs: { mode: 0o040755, uid: 0, gid: 0, size: 0, atime: 0, mtime: 0 } }]);
             });
 
-            sftp.on("STAT", (reqid, reqPath) => {
+            sftp.on("STAT", (reqid, rawPath) => {
+              const reqPath = normRemote(rawPath);
               const link = virtualSymlinks.get(reqPath);
               if (link) {
                 return sftp.attrs(reqid, {
@@ -110,22 +132,9 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
                   mtime: Math.floor(Date.now() / 1000),
                 });
               }
-              const file = virtualFiles.get(reqPath);
-              if (!file) return sftp.status(reqid, 2);
-              sftp.attrs(reqid, {
-                mode: file.mode,
-                uid: 0,
-                gid: 0,
-                size: file.content.length,
-                atime: Math.floor(Date.now() / 1000),
-                mtime: Math.floor(Date.now() / 1000),
-              });
-            });
-
-            sftp.on("LSTAT", (reqid, reqPath) => {
-              if (virtualSymlinks.has(reqPath)) {
+              if (virtualDirs.has(reqPath)) {
                 return sftp.attrs(reqid, {
-                  mode: 0o120777,
+                  mode: 0o040755,
                   uid: 0,
                   gid: 0,
                   size: 0,
@@ -145,24 +154,84 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
               });
             });
 
+            sftp.on("LSTAT", (reqid, rawPath) => {
+              const reqPath = normRemote(rawPath);
+              if (virtualSymlinks.has(reqPath)) {
+                return sftp.attrs(reqid, {
+                  mode: 0o120777,
+                  uid: 0,
+                  gid: 0,
+                  size: 0,
+                  atime: Math.floor(Date.now() / 1000),
+                  mtime: Math.floor(Date.now() / 1000),
+                });
+              }
+              if (virtualDirs.has(reqPath)) {
+                return sftp.attrs(reqid, {
+                  mode: 0o040755,
+                  uid: 0,
+                  gid: 0,
+                  size: 0,
+                  atime: Math.floor(Date.now() / 1000),
+                  mtime: Math.floor(Date.now() / 1000),
+                });
+              }
+              const file = virtualFiles.get(reqPath);
+              if (!file) return sftp.status(reqid, 2);
+              sftp.attrs(reqid, {
+                mode: file.mode,
+                uid: 0,
+                gid: 0,
+                size: file.content.length,
+                atime: Math.floor(Date.now() / 1000),
+                mtime: Math.floor(Date.now() / 1000),
+              });
+            });
+
+            sftp.on("MKDIR", (reqid, rawPath) => {
+              const reqPath = normRemote(rawPath);
+              if (virtualDirs.has(reqPath) || virtualFiles.has(reqPath)) {
+                return sftp.status(reqid, 4);
+              }
+              virtualDirs.add(reqPath);
+              sftp.status(reqid, 0);
+            });
+
             sftp.on("OPENDIR", (reqid, dirPath) => {
+              const id = nextHandle++;
               const handle = Buffer.alloc(4);
-              handle.writeUInt32BE(nextHandle++, 0);
-              openHandles.set(handle.readUInt32BE(0), { path: dirPath, chunks: [], isWrite: false });
+              handle.writeUInt32BE(id, 0);
+              openHandles.set(id, { path: normRemote(dirPath), chunks: [], isWrite: false, sent: false });
               sftp.handle(reqid, handle);
             });
 
-            let dirSent = false;
-            sftp.on("READDIR", (reqid) => {
-              if (dirSent) {
-                dirSent = false;
+            sftp.on("READDIR", (reqid, handle) => {
+              const h = openHandles.get(handle.readUInt32BE(0));
+              if (!h || h.sent) {
                 return sftp.status(reqid, 1);
               }
-              dirSent = true;
-              const items = [
-                ...Array.from(virtualFiles.entries()).map(([p, f]) => ({
-                  filename: p.replace(/^\//, ""),
-                  longname: p.replace(/^\//, ""),
+              h.sent = true;
+              const targetDir = h.path;
+              const items: Array<{
+                filename: string;
+                longname: string;
+                attrs: { mode: number; uid: number; gid: number; size: number; atime: number; mtime: number };
+              }> = [];
+              for (const d of virtualDirs) {
+                if (d === "/" || path.posix.dirname(d) !== targetDir) continue;
+                const name = path.posix.basename(d);
+                items.push({
+                  filename: name,
+                  longname: name,
+                  attrs: { mode: 0o040755, uid: 0, gid: 0, size: 0, atime: 1700000000, mtime: 1700000000 },
+                });
+              }
+              for (const [p, f] of virtualFiles.entries()) {
+                if (path.posix.dirname(p) !== targetDir) continue;
+                const name = path.posix.basename(p);
+                items.push({
+                  filename: name,
+                  longname: name,
                   attrs: {
                     mode: f.mode,
                     uid: 0,
@@ -171,20 +240,17 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
                     atime: 1700000000,
                     mtime: 1700000000,
                   },
-                })),
-                ...Array.from(virtualSymlinks.keys()).map((p) => ({
-                  filename: p.replace(/^\//, ""),
-                  longname: p.replace(/^\//, ""),
-                  attrs: {
-                    mode: 0o120777,
-                    uid: 0,
-                    gid: 0,
-                    size: 0,
-                    atime: 1700000000,
-                    mtime: 1700000000,
-                  },
-                })),
-              ];
+                });
+              }
+              for (const p of virtualSymlinks.keys()) {
+                if (path.posix.dirname(p) !== targetDir) continue;
+                const name = path.posix.basename(p);
+                items.push({
+                  filename: name,
+                  longname: name,
+                  attrs: { mode: 0o120777, uid: 0, gid: 0, size: 0, atime: 1700000000, mtime: 1700000000 },
+                });
+              }
               sftp.name(reqid, items);
             });
 
@@ -1756,6 +1822,167 @@ describe("@terminvox/gateway end-to-end SSH/SFTP/Tunnel/Sync integration", () =>
       }
     } finally {
       await fs.rm(linkDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Wave B: recursive SFTP folder transfer, symlink skip, transfer cancellation, and VoxPulse Fleet", async () => {
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "tvx-waveb-"));
+    const srcDir = path.join(tmpBase, "src-dir");
+    const dstDir = path.join(tmpBase, "dst-dir");
+    await fs.mkdir(path.join(srcDir, "nested"), { recursive: true });
+    await fs.writeFile(path.join(srcDir, "root.txt"), "hello-root-waveb", "utf8");
+    await fs.writeFile(path.join(srcDir, "nested", "deep.bin"), Buffer.from([1, 2, 3, 4, 5, 250]));
+    let symlinkCreated = false;
+    try {
+      await fs.symlink(path.join(srcDir, "root.txt"), path.join(srcDir, "skip-me.lnk"), "file");
+      symlinkCreated = true;
+    } catch {
+      // Windows without symlink privilege
+    }
+
+    const transport = new WsBridgeTransport(`http://127.0.0.1:${gatewayPort}`, null);
+    try {
+      await transport.openSsh({
+        sessionId: "waveb-sftp-1",
+        host: {
+          address: "127.0.0.1",
+          port: sshPort,
+          username: "dev",
+          privateKeyPem: clientKeys.privateKeyPem,
+          expectedFingerprintSha256: serverHostFp,
+        },
+      });
+
+      // 1. Upload nested local dir -> remote (skips symlink if created)
+      const upRes = await transport.sftpUploadDirLocal("waveb-sftp-1", srcDir, "/wb-up", {
+        transferId: "tx_wb_upload",
+      });
+      expect(upRes.files).toBe(2);
+      expect(upRes.dirs).toBe(2);
+      expect(upRes.bytes).toBe(Buffer.byteLength("hello-root-waveb") + 6);
+      if (symlinkCreated) {
+        expect(upRes.skippedSymlinks).toBe(1);
+      }
+      expect(virtualFiles.has("/wb-up/skip-me.lnk")).toBe(false);
+
+      // 2. Remote -> Remote folder copy + self-containment guard
+      await expect(
+        transport.sftpTransferDirRemoteToRemote("waveb-sftp-1", "/wb-up", "waveb-sftp-1", "/wb-up/sub")
+      ).rejects.toThrow(/самой себя/);
+
+      const r2rRes = await transport.sftpTransferDirRemoteToRemote("waveb-sftp-1", "/wb-up", "waveb-sftp-1", "/wb-r2r");
+      expect(r2rRes.files).toBe(2);
+      expect(r2rRes.dirs).toBe(2);
+
+      // 3. Download remote dir -> fresh local dir and verify byte equality
+      const dlRes = await transport.sftpDownloadDirLocal("waveb-sftp-1", "/wb-r2r", dstDir, {
+        transferId: "tx_wb_download",
+      });
+      expect(dlRes.files).toBe(2);
+      expect(dlRes.dirs).toBe(2);
+      expect(await fs.readFile(path.join(dstDir, "root.txt"), "utf8")).toBe("hello-root-waveb");
+      expect(Array.from(await fs.readFile(path.join(dstDir, "nested", "deep.bin")))).toEqual([1, 2, 3, 4, 5, 250]);
+
+      // 4. Cancel unknown transfer returns { ok: true, cancelled: false }
+      const cancelUnknown = await transport.sftpCancelTransfer("tx_nonexistent_123");
+      expect(cancelUnknown).toEqual({ ok: true, cancelled: false });
+
+      // 5. VoxPulse Fleet (active session + ephemeral host)
+      const fleet = await transport.fetchVoxPulseFleet([
+        { hostId: "h-live", label: "live-node", sessionId: "waveb-sftp-1" },
+        {
+          hostId: "h-eph",
+          label: "ephemeral-node",
+          host: {
+            address: "127.0.0.1",
+            port: sshPort,
+            username: "dev",
+            privateKeyPem: clientKeys.privateKeyPem,
+            expectedFingerprintSha256: serverHostFp,
+          },
+        },
+      ]);
+      expect(fleet.items).toHaveLength(2);
+      const liveItem = fleet.items.find((i) => i.hostId === "h-live");
+      const ephItem = fleet.items.find((i) => i.hostId === "h-eph");
+      expect(liveItem?.ok).toBe(true);
+      expect(liveItem?.source).toBe("session");
+      expect(liveItem?.metrics?.cpuPercent).toBe(42.5);
+      expect(liveItem?.metrics?.memUsedMb).toBe(512);
+      expect(liveItem?.metrics?.diskUsedPercent).toBe(68);
+      expect(liveItem?.metrics?.loadAvg).toBe("0.42 0.31 0.25");
+      expect(liveItem?.metrics?.containers[0]?.name).toBe("nginx");
+      expect(ephItem?.ok).toBe(true);
+      expect(ephItem?.source).toBe("ephemeral");
+      expect(ephItem?.metrics?.cpuPercent).toBe(42.5);
+
+      // 6. Cross-scope cancel is rejected with 403 when auth is enabled
+      const isoDir = await fs.mkdtemp(path.join(os.tmpdir(), "tvx-wb-auth-"));
+      const prevReqAuth = process.env.TERMINVOX_REQUIRE_AUTH;
+      process.env.TERMINVOX_REQUIRE_AUTH = "1";
+      const gwAuth = await createGatewayServer(isoDir);
+      try {
+        await new Promise<void>((resolve) => gwAuth.server.listen(0, "127.0.0.1", resolve));
+        const authUrl = `http://127.0.0.1:${(gwAuth.server.address() as net.AddressInfo).port}`;
+        const regA = await (
+          await fetch(`${authUrl}/api/auth/register`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ email: "wba@example.com", password: "StrongPassword123!" }),
+          })
+        ).json() as { token: string };
+        const regB = await (
+          await fetch(`${authUrl}/api/auth/register`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ email: "wbb@example.com", password: "StrongPassword123!" }),
+          })
+        ).json() as { token: string };
+
+        // Register a fake active transfer owned by user A directly in sftpManager to test cross-scope 403
+        const txA = await fetch(`${authUrl}/api/sessions/ssh`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${regA.token}` },
+          body: JSON.stringify({
+            sessionId: "wb-owner-a",
+            host: {
+              address: "127.0.0.1",
+              port: sshPort,
+              username: "dev",
+              privateKeyPem: clientKeys.privateKeyPem,
+              expectedFingerprintSha256: serverHostFp,
+            },
+          }),
+        });
+        expect(txA.status).toBe(200);
+
+        const crossPulse = await fetch(`${authUrl}/api/pulse/fleet`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${regB.token}` },
+          body: JSON.stringify({
+            targets: [{ hostId: "h-cross", label: "cross", sessionId: "wb-owner-a" }],
+          }),
+        });
+        expect(crossPulse.status).toBe(403);
+      } finally {
+        gwAuth.server.closeAllConnections?.();
+        await gwAuth.closeAll();
+        await fs.rm(isoDir, { recursive: true, force: true });
+        if (prevReqAuth === undefined) delete process.env.TERMINVOX_REQUIRE_AUTH;
+        else process.env.TERMINVOX_REQUIRE_AUTH = prevReqAuth;
+      }
+    } finally {
+      await transport.closeSession("waveb-sftp-1").catch(() => {});
+      transport.dispose();
+      await fs.rm(tmpBase, { recursive: true, force: true });
+      for (const p of Array.from(virtualFiles.keys())) {
+        if (p.startsWith("/wb-up/") || p.startsWith("/wb-r2r/")) virtualFiles.delete(p);
+      }
+      for (const d of Array.from(virtualDirs)) {
+        if (d === "/wb-up" || d.startsWith("/wb-up/") || d === "/wb-r2r" || d.startsWith("/wb-r2r/")) {
+          virtualDirs.delete(d);
+        }
+      }
     }
   });
 });

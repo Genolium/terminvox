@@ -11,11 +11,15 @@ import type {
   LocalShellRequest,
   MultiExecItemResult,
   SftpEntry,
+  SftpFolderTransferResult,
+  SftpTransferOptions,
   SshConnectRequest,
   SshSessionInfo,
   StoredVaultPayload,
   TerminalServerEvent,
   TerminvoxBackend,
+  VoxPulseFleetItem,
+  VoxPulseFleetTarget,
   VoxPulseMetrics,
 } from "./types.js";
 
@@ -25,7 +29,15 @@ const PENDING_MSG_TTL_MS = 5_000;
 const HTTP_DEFAULT_TIMEOUT_MS = 25_000;
 const HTTP_HEALTH_TIMEOUT_MS = 5_000;
 const HTTP_LONG_TIMEOUT_MS = 120_000;
+const HTTP_FOLDER_TRANSFER_TIMEOUT_MS = 600_000;
 const MAX_HTTP_RESPONSE_BYTES = 32 * 1024 * 1024;
+
+function createCancelledError(message = "Передача отменена пользователем"): Error & { code: string } {
+  const err = new Error(message) as Error & { code: string };
+  err.name = "AbortError";
+  err.code = "TRANSFER_CANCELLED";
+  return err;
+}
 const WS_RECONNECT_BASE_MS = 500;
 const WS_RECONNECT_MAX_MS = 15_000;
 const WS_HEARTBEAT_INTERVAL_MS = 25_000;
@@ -537,10 +549,14 @@ export class WsBridgeTransport implements TerminvoxBackend {
     path: string,
     method = "GET",
     body?: unknown,
-    timeoutMs = HTTP_DEFAULT_TIMEOUT_MS
+    timeoutMs = HTTP_DEFAULT_TIMEOUT_MS,
+    externalSignal?: AbortSignal
   ): Promise<T> {
     if (this.disposed) {
       throw new Error("Transport disposed");
+    }
+    if (externalSignal?.aborted) {
+      throw createCancelledError();
     }
     if (isMixedContentUrl(this.baseUrl)) {
       const err = new Error(
@@ -556,6 +572,18 @@ export class WsBridgeTransport implements TerminvoxBackend {
 
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     if (ctrl) this.activeControllers.add(ctrl);
+    let abortedByCaller = false;
+    const onExternalAbort = () => {
+      abortedByCaller = true;
+      try {
+        ctrl?.abort(externalSignal?.reason);
+      } catch {
+        // Ignore
+      }
+    };
+    if (externalSignal) {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
     let timedOut = false;
     const timer =
       ctrl && timeoutMs > 0
@@ -596,9 +624,13 @@ export class WsBridgeTransport implements TerminvoxBackend {
         timeoutErr.code = "ETIMEDOUT";
         throw timeoutErr;
       }
+      if (abortedByCaller || externalSignal?.aborted) {
+        throw createCancelledError();
+      }
       throw err;
     } finally {
       if (timer !== null) clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
       if (ctrl) this.activeControllers.delete(ctrl);
     }
 
@@ -797,16 +829,69 @@ export class WsBridgeTransport implements TerminvoxBackend {
     await this.request("/api/sftp/chmod", "POST", { sessionId, path: remotePath, octalMode });
   }
 
-  sftpUploadLocal(sessionId: string, localPath: string, remotePath: string): Promise<{ bytes: number }> {
-    return this.request("/api/sftp/upload-local", "POST", { sessionId, localPath, remotePath }, HTTP_LONG_TIMEOUT_MS);
+  sftpUploadLocal(
+    sessionId: string,
+    localPath: string,
+    remotePath: string,
+    opts?: SftpTransferOptions
+  ): Promise<{ bytes: number }> {
+    return this.request(
+      "/api/sftp/upload-local",
+      "POST",
+      { sessionId, localPath, remotePath, transferId: opts?.transferId },
+      HTTP_LONG_TIMEOUT_MS,
+      opts?.signal
+    );
   }
 
-  sftpDownloadLocal(sessionId: string, remotePath: string, localPath: string): Promise<{ bytes: number }> {
-    return this.request("/api/sftp/download-local", "POST", { sessionId, remotePath, localPath }, HTTP_LONG_TIMEOUT_MS);
+  sftpDownloadLocal(
+    sessionId: string,
+    remotePath: string,
+    localPath: string,
+    opts?: SftpTransferOptions
+  ): Promise<{ bytes: number }> {
+    return this.request(
+      "/api/sftp/download-local",
+      "POST",
+      { sessionId, remotePath, localPath, transferId: opts?.transferId },
+      HTTP_LONG_TIMEOUT_MS,
+      opts?.signal
+    );
   }
 
-  async sftpDownloadBlob(sessionId: string, remotePath: string): Promise<Blob> {
+  sftpUploadDirLocal(
+    sessionId: string,
+    localDir: string,
+    remoteDir: string,
+    opts?: SftpTransferOptions
+  ): Promise<SftpFolderTransferResult> {
+    return this.request(
+      "/api/sftp/upload-dir-local",
+      "POST",
+      { sessionId, localDir, remoteDir, transferId: opts?.transferId },
+      HTTP_FOLDER_TRANSFER_TIMEOUT_MS,
+      opts?.signal
+    );
+  }
+
+  sftpDownloadDirLocal(
+    sessionId: string,
+    remoteDir: string,
+    localDir: string,
+    opts?: SftpTransferOptions
+  ): Promise<SftpFolderTransferResult> {
+    return this.request(
+      "/api/sftp/download-dir-local",
+      "POST",
+      { sessionId, remoteDir, localDir, transferId: opts?.transferId },
+      HTTP_FOLDER_TRANSFER_TIMEOUT_MS,
+      opts?.signal
+    );
+  }
+
+  async sftpDownloadBlob(sessionId: string, remotePath: string, opts?: SftpTransferOptions): Promise<Blob> {
     if (this.disposed) throw new Error("Transport disposed");
+    if (opts?.signal?.aborted) throw createCancelledError();
     if (isMixedContentUrl(this.baseUrl)) {
       const err = new Error(
         "Блокировка Mixed Content: со страницы HTTPS браузер запрещает запросы к HTTP-шлюзу."
@@ -818,6 +903,18 @@ export class WsBridgeTransport implements TerminvoxBackend {
     if (this.authToken) headers["Authorization"] = `Bearer ${this.authToken}`;
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     if (ctrl) this.activeControllers.add(ctrl);
+    let abortedByCaller = false;
+    const onExternalAbort = () => {
+      abortedByCaller = true;
+      try {
+        ctrl?.abort(opts?.signal?.reason);
+      } catch {
+        // Ignore
+      }
+    };
+    if (opts?.signal) {
+      opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
     let timedOut = false;
     const timeoutMs = 300_000;
     const timer = ctrl
@@ -831,7 +928,8 @@ export class WsBridgeTransport implements TerminvoxBackend {
         }, timeoutMs)
       : null;
     (timer as { unref?: () => void } | null)?.unref?.();
-    const qs = `sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(remotePath)}`;
+    const txPart = opts?.transferId ? `&transferId=${encodeURIComponent(opts.transferId)}` : "";
+    const qs = `sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(remotePath)}${txPart}`;
     try {
       const res = await fetch(`${this.baseUrl}/api/sftp/download-stream?${qs}`, {
         method: "GET",
@@ -857,9 +955,13 @@ export class WsBridgeTransport implements TerminvoxBackend {
         timeoutErr.code = "ETIMEDOUT";
         throw timeoutErr;
       }
+      if (abortedByCaller || opts?.signal?.aborted) {
+        throw createCancelledError();
+      }
       throw err;
     } finally {
       if (timer !== null) clearTimeout(timer);
+      if (opts?.signal) opts.signal.removeEventListener("abort", onExternalAbort);
       if (ctrl) this.activeControllers.delete(ctrl);
     }
   }
@@ -867,9 +969,11 @@ export class WsBridgeTransport implements TerminvoxBackend {
   async sftpUploadBlob(
     sessionId: string,
     remotePath: string,
-    data: Blob | ArrayBuffer | Uint8Array
+    data: Blob | ArrayBuffer | Uint8Array,
+    opts?: SftpTransferOptions
   ): Promise<{ bytes: number }> {
     if (this.disposed) throw new Error("Transport disposed");
+    if (opts?.signal?.aborted) throw createCancelledError();
     if (isMixedContentUrl(this.baseUrl)) {
       const err = new Error(
         "Блокировка Mixed Content: со страницы HTTPS браузер запрещает запросы к HTTP-шлюзу."
@@ -891,6 +995,18 @@ export class WsBridgeTransport implements TerminvoxBackend {
         : data;
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     if (ctrl) this.activeControllers.add(ctrl);
+    let abortedByCaller = false;
+    const onExternalAbort = () => {
+      abortedByCaller = true;
+      try {
+        ctrl?.abort(opts?.signal?.reason);
+      } catch {
+        // Ignore
+      }
+    };
+    if (opts?.signal) {
+      opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
     let timedOut = false;
     const timeoutMs = 300_000;
     const timer = ctrl
@@ -904,7 +1020,8 @@ export class WsBridgeTransport implements TerminvoxBackend {
         }, timeoutMs)
       : null;
     (timer as { unref?: () => void } | null)?.unref?.();
-    const qs = `sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(remotePath)}`;
+    const txPart = opts?.transferId ? `&transferId=${encodeURIComponent(opts.transferId)}` : "";
+    const qs = `sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(remotePath)}${txPart}`;
     try {
       const res = await fetch(`${this.baseUrl}/api/sftp/upload-stream?${qs}`, {
         method: "POST",
@@ -933,9 +1050,13 @@ export class WsBridgeTransport implements TerminvoxBackend {
         timeoutErr.code = "ETIMEDOUT";
         throw timeoutErr;
       }
+      if (abortedByCaller || opts?.signal?.aborted) {
+        throw createCancelledError();
+      }
       throw err;
     } finally {
       if (timer !== null) clearTimeout(timer);
+      if (opts?.signal) opts.signal.removeEventListener("abort", onExternalAbort);
       if (ctrl) this.activeControllers.delete(ctrl);
     }
   }
@@ -944,14 +1065,36 @@ export class WsBridgeTransport implements TerminvoxBackend {
     srcSessionId: string,
     srcPath: string,
     dstSessionId: string,
-    dstPath: string
+    dstPath: string,
+    opts?: SftpTransferOptions
   ): Promise<{ bytes: number }> {
     return this.request(
       "/api/sftp/remote-to-remote",
       "POST",
-      { srcSessionId, srcPath, dstSessionId, dstPath },
-      HTTP_LONG_TIMEOUT_MS
+      { srcSessionId, srcPath, dstSessionId, dstPath, transferId: opts?.transferId },
+      HTTP_LONG_TIMEOUT_MS,
+      opts?.signal
     );
+  }
+
+  sftpTransferDirRemoteToRemote(
+    srcSessionId: string,
+    srcDir: string,
+    dstSessionId: string,
+    dstDir: string,
+    opts?: SftpTransferOptions
+  ): Promise<SftpFolderTransferResult> {
+    return this.request(
+      "/api/sftp/remote-to-remote-dir",
+      "POST",
+      { srcSessionId, srcDir, dstSessionId, dstDir, transferId: opts?.transferId },
+      HTTP_FOLDER_TRANSFER_TIMEOUT_MS,
+      opts?.signal
+    );
+  }
+
+  sftpCancelTransfer(transferId: string): Promise<{ ok: boolean; cancelled: boolean }> {
+    return this.request("/api/sftp/transfers/cancel", "POST", { transferId });
   }
 
   localFsList(localPath?: string): Promise<{ path: string; entries: SftpEntry[] }> {
@@ -991,6 +1134,13 @@ export class WsBridgeTransport implements TerminvoxBackend {
 
   fetchVoxPulse(sessionId: string): Promise<VoxPulseMetrics> {
     return this.request(`/api/pulse/${encodeURIComponent(sessionId)}`);
+  }
+
+  fetchVoxPulseFleet(
+    targets: VoxPulseFleetTarget[],
+    signal?: AbortSignal
+  ): Promise<{ items: VoxPulseFleetItem[]; collectedAt: number }> {
+    return this.request("/api/pulse/fleet", "POST", { targets }, 30_000, signal);
   }
 
   async loadEncryptedVault(): Promise<StoredVaultPayload | null> {

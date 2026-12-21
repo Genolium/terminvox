@@ -23,6 +23,7 @@ pub fn run() {
             local_fs::list_local_fs,
             local_fs::read_local_file_base64,
             local_fs::write_local_file_base64,
+            local_fs::mkdir_local_fs,
             pty::open_native_pty,
             pty::write_native_pty,
             pty::resize_native_pty,
@@ -52,10 +53,11 @@ pub fn run() {
 #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
 mod tests {
     use crate::local_fs::{
-        base64_decode, base64_encode, list_local_fs_sync, read_file_base64_bounded,
-        read_local_ssh_config_bounded, strip_windows_verbatim_prefix_str, validate_local_fs_path,
-        write_bytes_atomic, write_local_file_base64_sync, LocalFsEntry,
-        MAX_LOCAL_BASE64_INPUT_BYTES, MAX_LOCAL_TRANSFER_BYTES, MAX_SSH_CONFIG_BYTES,
+        base64_decode, base64_encode, list_local_fs_sync, mkdir_local_fs_sync,
+        read_file_base64_bounded, read_local_ssh_config_bounded,
+        strip_windows_verbatim_prefix_str, validate_local_fs_path, write_bytes_atomic,
+        write_local_file_base64_sync, LocalFsEntry, MAX_LOCAL_BASE64_INPUT_BYTES,
+        MAX_LOCAL_TRANSFER_BYTES, MAX_SSH_CONFIG_BYTES,
     };
     use crate::platform::resolve_gateway_url_value;
     use crate::pty::{decode_utf8_streaming, validate_allowed_shell, validate_session_id};
@@ -365,5 +367,18 @@ mod tests {
         };
         let regular_json = serde_json::to_string(&regular).unwrap();
         assert!(!regular_json.contains("symlinkTarget"));
+    }
+
+    #[test]
+    fn mkdir_local_fs_sync_creates_nested_dirs_and_rejects_invalid_path() {
+        assert!(mkdir_local_fs_sync("   ").is_err());
+        assert!(mkdir_local_fs_sync("/tmp/bad\0dir").is_err());
+
+        let base = std::env::temp_dir().join(format!("tvx_mkdir_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let nested = base.join("a").join("b").join("c");
+        mkdir_local_fs_sync(nested.to_str().unwrap()).expect("nested mkdir must succeed");
+        assert!(nested.is_dir());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
