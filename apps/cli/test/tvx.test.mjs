@@ -70,6 +70,21 @@ test("tvx health, doctor, probe, tunnel stop, ai, and audit strip ANSI/guard dat
       res.end(JSON.stringify({ ok: true, version: "2.9.0", platform: "linux", cwd: "/" }));
       return;
     }
+    if (req.url === "/api/metrics") {
+      res.end(
+        JSON.stringify({
+          ok: true,
+          version: "2.9.0",
+          uptimeSec: 123,
+          scopeSessions: 2,
+          activeTunnels: 1,
+          wsClients: 3,
+          memoryRssMb: 48,
+          nodeVersion: "v24.0.0",
+        })
+      );
+      return;
+    }
     if (req.url === "/api/audit") {
       res.end(
         JSON.stringify({
@@ -143,6 +158,19 @@ test("tvx health, doctor, probe, tunnel stop, ai, and audit strip ANSI/guard dat
     const h = await runTvx(["health"], env);
     assert.equal(h.code, 0);
     assert.match(h.stdout, /"ok": true/);
+
+    const mJson = await runTvx(["metrics", "--json"], env);
+    assert.equal(mJson.code, 0);
+    const metricsParsed = JSON.parse(mJson.stdout);
+    assert.equal(metricsParsed.ok, true);
+    assert.equal(metricsParsed.uptimeSec, 123);
+    assert.equal(metricsParsed.memoryRssMb, 48);
+
+    const mHuman = await runTvx(["metrics"], env);
+    assert.equal(mHuman.code, 0);
+    assert.match(mHuman.stdout, /Gateway:\s+v2\.9\.0/);
+    assert.match(mHuman.stdout, /Sessions: 2 · Tunnels: 1 · WS Clients: 3/);
+    assert.match(mHuman.stdout, /Memory:\s+48 MB RSS/);
 
     const d = await runTvx(["doctor"], env);
     assert.equal(d.code, 0);

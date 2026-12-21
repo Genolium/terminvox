@@ -138,6 +138,20 @@ async function main() {
   await page.getByRole("button", { name: /Начать с чистого сейфа|Импортировать и открыть Хосты/ }).click();
   await page.getByRole("heading", { name: "Хосты и инфраструктура" }).waitFor({ state: "visible", timeout: 10000 });
 
+  // 1b. Keyboard "/" quick-focus shortcut focuses host search without leaking "/"
+  await page.getByRole("heading", { name: "Хосты и инфраструктура" }).click();
+  await page.keyboard.press("/");
+  await page.waitForTimeout(100);
+  const hostSearch = page.getByRole("searchbox", { name: "Поиск хостов" });
+  const searchCheck = await hostSearch.evaluate((el) => ({
+    focused: document.activeElement === el,
+    value: el.value,
+  }));
+  if (!searchCheck.focused || searchCheck.value !== "") {
+    throw new Error("Expected '/' shortcut to focus empty host search, got " + JSON.stringify(searchCheck));
+  }
+  await hostSearch.blur();
+
   // 2. Lock & Unlock cycle (disabled submit while empty)
   await page.getByRole("button", { name: "Заблокировать сейф" }).click();
   await page.getByPlaceholder("Введите мастер-пароль...").waitFor({ state: "visible", timeout: 8000 });

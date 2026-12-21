@@ -194,3 +194,16 @@
   - `typecheck`: `0` ошибок (все 5 workspaces); `npm audit --omit=dev --audit-level=high`: `0 vulnerabilities`; `npm run unslop`: `0` находок в `34` файлах.
   - Тесты: `@terminvox/core` (`23/23`), `@terminvox/transport` (`10/10`), `@terminvox/gateway` (`18/18`), `@terminvox/desktop` (`33/33`), `@terminvox/cli` (`8/8`) — итого **92/92**; Rust `cargo clippy --all-targets -- -D warnings` (`0` замечаний) и `cargo test` (**16/16**).
   - Расширенный `npm run test:e2e` (`1440×900` и `390×844` на всех 6 разделах): пройден с `0` ошибок консоли/страницы и чистым stderr шлюза.
+
+---
+
+## 10. Усиления после `v2.9.0` (Sprints 7–10)
+
+- **Auth-Required / Offline E2EE Fallback (`wsTransport.ts`, `useTerminvoxStore.ts`):** при `TERMINVOX_REQUIRE_AUTH=1` клиент проверяет `health()` до открытия WebSocket и защищённых REST-вызовов, а локально зашифрованный сейф сохраняется/разблокируется через `ENCRYPTED_LOCAL_VAULT_KEY` без отправки паролей и без ошибок `401` при старте.
+- **Экспорт хостов CSV без секретов (`textHelpers.ts`, `HostsVaultView.tsx`):** функция `exportHostsToCsv()` формирует UTF-8 BOM CSV с нейтрализацией CSV formula injection (`=`, `+`, `-`, `@`, пробелы/переводы строк) и полностью исключает пароли, passphrase и приватные ключи.
+- **Наблюдаемость и проверка продакшена (`server.ts`, `scripts/smoke-prod.mjs`):**
+  - `GET /api/metrics` защищён Bearer-аутентификацией при `TERMINVOX_REQUIRE_AUTH=1`.
+  - Входящий `X-Request-Id` принимается только по строгому шаблону `^[A-Za-z0-9._-]{1,64}$`, иначе генерируется UUID v4.
+  - `TERMINVOX_LOG_JSON=1` пишет структурированные access-логи без query-строк, токенов и тел запросов.
+  - `npm run smoke:prod` (`scripts/smoke-prod.mjs`) проверяет `/`, заголовки CSP/HSTS, эхо `X-Request-Id` на `/api/health`, `401`-затвор `/api/metrics` и отклонение невалидного WS-токена (`4001`/`4008`/`401`).
+- **Декомпозиция критических путей (`store/`, `gateway/src/`, `sftp/`):** выделены `splitTree.ts`, `sessionBuffer.ts`, `vaultStorage.ts`, `httpUtils.ts`, `voxAi.ts`, `hostProbe.ts` и `SftpActionModals.tsx` с отдельными юнит-тестами.

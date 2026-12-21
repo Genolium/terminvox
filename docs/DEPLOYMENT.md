@@ -42,6 +42,7 @@ curl -i http://127.0.0.1:47821/api/health
 - `TERMINVOX_DATA_DIR=/data` — volume для зашифрованных сейфов, пользователей и аудита (`0o600`; контейнер работает с `read_only: true`, `init: true`, `tmpfs` `/tmp` `64m noexec` и `pids_limit: 256`).
 - `TERMINVOX_DISABLE_HOST_LOCAL=1` — **обязательно для публичного сервера**: отключает локальный шелл контейнера, ФС контейнера и приватные AI-эндпоинты (для разрешения локального Ollama добавьте `TERMINVOX_ALLOW_PRIVATE_AI=1`).
 - `TERMINVOX_REQUIRE_AUTH=1` — **включено по умолчанию в Dockerfile и docker-compose.yml**: требует Bearer-аутентификации на всех приватных маршрутах шлюза (кроме `/api/health`, `/api/auth/login`, `/api/auth/register`). Для изолированной домашней LAN можно явно задать `TERMINVOX_REQUIRE_AUTH=0`.
+- `TERMINVOX_LOG_JSON=1` — включает структурированный вывод access-логов в JSON (без query-параметров, токенов и тел запросов).
 - `TERMINVOX_ALLOWED_ORIGINS` — дополнительные разрешённые `Origin` через запятую (запросы к собственному `Host` сервера и `https://genolium.github.io` разрешены автоматически).
 
 ### Вариант A: Автоматический HTTPS через Caddy (рекомендуется для домена + GitHub Pages)
@@ -52,24 +53,43 @@ ssh.example.com {
 ```
 Caddy сам выпустит TLS-сертификат Let's Encrypt и проксирует WebSocket `/ws` по `wss://`.
 
-### Вариант B: Nginx Reverse Proxy (TLS + WebSocket `/ws`)
+### Вариант B: Nginx Reverse Proxy (TLS + WebSocket `/ws` + streaming SFTP 512m)
 ```nginx
 server {
     listen 443 ssl http2;
     server_name ssh.example.com;
+    client_max_body_size 25m;
+
+    location = /api/sftp/upload-stream {
+        proxy_pass http://127.0.0.1:47821;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+        client_max_body_size 512m;
+    }
 
     location / {
         proxy_pass http://127.0.0.1:47821;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_request_buffering off;
-        client_max_body_size 512m;
     }
 }
 ```
+
+### Проверка живого сервера (smoke-тест)
+```bash
+npm run smoke:prod -- https://ssh.example.com
+```
+Скрипт проверяет `GET /` (CSP/HSTS), `GET /api/health` (эхо `X-Request-Id`), защиту `GET /api/metrics` (`401` при `authRequired: true`) и отклонение невалидного токена на `wss://<host>/ws` (`4001`/`4008`).
 
 ### Диагностика `502 Bad Gateway` при открытии по IP
 1. Если на самом сервере `curl -i http://127.0.0.1:47821/api/health` отвечает `HTTP/1.1 200 OK`, а в браузере ошибка `502` — трафик к порту `47821` обрывается **VPN/прокси-клиентом** (например, встроенным Opera VPN или зарубежным TUN-туннелем). Добавьте IP сервера в исключения `Direct/Bypass` вашего VPN и откройте порт `ufw allow 47821/tcp`.

@@ -4,6 +4,20 @@
 
 ---
 
+## `[Unreleased]` — Post-`v2.9.0` Hardening, Modularization, Observability & Live UI Polish (Sprints 7–10)
+
+### Новые возможности и UX (`@terminvox/core`, `@terminvox/desktop`, `@terminvox/cli`)
+- **Starter DevOps Packs (`packages/core/src/snippets/starterPacks.ts`):** 4 встроенных пакета (14 `|sh`-экранированных шаблонов) и модальная «Библиотека шаблонов» в `SnippetsMultiExecView`.
+- **Хосты, терминал и SFTP:** безопасный экспорт хостов в CSV (`exportHostsToCsv`, UTF-8 BOM, без секретов), быстрый фокус поиска `/` (capture-phase, без ввода символа), переключение сплит-панелей `Alt+[` / `Alt+]`, автозапуск туннелей (`startAutoStartTunnels()`), инспекция целей симлинков (`readlink`), фильтр по типу объектов (`Все`/`Папки`/`Файлы`/`Ссылки`) и сводный футер панелей SFTP.
+- **CLI `tvx`:** добавлены `tvx metrics [--json]`, `tvx sftp get`/`put` (стриминг до `512 MiB`), `tvx tunnel start <L|R|D>` и вывод auth/bastion-режима в `tvx doctor`.
+- **Исправления живого браузерного аудита:** устранена ошибка старта при `authRequired: true` (оффлайн E2EE-фолбэк `ENCRYPTED_LOCAL_VAULT_KEY`, `health()` до открытия WS), скрыт локальный шелл в Cloud Bastion (включая empty-state), удалена двойная стрелка `<select>` (`::picker-icon` + `background-image: none`), исправлено усечение `Terminvox` и верхний отступ на мобильном экране `390×844`.
+
+### Архитектура, наблюдаемость и эксплуатация (`@terminvox/gateway`, `scripts/`)
+- **Декомпозиция монолитов:** `useTerminvoxStore.ts` → `store/{splitTree,sessionBuffer,vaultStorage}.ts`; `services/gateway/src/server.ts` → `{httpUtils,voxAi,hostProbe}.ts`; `DualPaneSftpView.tsx` → `sftp/{sftpUtils,SftpActionModals}.tsx`.
+- **Наблюдаемость и smoke-тест:** `GET /api/metrics` (auth-gated), `X-Request-Id` валидация/эхо, `TERMINVOX_LOG_JSON=1`, Nginx `location = /api/sftp/upload-stream` (`512m` + `proxy_request_buffering off`), скрипт `npm run smoke:prod` (`scripts/smoke-prod.mjs`) и двухфазный `npm run test:e2e` (локальный + hardened Bastion).
+
+---
+
 ## `v2.9.0` — Streaming SFTP, Join-Semilattice CRDT, Asciicast Replay, MultiExec Diff, WCAG AA & Hardened Bastion
 
 ### Безопасность, криптография и шлюз (`@terminvox/core`, `@terminvox/gateway`, Rust, Docker, CI/Mobile)

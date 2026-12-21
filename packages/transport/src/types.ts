@@ -182,12 +182,24 @@ export interface StoredVaultPayload {
   updatedAt: number;
 }
 
+export interface GatewayMetrics {
+  ok: boolean;
+  version: string;
+  uptimeSec: number;
+  scopeSessions: number;
+  activeTunnels: number;
+  wsClients: number;
+  memoryRssMb: number;
+  nodeVersion: string;
+}
+
 export interface TerminvoxBackend {
   getBaseUrl(): string;
   setBaseUrl(url: string): void;
   getAuthToken(): string | null;
   setAuthToken(token: string | null): void;
   health(): Promise<{ ok: boolean; version: string; platform: string; cwd: string; hostLocalDisabled?: boolean; authRequired?: boolean }>;
+  metrics?(): Promise<GatewayMetrics>;
 
   authRegister(params: {
     email: string;

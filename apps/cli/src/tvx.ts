@@ -456,6 +456,7 @@ function printHelp() {
 
 Usage:
   tvx health [--json]                                  Check local/remote Terminvox gateway status
+  tvx metrics [--json]                                 Show gateway runtime metrics (sessions, tunnels, RSS)
   tvx doctor [--json]                                  Run diagnostics on gateway, token, and ~/.ssh/config
   tvx probe <host[:port]> [...] [--strict] [--json]    Test TCP reachability & SSH banners via gateway
   tvx probe --from-ssh-config [path] [--strict]        Probe all hosts discovered in OpenSSH config
@@ -544,6 +545,18 @@ async function main() {
       case "health": {
         const h = await transport.health();
         printOutput(h);
+        return;
+      }
+
+      case "metrics": {
+        const m = await transport.metrics();
+        const human = [
+          `Gateway:  v${stripAnsiControls(m.version)} (Node ${stripAnsiControls(m.nodeVersion)})`,
+          `Uptime:   ${m.uptimeSec}s`,
+          `Sessions: ${m.scopeSessions} · Tunnels: ${m.activeTunnels} · WS Clients: ${m.wsClients}`,
+          `Memory:   ${m.memoryRssMb} MB RSS`,
+        ].join("\n");
+        printOutput(m, human);
         return;
       }
 

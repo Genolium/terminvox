@@ -70,11 +70,14 @@ export function HostsVaultView() {
       const input = searchWrapRef.current?.querySelector("input");
       if (!input) return;
       e.preventDefault();
-      input.focus();
-      input.select();
+      e.stopPropagation();
+      window.requestAnimationFrame(() => {
+        input.focus();
+        input.select();
+      });
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, []);
 
   const handleExportSshConfig = () => {

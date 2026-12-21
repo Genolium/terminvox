@@ -55,7 +55,8 @@ Booting ──(найден vault.enc.json)────────────�
 ### Авторизация и аудит
 | Метод | Путь | Описание |
 |---|---|---|
-| `GET` / `HEAD` | `/api/health` | Статус шлюза, версия `2.9.0`, платформа, флаг `hostLocalDisabled`, флаг `authRequired`, `Cache-Control: no-store` |
+| `GET` / `HEAD` | `/api/health` | Статус шлюза, версия `2.9.0`, платформа, флаг `hostLocalDisabled`, флаг `authRequired`, заголовок `X-Request-Id`, `Cache-Control: no-store` |
+| `GET` | `/api/metrics` | Метрики рантайма (`uptimeSec`, `scopeSessions`, `activeTunnels`, `wsClients`, `memoryRssMb`, `nodeVersion`), защищён Bearer-аутентификацией при `TERMINVOX_REQUIRE_AUTH=1` |
 | `POST` | `/api/auth/register` | Регистрация (`email`, `password`, `displayName`, `deviceName`) с защитой от дублирующих гонок и rate limit |
 | `POST` | `/api/auth/login` | Вход (`email`, `password` <= 512 символов) + rate limit 10 попыток/мин (`TERMINVOX_TRUST_PROXY=1` учитывает `X-Forwarded-For`) |
 | `GET` | `/api/auth/me` | Текущий профиль и список активных устройств (`DeviceSessionInfo` с `id`, `Bearer`) |
@@ -104,3 +105,8 @@ Booting ──(найден vault.enc.json)────────────�
 - `broadcastEvent()` маршрутизирует события за `O(1)` через индекс `clientsByScope`.
 - Отдача статических файлов объединена в один `stat` с асинхронным сжатием `gzip`, сохранением заголовка `Vary: Origin, Accept-Encoding`, слабым `ETag` (`304`), `realpath`-проверкой симлинков и пропуском тела для `HEAD`.
 - `SshJumpHostConfig` поддерживает рекурсивные JumpHost-цепочки до 3 переходов с проверкой отпечатков `knownHosts` на каждом уровне.
+- **Наблюдаемость (`server.ts`):** валидация/генерация `X-Request-Id` (`^[A-Za-z0-9._-]{1,64}$`, экспонируется через `Access-Control-Expose-Headers`), опциональное структурированное JSON-логирование запросов при `TERMINVOX_LOG_JSON=1` (без query, токенов и тел) и read-only smoke-проверка продакшена `scripts/smoke-prod.mjs`.
+- **Декомпозиция модулей (Sprint 9–10):**
+  - Gateway: `httpUtils.ts` (`HttpError`, `readBoundedText`, `assertValidEndpointUrl`), `voxAi.ts` (`normalizeVoxAiEndpoint`, `parseSafeAiJson`, `resolveVoxAi`), `hostProbe.ts` (`stripClientConnectAddress`, `assertAllowedSshTarget`, `probeSingleHost`).
+  - Desktop Store: `splitTree.ts`, `sessionBuffer.ts`, `vaultStorage.ts` (полный реэкспорт через `useTerminvoxStore.ts`).
+  - SFTP UI: `components/sftp/sftpUtils.ts` (`SftpKindFilter`, `summarizeSftpEntries`) и `components/sftp/SftpActionModals.tsx`.

@@ -684,6 +684,10 @@ export class WsBridgeTransport implements TerminvoxBackend {
     return res;
   }
 
+  async metrics() {
+    return this.request<import("./types.js").GatewayMetrics>("/api/metrics", "GET", undefined, HTTP_HEALTH_TIMEOUT_MS);
+  }
+
   async authRegister(params: {
     email: string;
     password: string;

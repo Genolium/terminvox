@@ -34,18 +34,24 @@ export function saveSftpBookmarks(map: Record<string, string[]>): void {
   }
 }
 
+export type SftpKindFilter = "all" | "dirs" | "files" | "links";
+
 export function sortAndFilterSftpEntries(
   entries: SftpEntry[],
   showHidden: boolean,
   filterTermRaw: string,
   sortBy: "name" | "size" | "mode",
-  sortDir: "asc" | "desc"
+  sortDir: "asc" | "desc",
+  kindFilter: SftpKindFilter = "all"
 ): SftpEntry[] {
   const filterTerm = filterTermRaw.trim().toLowerCase();
   return entries
     .filter((e) => {
       if (!showHidden && e.name.startsWith(".")) return false;
       if (filterTerm && !e.name.toLowerCase().includes(filterTerm)) return false;
+      if (kindFilter === "dirs" && !e.isDirectory) return false;
+      if (kindFilter === "files" && (e.isDirectory || e.isSymlink)) return false;
+      if (kindFilter === "links" && !e.isSymlink) return false;
       return true;
     })
     .sort((a, b) => {

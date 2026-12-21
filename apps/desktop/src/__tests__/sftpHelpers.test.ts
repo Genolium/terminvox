@@ -92,4 +92,26 @@ describe("sftpUtils helpers", () => {
       selectedBytes: 400,
     });
   });
+
+  it("filters SFTP entries by kind (all, dirs, files, links)", () => {
+    const entries = [
+      makeEntry({ name: "etc", path: "/etc", isDirectory: true, size: 0 }),
+      makeEntry({ name: "app.conf", path: "/app.conf", size: 120 }),
+      makeEntry({ name: "current", path: "/current", isSymlink: true, symlinkTarget: "/releases/v2", size: 12 }),
+      makeEntry({ name: "dir-link", path: "/dir-link", isDirectory: true, isSymlink: true, symlinkTarget: "/opt", size: 0 }),
+    ];
+
+    expect(sortAndFilterSftpEntries(entries, true, "", "name", "asc", "all")).toHaveLength(4);
+    expect(sortAndFilterSftpEntries(entries, true, "", "name", "asc", "dirs").map((e) => e.name)).toEqual([
+      "dir-link",
+      "etc",
+    ]);
+    expect(sortAndFilterSftpEntries(entries, true, "", "name", "asc", "files").map((e) => e.name)).toEqual([
+      "app.conf",
+    ]);
+    expect(sortAndFilterSftpEntries(entries, true, "", "name", "asc", "links").map((e) => e.name)).toEqual([
+      "dir-link",
+      "current",
+    ]);
+  });
 });
