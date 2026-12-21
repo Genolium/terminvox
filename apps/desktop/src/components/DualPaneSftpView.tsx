@@ -1,24 +1,22 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { Button, Checkbox, Input, Progress, SegmentedControl, Select, Switch } from "glisse";
+import { Button, Progress, SegmentedControl, Switch } from "glisse";
 import { getThemeById, toBase64 } from "@terminvox/core";
 import { isTauriEnvironment, type SftpEntry } from "@terminvox/transport";
 import { useIsMobile } from "../hooks/useIsMobile";
 import { backend, useTerminvoxStore } from "../store/useTerminvoxStore";
 import { downloadBlobFile } from "../utils/downloadBlob";
 import { SftpActionModals } from "./sftp/SftpActionModals";
+import { SftpPane } from "./sftp/SftpPane";
 import {
   formatFileSize,
   getParentDirPath,
   IMAGE_EXT_RE,
   loadSftpBookmarks,
   MAX_BOOKMARKS_PER_SOURCE,
-  parseBreadcrumbSegments,
   sanitizeFileName,
   saveSftpBookmarks,
-  SFTP_DRAG_MIME,
   sortAndFilterSftpEntries,
-  summarizeSftpEntries,
   type SftpKindFilter,
 } from "./sftp/sftpUtils";
 
@@ -114,12 +112,9 @@ export function DualPaneSftpView() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [statusIsError, setStatusIsError] = useState(false);
   const [dragHoverSide, setDragHoverSide] = useState<"left" | "right" | null>(null);
-  const dragDepthRef = useRef<{ left: number; right: number }>({ left: 0, right: 0 });
   const [activeSide, setActiveSide] = useState<"left" | "right">("right");
   const [selectedLeft, setSelectedLeft] = useState<Set<string>>(() => new Set());
   const [selectedRight, setSelectedRight] = useState<Set<string>>(() => new Set());
-  const leftUploadInputRef = useRef<HTMLInputElement | null>(null);
-  const rightUploadInputRef = useRef<HTMLInputElement | null>(null);
 
   const reportStatus = useCallback((msg: string, isError = false) => {
     setStatusMessage(msg);
@@ -366,7 +361,6 @@ export function DualPaneSftpView() {
 
   const handleDropFiles = async (side: "left" | "right", source: string, dirPath: string, files: FileList) => {
     setDragHoverSide(null);
-    dragDepthRef.current[side] = 0;
     if (!source || source === "local" || files.length === 0) return;
     try {
       let uploaded = 0;
@@ -577,629 +571,102 @@ export function DualPaneSftpView() {
     return () => window.removeEventListener("keydown", onKey);
   }, [section, editorTarget, mkdirTarget, newFileTarget, renameTarget, deleteTarget, batchDeleteTarget, chmodTarget, previewTarget]);
 
-  const renderPane = (
-    side: "left" | "right",
-    source: string,
-    pathVal: string,
-    setPathVal: (v: string) => void,
-    entries: SftpEntry[],
-    visible: SftpEntry[]
-  ) => {
-    const rawFilter = side === "left" ? leftFilter : rightFilter;
-    const setFilterTerm = side === "left" ? setLeftFilter : setRightFilter;
-    const kindFilter = side === "left" ? leftKindFilter : rightKindFilter;
-    const setKindFilter = side === "left" ? setLeftKindFilter : setRightKindFilter;
-    const selectedSet = side === "left" ? selectedLeft : selectedRight;
-    const setSelectedSet = side === "left" ? setSelectedLeft : setSelectedRight;
-    const uploadRef = side === "left" ? leftUploadInputRef : rightUploadInputRef;
-    const oppositeSource = side === "left" ? rightSource : leftSource;
-    const isDropZone = source && source !== "local";
-    const sessionDisconnected = Boolean(
+  const handleDragHoverChange = (side: "left" | "right", hovering: boolean) => {
+    if (hovering) setDragHoverSide(side);
+    else setDragHoverSide((cur) => (cur === side ? null : cur));
+  };
+
+  const handleCrossDrop = (fromSide: "left" | "right", path: string) => {
+    const srcEntries = fromSide === "left" ? leftEntries : rightEntries;
+    const dragged = srcEntries.find((x) => x.path === path);
+    if (dragged) void handleTransfer(fromSide, dragged);
+  };
+
+  const handleCloudUpload = (fromSide: "left" | "right", files: FileList) => {
+    const targetSide = fromSide === "left" ? "right" : "left";
+    const targetSession = targetSide === "right" ? rightSource : leftSource;
+    const targetDir = targetSide === "right" ? rightPath : leftPath;
+    if (targetSession && targetSession !== "local") {
+      void handleDropFiles(targetSide, targetSession, targetDir, files);
+    }
+  };
+
+  const handleCopyPath = (path: string) => {
+    void navigator.clipboard?.writeText(path).catch(() => {});
+    reportStatus(`Путь скопирован: ${path}`);
+  };
+
+  const isPaneDisconnected = (source: string) =>
+    Boolean(
       source &&
         source !== "local" &&
         !source.startsWith("host:") &&
         !sshSessions.some((s) => s.id === source)
     );
-    const breadcrumbs = source ? parseBreadcrumbSegments(pathVal) : [];
-    const selectedEntries = entries.filter((e) => selectedSet.has(e.path));
-    const allVisibleSelected = visible.length > 0 && visible.every((e) => selectedSet.has(e.path));
 
-    return (
-      <div
-        onMouseDown={() => setActiveSide(side)}
-        onDragEnter={(e) => {
-          const hasCrossDrag = Array.from(e.dataTransfer.types).includes(SFTP_DRAG_MIME);
-          if (!isDropZone && !hasCrossDrag) return;
-          e.preventDefault();
-          dragDepthRef.current[side] += 1;
-          setDragHoverSide(side);
-        }}
-        onDragOver={(e) => {
-          const hasCrossDrag = Array.from(e.dataTransfer.types).includes(SFTP_DRAG_MIME);
-          if (!isDropZone && !hasCrossDrag) return;
-          e.preventDefault();
-        }}
-        onDragLeave={() => {
-          if (dragDepthRef.current[side] === 0) return;
-          dragDepthRef.current[side] = Math.max(0, dragDepthRef.current[side] - 1);
-          if (dragDepthRef.current[side] === 0) {
-            setDragHoverSide((cur) => (cur === side ? null : cur));
-          }
-        }}
-        onDrop={(e) => {
-          dragDepthRef.current[side] = 0;
-          setDragHoverSide(null);
-          const crossRaw = e.dataTransfer.getData(SFTP_DRAG_MIME);
-          if (crossRaw) {
-            e.preventDefault();
-            try {
-              const payload = JSON.parse(crossRaw) as { fromSide: "left" | "right"; path: string };
-              if (payload.fromSide !== side) {
-                const srcEntries = payload.fromSide === "left" ? leftEntries : rightEntries;
-                const dragged = srcEntries.find((x) => x.path === payload.path);
-                if (dragged) void handleTransfer(payload.fromSide, dragged);
-              }
-            } catch {
-              // Ignore malformed D&D payload
-            }
-            return;
-          }
-          if (!isDropZone) return;
-          e.preventDefault();
-          if (e.dataTransfer.files.length > 0) {
-            void handleDropFiles(side, source, pathVal, e.dataTransfer.files);
-          }
-        }}
-        style={{
-          flex: 1,
-          display: "flex",
-          flexDirection: "column",
-          border:
-            dragHoverSide === side
-              ? "1.5px dashed var(--tvx-accent)"
-              : activeSide === side
-                ? "1px solid var(--tvx-accent-border)"
-                : "1px solid var(--tvx-border)",
-          borderRadius: 14,
-          background: "var(--tvx-surface)",
-          overflow: "hidden",
-          minWidth: 0,
-        }}
-      >
-        <div
-          style={{
-            padding: isMobile ? "8px 10px" : "10px 14px",
-            borderBottom: "1px solid var(--tvx-border)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 8,
-          }}
-        >
-          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-            <div style={{ minWidth: isMobile ? "100%" : 210 }}>
-              <Select
-                aria-label={`Источник ${side}`}
-                size="sm"
-                value={source}
-                onValueChange={(v) => void handleSelectSource(side, v)}
-                items={sourceOptions}
-              />
-            </div>
-            <div style={{ flex: 1, minWidth: 140 }}>
-              <Input
-                aria-label={`Путь ${side}`}
-                size="sm"
-                value={pathVal}
-                onValueChange={setPathVal}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void loadPane(side, source, pathVal);
-                }}
-              />
-            </div>
-            <Button
-              size="sm"
-              onClick={() => {
-                const parent = getParentDirPath(pathVal);
-                void loadPane(side, source, parent);
-              }}
-            >
-              Вверх
-            </Button>
-            {source && (
-              <>
-                <Button
-                  size="sm"
-                  variant={(bookmarksBySource[getBookmarkKey(source)] ?? []).includes(pathVal.trim()) ? "filled" : "glass"}
-                  title="Закладка текущей папки"
-                  aria-label="Закладка текущей папки"
-                  onClick={() => toggleBookmark(source, pathVal)}
-                >
-                  ★
-                </Button>
-                <Button size="sm" onClick={() => void loadPane(side, source, pathVal)}>
-                  Обновить
-                </Button>
-              </>
-            )}
-            {source && source !== "local" && (
-              <>
-                <Button
-                  size="sm"
-                  title="Открыть текущую папку в терминале (cd)"
-                  onClick={() => openSftpDirInTerminal(source, pathVal)}
-                >
-                  В терминал
-                </Button>
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    setMkdirName("");
-                    setMkdirTarget({ side, source, dirPath: pathVal });
-                  }}
-                >
-                  + Папка
-                </Button>
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    setNewFileName("");
-                    setNewFileTarget({ side, source, dirPath: pathVal });
-                  }}
-                >
-                  + Файл
-                </Button>
-              </>
-            )}
-          </div>
-          {source && (bookmarksBySource[getBookmarkKey(source)] ?? []).length > 0 && (
-            <div className="tvx-no-scrollbar" style={{ display: "flex", alignItems: "center", gap: 6, overflowX: "auto" }}>
-              <span style={{ fontSize: 11, color: "var(--tvx-muted)", flexShrink: 0 }}>Закладки:</span>
-              {(bookmarksBySource[getBookmarkKey(source)] ?? []).map((bm) => (
-                <button
-                  key={bm}
-                  type="button"
-                  onClick={() => void loadPane(side, source, bm)}
-                  style={{
-                    border: "1px solid var(--tvx-border)",
-                    background: pathVal === bm ? "var(--tvx-accent-soft)" : "var(--tvx-subtle)",
-                    color: pathVal === bm ? "var(--tvx-accent)" : "var(--tvx-text-secondary)",
-                    fontFamily: "var(--tvx-mono)",
-                    fontSize: 11,
-                    padding: "1px 7px",
-                    borderRadius: 6,
-                    cursor: "pointer",
-                    flexShrink: 0,
-                  }}
-                >
-                  {bm}
-                </button>
-              ))}
-            </div>
-          )}
-          {source && !(source === "local" && localFsCloudDisabled) && (
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-              <div className="tvx-no-scrollbar" style={{ display: "flex", alignItems: "center", gap: 4, overflowX: "auto", minWidth: 0, flex: 1 }}>
-                {breadcrumbs.map((seg, idx) => (
-                  <span key={`${seg.path}-${idx}`} style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                    {idx > 0 && <span style={{ color: "var(--tvx-muted)", fontSize: 11 }}>/</span>}
-                    <button
-                      type="button"
-                      onClick={() => void loadPane(side, source, seg.path)}
-                      style={{
-                        border: "none",
-                        background: idx === breadcrumbs.length - 1 ? "var(--tvx-accent-soft)" : "transparent",
-                        color: idx === breadcrumbs.length - 1 ? "var(--tvx-accent)" : "var(--tvx-text-secondary)",
-                        fontFamily: "var(--tvx-mono)",
-                        fontSize: 11,
-                        padding: "2px 6px",
-                        borderRadius: 6,
-                        cursor: "pointer",
-                      }}
-                    >
-                      {seg.label}
-                    </button>
-                  </span>
-                ))}
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, width: isMobile ? "100%" : "auto", flexWrap: "nowrap" }}>
-                {entries.length > 0 && (
-                  <div style={{ width: isMobile ? 116 : 112, flexShrink: 0 }}>
-                    <Select
-                      aria-label={`Тип объектов ${side}`}
-                      size="sm"
-                      value={kindFilter}
-                      onValueChange={(v) => setKindFilter(v as SftpKindFilter)}
-                      items={[
-                        { value: "all", label: "Все" },
-                        { value: "dirs", label: "Папки" },
-                        { value: "files", label: "Файлы" },
-                        { value: "links", label: "Ссылки" },
-                      ]}
-                    />
-                  </div>
-                )}
-                <div style={{ width: isMobile ? undefined : 170, flex: isMobile ? 1 : undefined, minWidth: 0 }}>
-                  <Input
-                    aria-label={`Фильтр файлов ${side}`}
-                    size="sm"
-                    value={rawFilter}
-                    onValueChange={setFilterTerm}
-                    placeholder="Фильтр..."
-                  />
-                </div>
-              </div>
-            </div>
-          )}
-          {selectedEntries.length > 0 && (
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-                padding: "4px 8px",
-                borderRadius: 8,
-                background: "var(--tvx-accent-soft)",
-                fontSize: 12,
-                flexWrap: "wrap",
-              }}
-            >
-              <span>Выбрано: {selectedEntries.length}</span>
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                <Button size="sm" onClick={() => void triggerSftpBatchTransfer(side, entries, selectedSet)}>
-                  {side === "left" ? "Передать →" : "Скачать / →"}
-                </Button>
-                {source !== "local" && (
-                  <Button
-                    size="sm"
-                    destructive
-                    onClick={() => setBatchDeleteTarget({ side, source, entries: selectedEntries })}
-                  >
-                    Удалить ({selectedEntries.length})
-                  </Button>
-                )}
-                <Button size="sm" onClick={() => setSelectedSet(new Set())}>
-                  Сбросить
-                </Button>
-              </div>
-            </div>
-          )}
-          {sessionDisconnected && (
-            <div
-              role="alert"
-              style={{
-                padding: "6px 10px",
-                borderRadius: 8,
-                background: "var(--tvx-danger-soft)",
-                color: "var(--tvx-danger)",
-                fontSize: 12,
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: 8,
-              }}
-            >
-              <span>SSH-сессия для этой панели отключена.</span>
-              <Button size="sm" onClick={() => applyPaneSource(side, sshSessions[0]?.id ?? "")}>
-                Сбросить
-              </Button>
-            </div>
-          )}
-        </div>
-
-        <div style={{ flex: 1, overflowY: "auto", padding: "4px 8px" }}>
-          {authNeeded ? (
-            <div
-              style={{
-                padding: 28,
-                textAlign: "center",
-                fontSize: 13,
-                color: "var(--tvx-muted)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 12,
-                alignItems: "center",
-                justifyContent: "center",
-                height: "100%",
-              }}
-            >
-              <strong style={{ color: "var(--tvx-text)", fontSize: 13.5 }}>Требуется вход в VoxSync</strong>
-              <span style={{ maxWidth: 360, lineHeight: 1.5 }}>
-                Этот шлюз работает в защищённом режиме. Войдите в аккаунт VoxSync, чтобы просматривать и передавать файлы по SFTP.
-              </span>
-              <Button size="sm" variant="filled" onClick={() => openSettings("account")}>
-                Войти в VoxSync
-              </Button>
-            </div>
-          ) : !source ? (
-            <div style={{ padding: 28, textAlign: "center", fontSize: 13, color: "var(--tvx-muted)", display: "flex", flexDirection: "column", gap: 10, alignItems: "center" }}>
-              <span>
-                {savedHosts.length === 0
-                  ? "Нет сохранённых SSH-серверов для просмотра по SFTP."
-                  : "Выберите сохранённый сервер или активную SSH-сессию в списке выше."}
-              </span>
-              {savedHosts.length === 0 && (
-                <Button size="sm" variant="filled" onClick={() => openHostModal(null)}>
-                  + Добавить SSH-сервер
-                </Button>
-              )}
-            </div>
-          ) : source === "local" && localFsCloudDisabled ? (
-            <div
-              style={{
-                padding: 28,
-                textAlign: "center",
-                fontSize: 13,
-                color: "var(--tvx-muted)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 12,
-                alignItems: "center",
-                justifyContent: "center",
-                height: "100%",
-              }}
-            >
-              <strong style={{ color: "var(--tvx-text)", fontSize: 13.5 }}>Облачный режим браузера</strong>
-              <span style={{ maxWidth: 360, lineHeight: 1.5 }}>
-                Прямой обзор локальных дисков доступен в настольном приложении Terminvox или при локальном шлюзе. В браузере загружайте файлы с устройства прямо на сервер и скачивайте файлы кнопкой ←.
-              </span>
-              <input
-                ref={uploadRef}
-                type="file"
-                multiple
-                aria-label="Выбрать файлы для загрузки по SFTP"
-                className="tvx-sr-only"
-                onChange={(e) => {
-                  const files = e.target.files;
-                  const targetSide = side === "left" ? "right" : "left";
-                  const targetSession = targetSide === "right" ? rightSource : leftSource;
-                  const targetDir = targetSide === "right" ? rightPath : leftPath;
-                  if (files && files.length > 0 && targetSession && targetSession !== "local") {
-                    void handleDropFiles(targetSide, targetSession, targetDir, files);
-                  }
-                  e.target.value = "";
-                }}
-              />
-              <Button
-                size="sm"
-                variant="filled"
-                disabled={!(oppositeSource && oppositeSource !== "local")}
-                onClick={() => uploadRef.current?.click()}
-              >
-                Выбрать файлы и загрузить на сервер
-              </Button>
-            </div>
-          ) : (
-            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
-              <thead>
-                <tr style={{ color: "var(--tvx-muted)", textAlign: "left", borderBottom: "1px solid var(--tvx-border)" }}>
-                  <th style={{ padding: "8px 4px", width: 28 }}>
-                    <Checkbox
-                      aria-label={`Выбрать все файлы в панели ${side}`}
-                      checked={allVisibleSelected}
-                      onCheckedChange={(chk) => {
-                        setSelectedSet(chk ? new Set(visible.map((e) => e.path)) : new Set());
-                      }}
-                    />
-                  </th>
-                  <th style={{ padding: "8px 6px", fontWeight: 500 }}>
-                    <button
-                      type="button"
-                      onClick={() => toggleSort("name")}
-                      style={{ border: "none", background: "transparent", color: "inherit", font: "inherit", cursor: "pointer" }}
-                    >
-                      Имя {sortBy === "name" ? (sortDir === "asc" ? "↑" : "↓") : ""}
-                    </button>
-                  </th>
-                  <th style={{ padding: "8px 6px", fontWeight: 500, textAlign: "right" }}>
-                    <button
-                      type="button"
-                      onClick={() => toggleSort("size")}
-                      style={{ border: "none", background: "transparent", color: "inherit", font: "inherit", cursor: "pointer" }}
-                    >
-                      Размер {sortBy === "size" ? (sortDir === "asc" ? "↑" : "↓") : ""}
-                    </button>
-                  </th>
-                  {!isMobile && (
-                    <th style={{ padding: "8px 6px", fontWeight: 500, textAlign: "right" }}>
-                      <button
-                        type="button"
-                        onClick={() => toggleSort("mode")}
-                        style={{ border: "none", background: "transparent", color: "inherit", font: "inherit", cursor: "pointer" }}
-                      >
-                        Права {sortBy === "mode" ? (sortDir === "asc" ? "↑" : "↓") : ""}
-                      </button>
-                    </th>
-                  )}
-                  <th style={{ padding: "8px 6px", fontWeight: 500, textAlign: "right" }}>Действия</th>
-                </tr>
-              </thead>
-              <tbody>
-                {visible.map((entry) => {
-                  const isChecked = selectedSet.has(entry.path);
-                  return (
-                  <tr
-                    key={entry.path}
-                    className="tvx-row-hover"
-                    draggable={!entry.isDirectory}
-                    onDragStart={(e) => {
-                      e.dataTransfer.setData(
-                        SFTP_DRAG_MIME,
-                        JSON.stringify({ fromSide: side, path: entry.path })
-                      );
-                    }}
-                    style={{
-                      borderBottom: "1px solid var(--tvx-border-soft)",
-                      background: isChecked ? "var(--tvx-accent-soft)" : undefined,
-                    }}
-                  >
-                    <td style={{ padding: "7px 4px" }}>
-                      <Checkbox
-                        aria-label={`Выбрать ${entry.name}`}
-                        checked={isChecked}
-                        onCheckedChange={(chk) => {
-                          setSelectedSet((prev) => {
-                            const next = new Set(prev);
-                            if (chk) next.add(entry.path);
-                            else next.delete(entry.path);
-                            return next;
-                          });
-                        }}
-                      />
-                    </td>
-                    <td style={{ padding: "7px 6px", maxWidth: isMobile ? 160 : undefined }}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (entry.isDirectory) {
-                            void loadPane(side, source, entry.path);
-                          } else if (source !== "local") {
-                            void openRemoteEditor(side, source, entry);
-                          } else {
-                            void openPreview(side, source, entry);
-                          }
-                        }}
-                        style={{
-                          border: "none",
-                          background: "transparent",
-                          color: entry.isDirectory ? "var(--tvx-accent)" : "var(--tvx-text)",
-                          fontWeight: entry.isDirectory ? 600 : 400,
-                          cursor: "pointer",
-                          textAlign: "left",
-                          wordBreak: "break-word",
-                        }}
-                      >
-                        {entry.isDirectory ? `${entry.name}/` : entry.name}
-                        {entry.isSymlink && (
-                          <span
-                            title={
-                              entry.symlinkTarget
-                                ? `Символическая ссылка → ${entry.symlinkTarget}`
-                                : "Символическая ссылка"
-                            }
-                            style={{ marginLeft: 5, fontSize: 11, color: "var(--tvx-warning)", fontFamily: "var(--tvx-mono)" }}
-                          >
-                            →
-                          </span>
-                        )}
-                      </button>
-                    </td>
-                    <td style={{ padding: "7px 6px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "var(--tvx-muted)", whiteSpace: "nowrap" }}>
-                      {entry.isDirectory ? "DIR" : formatFileSize(entry.size)}
-                    </td>
-                    {!isMobile && (
-                      <td style={{ padding: "7px 6px", textAlign: "right", fontFamily: "var(--tvx-mono)", color: "var(--tvx-emerald)" }}>
-                        {source !== "local" ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setChmodTarget({ side, sessionId: source, entry });
-                              setOctalMode(entry.modeOctal);
-                            }}
-                            style={{
-                              border: "none",
-                              background: "transparent",
-                              color: "var(--tvx-emerald)",
-                              fontFamily: "var(--tvx-mono)",
-                              cursor: "pointer",
-                            }}
-                          >
-                            {entry.modeOctal}
-                          </button>
-                        ) : (
-                          entry.modeOctal
-                        )}
-                      </td>
-                    )}
-                    <td style={{ padding: "7px 6px", textAlign: "right" }}>
-                      <div style={{ display: "inline-flex", gap: 6 }}>
-                        <Button
-                          size="sm"
-                          title="Свойства и предпросмотр"
-                          onClick={() => void openPreview(side, source, entry)}
-                        >
-                          Инфо
-                        </Button>
-                        <Button
-                          size="sm"
-                          title="Скопировать путь"
-                          onClick={() => {
-                            void navigator.clipboard?.writeText(entry.path).catch(() => {});
-                            reportStatus(`Путь скопирован: ${entry.path}`);
-                          }}
-                        >
-                          Путь
-                        </Button>
-                        {source !== "local" && (
-                          <Button
-                            size="sm"
-                            title={`Переименовать ${entry.name}`}
-                            onClick={() => {
-                              setRenameName(entry.name);
-                              setRenameTarget({ side, source, dirPath: pathVal, entry });
-                            }}
-                          >
-                            Переим.
-                          </Button>
-                        )}
-                        {!entry.isDirectory && (source === "local" ? Boolean(oppositeSource && oppositeSource !== "local") : true) && (
-                          <Button
-                            size="sm"
-                            aria-label={side === "left" ? `Отправить ${entry.name} в правую панель` : `Скачать или передать ${entry.name}`}
-                            onClick={() => void handleTransfer(side, entry)}
-                          >
-                            {side === "left" ? "→" : "←"}
-                          </Button>
-                        )}
-                        {source !== "local" && (
-                          <Button
-                            size="sm"
-                            destructive
-                            aria-label={`Удалить ${entry.name}`}
-                            onClick={() => setDeleteTarget({ side, source, entry })}
-                          >
-                            ×
-                          </Button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-                })}
-              </tbody>
-            </table>
-          )}
-        </div>
-        {!authNeeded && source && !(source === "local" && localFsCloudDisabled) && (
-          (() => {
-            const sum = summarizeSftpEntries(visible, selectedSet);
-            return (
-              <div
-                style={{
-                  padding: "6px 12px",
-                  borderTop: "1px solid var(--tvx-border)",
-                  background: "var(--tvx-elevated)",
-                  fontSize: 11.5,
-                  fontFamily: "var(--tvx-mono)",
-                  color: "var(--tvx-muted)",
-                  display: "flex",
-                  justifyContent: "space-between",
-                  gap: 8,
-                  flexWrap: "wrap",
-                }}
-              >
-                <span>{`Папок: ${sum.dirs} · Файлов: ${sum.files} · Размер: ${formatFileSize(sum.totalBytes)}`}</span>
-                {sum.selectedCount > 0 && (
-                  <span style={{ color: "var(--tvx-accent)" }}>
-                    {`Выбрано: ${sum.selectedCount} (${formatFileSize(sum.selectedBytes)})`}
-                  </span>
-                )}
-              </div>
-            );
-          })()
-        )}
-      </div>
-    );
+  const sharedPaneHandlers = {
+    sourceOptions,
+    fallbackSessionId: sshSessions[0]?.id ?? "",
+    savedHostsCount: savedHosts.length,
+    authNeeded,
+    localFsCloudDisabled,
+    isMobile,
+    sortBy,
+    sortDir,
+    onActivate: setActiveSide,
+    onDragHoverChange: handleDragHoverChange,
+    onCrossDrop: handleCrossDrop,
+    onDropFiles: (side: "left" | "right", src: string, dirPath: string, files: FileList) => {
+      void handleDropFiles(side, src, dirPath, files);
+    },
+    onCloudUpload: handleCloudUpload,
+    onSelectSource: (side: "left" | "right", val: string) => {
+      void handleSelectSource(side, val);
+    },
+    onResetDisconnectedSource: applyPaneSource,
+    onLoadPane: (side: "left" | "right", src: string, pathVal: string) => {
+      void loadPane(side, src, pathVal);
+    },
+    onToggleBookmark: toggleBookmark,
+    onOpenInTerminal: openSftpDirInTerminal,
+    onOpenMkdir: (side: "left" | "right", src: string, dirPath: string) => {
+      setMkdirName("");
+      setMkdirTarget({ side, source: src, dirPath });
+    },
+    onOpenNewFile: (side: "left" | "right", src: string, dirPath: string) => {
+      setNewFileName("");
+      setNewFileTarget({ side, source: src, dirPath });
+    },
+    onOpenRename: (side: "left" | "right", src: string, dirPath: string, entry: SftpEntry) => {
+      setRenameName(entry.name);
+      setRenameTarget({ side, source: src, dirPath, entry });
+    },
+    onOpenDelete: (side: "left" | "right", src: string, entry: SftpEntry) => {
+      setDeleteTarget({ side, source: src, entry });
+    },
+    onOpenBatchDelete: (side: "left" | "right", src: string, entries: SftpEntry[]) => {
+      setBatchDeleteTarget({ side, source: src, entries });
+    },
+    onOpenChmod: (side: "left" | "right", sessionId: string, entry: SftpEntry) => {
+      setChmodTarget({ side, sessionId, entry });
+      setOctalMode(entry.modeOctal);
+    },
+    onOpenEditor: (side: "left" | "right", sessionId: string, entry: SftpEntry) => {
+      void openRemoteEditor(side, sessionId, entry);
+    },
+    onOpenPreview: (side: "left" | "right", src: string, entry: SftpEntry) => {
+      void openPreview(side, src, entry);
+    },
+    onTransfer: (fromSide: "left" | "right", entry: SftpEntry) => {
+      void handleTransfer(fromSide, entry);
+    },
+    onBatchTransfer: (fromSide: "left" | "right", entries: SftpEntry[], selected: Set<string>) => {
+      void triggerSftpBatchTransfer(fromSide, entries, selected);
+    },
+    onCopyPath: handleCopyPath,
+    onToggleSort: toggleSort,
+    onOpenAccountSettings: () => openSettings("account"),
+    onOpenNewHostModal: () => openHostModal(null),
   };
 
   return (
@@ -1251,10 +718,50 @@ export function DualPaneSftpView() {
       )}
 
       <div style={{ flex: 1, display: "flex", gap: 12, minHeight: 0 }}>
-        {(!isMobile || mobilePane === "left") &&
-          renderPane("left", leftSource, leftPath, setLeftPath, leftEntries, visibleLeftEntries)}
-        {(!isMobile || mobilePane === "right") &&
-          renderPane("right", rightSource, rightPath, setRightPath, rightEntries, visibleRightEntries)}
+        {(!isMobile || mobilePane === "left") && (
+          <SftpPane
+            side="left"
+            source={leftSource}
+            oppositeSource={rightSource}
+            pathVal={leftPath}
+            setPathVal={setLeftPath}
+            entries={leftEntries}
+            visible={visibleLeftEntries}
+            filterTerm={leftFilter}
+            setFilterTerm={setLeftFilter}
+            kindFilter={leftKindFilter}
+            setKindFilter={setLeftKindFilter}
+            selectedSet={selectedLeft}
+            setSelectedSet={setSelectedLeft}
+            bookmarks={leftSource ? (bookmarksBySource[getBookmarkKey(leftSource)] ?? []) : []}
+            sessionDisconnected={isPaneDisconnected(leftSource)}
+            isActive={activeSide === "left"}
+            isDragHover={dragHoverSide === "left"}
+            {...sharedPaneHandlers}
+          />
+        )}
+        {(!isMobile || mobilePane === "right") && (
+          <SftpPane
+            side="right"
+            source={rightSource}
+            oppositeSource={leftSource}
+            pathVal={rightPath}
+            setPathVal={setRightPath}
+            entries={rightEntries}
+            visible={visibleRightEntries}
+            filterTerm={rightFilter}
+            setFilterTerm={setRightFilter}
+            kindFilter={rightKindFilter}
+            setKindFilter={setRightKindFilter}
+            selectedSet={selectedRight}
+            setSelectedSet={setSelectedRight}
+            bookmarks={rightSource ? (bookmarksBySource[getBookmarkKey(rightSource)] ?? []) : []}
+            sessionDisconnected={isPaneDisconnected(rightSource)}
+            isActive={activeSide === "right"}
+            isDragHover={dragHoverSide === "right"}
+            {...sharedPaneHandlers}
+          />
+        )}
       </div>
 
       {transfers.filter((t) => !dismissedTransferIds.has(t.transferId)).length > 0 && (
