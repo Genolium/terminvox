@@ -6,7 +6,8 @@
 
 ## [Unreleased]
 
-### Улучшения и укрепления после `v2.10.0` (Sprints 17–20)
+### Улучшения и укрепления после `v2.10.0` (Sprints 17–21)
+- **Журнал аудита и блокировки аккаунта (`SettingsAuditPanel.tsx`, `SettingsAccountModal.tsx`):** журнал аудита вынесен в `apps/desktop/src/components/settings/SettingsAuditPanel.tsx` (с защитой от non-finite timestamp и busy-локом `Обновить`); в `SettingsAccountModal.tsx` добавлены блокировки повторных действий `busy`, `revokingId` и `revokingOthers`.
 - **Сниппеты, PowerShell-экранирование и декомпозиция (`template.ts`, `StarterPacksModal.tsx`, `SnippetsMultiExecView.tsx`):**
   - Фильтр `|ps` экранирует ASCII `'` и типографские одиночные кавычки PowerShell (`\u2018`, `\u2019`, `\u201a`, `\u201b`).
   - Добавлена переиспользуемая `renderSnippetPartial()` для подстановки пользовательских параметров с сохранением `{{host.*}}` (включая значения по умолчанию с `|`); модалка библиотеки шаблонов вынесена в `apps/desktop/src/components/snippets/StarterPacksModal.tsx`; добавлены re-entry блокировки `installingStarter` и `running` в `SnippetsMultiExecView.tsx`.
