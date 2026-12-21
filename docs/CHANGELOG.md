@@ -4,6 +4,17 @@
 
 ---
 
+## [Unreleased]
+
+### Декомпозиция крупных модулей и исправления (`@terminvox/desktop`)
+- **`HostsVaultView.tsx` (`1263` → `735` LOC):** выделены `components/hosts/HostQuickStrips.tsx` (`162` LOC: `RecentHostsStrip`, `ProbeSummaryBar`, `BatchHostActionsBar`) и `components/hosts/HostInventoryViews.tsx` (`548` LOC: `MobileHostCards`, `DesktopHostGrid`, `DesktopHostTable`) с сохранением всех `aria-label`, сортировок, RTT-бейджей и действий.
+- **`DualPaneSftpView.tsx` (`1361` → `868` LOC):** инлайновый `renderPane` заменён мемоизированным `components/sftp/SftpPane.tsx` (`686` LOC) с локальными `dragDepthRef`/`uploadRef`, мемоизированными `breadcrumbs` и сводкой `summarizeSftpEntries`.
+- **`TerminalWorkspace.tsx` (`1491` → `227` LOC):** выделены `components/terminal/TerminalPane.tsx` (`694` LOC: `TerminalPane`, `SplitLeafPane`), `components/terminal/useXtermInstance.ts` (`505` LOC: строго `[sessionId]`-зависимый lifecycle xterm.js с ref-обёртками колбэков, `WebglAddon`, live syntax/theme/font sync) и `components/terminal/useTerminalPaneTools.ts` (`206` LOC: `useCastRecorder`, `useVoxPulsePoller`, `useVoxAiSession`, `useSessionShare`).
+- **`useTerminvoxStore.ts` (`2662` → `220` LOC):** переведён в чистый barrel/композитор с `store/storeTypes.ts` (`278` LOC), `store/storeEvents.ts` (`118` LOC) и слайсами `store/slices/{authVaultSlice,vaultCrudSlice,sessionsTunnelsSlice,syncPreferencesSlice}.ts` (`678`/`461`/`788`/`386` LOC) при сохранении всех публичных экспортов.
+- **Исправление `batchMoveHostsToGroup` (`vaultCrudSlice.ts`):** убран ошибочный вызов `cleanupDeletedHostsResources()`, из-за которого перемещение хостов в группу сбрасывало `hostProbes` и останавливало активные туннели; добавлен регрессионный тест в `storeSessions.test.ts` (`48/48` desktop tests).
+
+---
+
 ## `v2.10.1` — Mobile Settings 2×2 Grid, SFTP 3-Stage Pipeline, PowerShell `|ps` & Gateway Hardening
 
 ### Исправления и укрепления (`@terminvox/core`, `@terminvox/transport`, `@terminvox/gateway`, `@terminvox/desktop`)

@@ -1016,6 +1016,61 @@ describe("Store workspace, session lifecycle, and buffer invariants", () => {
     expect(storeMod.useTerminvoxStore.getState().hostProbes[h2.id]).toBeUndefined();
   });
 
+  it("batchMoveHostsToGroup updates groupId without pruning hostProbes or stopping active tunnels", async () => {
+    await storeMod.useTerminvoxStore.getState().resetLocalVault();
+    storeMod.useTerminvoxStore.setState({
+      lifecycle: "ready",
+      gatewayOnline: true,
+      gatewayAuthRequired: false,
+      snapshot: storeMod.createEmptySnapshot(),
+    });
+    const grp = await storeMod.useTerminvoxStore.getState().upsertGroup({ name: "Prod" });
+    const h1 = await storeMod.useTerminvoxStore.getState().upsertHost({
+      label: "api-1",
+      address: "10.0.0.31",
+      port: 22,
+      username: "ops",
+    });
+    const rule = await storeMod.useTerminvoxStore.getState().addTunnelRule({
+      vaultId: "vault_personal",
+      label: "API Forward",
+      hostId: h1.id,
+      direction: "local",
+      bindAddress: "127.0.0.1",
+      localPort: 15434,
+      targetHost: "127.0.0.1",
+      targetPort: 5432,
+      autoStart: false,
+    });
+    storeMod.useTerminvoxStore.setState({
+      activeTunnels: [
+        {
+          ruleId: rule.id,
+          label: rule.label,
+          direction: rule.direction,
+          bindAddress: rule.bindAddress,
+          localPort: rule.localPort,
+          targetHost: rule.targetHost,
+          targetPort: rule.targetPort,
+          status: "active",
+          activeConnections: 1,
+          bytesRx: 100,
+          bytesTx: 200,
+        },
+      ],
+      hostProbes: {
+        [h1.id]: { id: h1.id, reachable: true, rttMs: 9 },
+      },
+    });
+    const stopSpy = vi.spyOn(storeMod.backend, "stopTunnel").mockResolvedValue(undefined);
+
+    await storeMod.useTerminvoxStore.getState().batchMoveHostsToGroup([h1.id], grp.id);
+    const st = storeMod.useTerminvoxStore.getState();
+    expect(st.snapshot.hosts.find((h) => h.id === h1.id)?.groupId).toBe(grp.id);
+    expect(st.hostProbes[h1.id]).toEqual({ id: h1.id, reachable: true, rttMs: 9 });
+    expect(stopSpy).not.toHaveBeenCalled();
+  });
+
   it("Sprint 14: setSyncServerUrl cross-origin clears stale auth/tunnels/audit and unlockVault coalesces concurrent calls", async () => {
     await storeMod.useTerminvoxStore.getState().resetLocalVault();
     vi.useFakeTimers();
